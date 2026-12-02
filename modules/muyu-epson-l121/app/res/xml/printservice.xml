@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<print-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:vendor="Seiko Epson (Native Port)"
+    android:settingsActivity="com.muyu.epsonl121.MainActivity"
+    android:addPrintersActivity="com.muyu.epsonl121.MainActivity"
+    android:advancedPrintOptionsActivity="com.muyu.epsonl121.PrintOptionsActivity" />

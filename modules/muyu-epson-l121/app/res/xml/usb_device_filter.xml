@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Seiko Epson Corp. VID 0x04B8 (1208) — matches L120, L121 (0x005E), L110, L130, L210, L220, L310, etc. -->
+    <usb-device vendor-id="1208" />
+    <!-- Generic USB Printer Class (Class 7, Subclass 1) fallback -->
+    <usb-device class="7" subclass="1" />
+</resources>

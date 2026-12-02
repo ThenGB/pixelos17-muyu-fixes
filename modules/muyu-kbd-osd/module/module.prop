@@ -1,6 +1,6 @@
 id=muyu_kbd_osd
 name=Adaptive Keyboard OSD Overlay (Pure Zygisk)
-version=v1.0.0
-versionCode=100
+version=v1.1.0
+versionCode=110
 author=ThenGB
-description=Pure Zygisk (no Vector/LSPosed) Material You adaptive Monet floating HUD overlay for hardware keyboard Volume, Brightness, and Caps Lock keys. Replaces stock Volume & Brightness dialogs when triggered from keyboard while keeping tablet side buttons untouched. Only loads in com.android.systemui (dlcloses in all other apps).
+description=Pure Zygisk (no Vector/LSPosed) interactive Material You adaptive Monet HUD overlay for hardware keyboard Volume, Brightness, and Caps Lock keys. Supports direct touch scrubbing & tap-to-mute on the overlay, authoritative EV_LED Caps Lock sync, and replaces stock Volume & Brightness dialogs cleanly.

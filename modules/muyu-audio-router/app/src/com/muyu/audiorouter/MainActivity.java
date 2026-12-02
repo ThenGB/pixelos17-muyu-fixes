@@ -1,0 +1,1806 @@
+package com.muyu.audiorouter;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.content.res.Configuration;
+import android.content.res.Resources;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioRecord;
+import android.media.AudioTrack;
+import android.media.MediaRecorder;
+import android.media.audiofx.AcousticEchoCanceler;
+import android.media.audiofx.AutomaticGainControl;
+import android.media.audiofx.NoiseSuppressor;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.CompoundButton;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.Spinner;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Windows-style Adaptive Material You Audio Device Selector, Per-App Audio Router,
+ * Format / Sample Rate / Codec Controller, and Complete Mic Test Studio.
+ */
+public final class MainActivity extends Activity {
+    private static final String DAEMON_URL = "http://127.0.0.1:47621";
+    private static final int REQ_RECORD_AUDIO = 101;
+
+    private final Handler mMain = new Handler(Looper.getMainLooper());
+    private AudioManager mAudio;
+
+    // Adaptive Monet colors
+    private boolean mDark;
+    private int cBg, cCard, cCardAlt, cBorder, cAccent, cAccentSoft, cOnAccent, cText, cTextSub, cGood, cWarn, cRed;
+
+    // Daemon & live state
+    private boolean mDaemonOk = false;
+    private String mActiveStatus = "Connecting...";
+    private JSONObject mConfig = new JSONObject();
+    private final List<DeviceItem> mOutputs = new ArrayList<DeviceItem>();
+    private final List<DeviceItem> mInputs = new ArrayList<DeviceItem>();
+    private JSONObject mBtCodecInfo = new JSONObject();
+    private final List<AppItem> mAllApps = new ArrayList<AppItem>();
+
+    // UI Tabs
+    private int mTabIndex = 0; // 0 = Output, 1 = Input & Mic Test, 2 = Per-App
+    private TextView mStatusPill, mSummaryOut, mSummaryIn;
+    private TextView[] mTabButtons = new TextView[3];
+    private LinearLayout mContentHost;
+
+    // Mic Test Studio Engine state
+    private volatile boolean mMicRunning = false;
+    private volatile boolean mListenEnabled = false;
+    private volatile boolean mRecordingTest = false;
+    private volatile int mMicSampleRate = 48000;
+    private volatile int mMicChannels = 1;
+    private volatile int mMicSource = MediaRecorder.AudioSource.MIC;
+    private volatile int mMicGainDb = 0;
+    private volatile boolean mMicAec = true;
+    private volatile boolean mMicNs = true;
+    private volatile boolean mMicAgc = false;
+    private volatile short[] mLastTestClip = null;
+    private volatile int mLastTestSampleRate = 48000;
+    private volatile int mLastTestChannels = 1;
+    private volatile float mLastTestMaxPct = 0f;
+    private volatile float mLastTestPeakDb = -60f;
+    private Thread mMicThread;
+
+    // Live Mic Test UI refs (updated at 30-60fps when on Input tab)
+    private MicMeterView mMeterView;
+    private WaveformView mWaveView;
+    private TextView mMicTelemetryView;
+    private TextView mMicResultView;
+    private TextView mBtnLiveMonitor;
+    private TextView mBtnRecordTest;
+    private TextView mBtnReplayTest;
+
+    // Per-App search
+    private String mAppSearchQuery = "";
+    private boolean mShowConfiguredOnly = false;
+
+    private static final class DeviceItem {
+        int id, type;
+        String name, typeLabel, address;
+        List<Integer> sampleRates = new ArrayList<Integer>();
+        DeviceItem(int id, int type, String name, String typeLabel, String address) {
+            this.id = id; this.type = type; this.name = name; this.typeLabel = typeLabel; this.address = address;
+        }
+    }
+
+    private static final class AppItem {
+        String pkg, label;
+        Drawable icon;
+        AppItem(String pkg, String label, Drawable icon) {
+            this.pkg = pkg; this.label = label; this.icon = icon;
+        }
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        mAudio = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        refreshMonetColors();
+        buildRootUi();
+        loadInstalledAppsAsync();
+        fetchDaemonStatus();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        fetchDaemonStatus();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        stopMicEngine();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        refreshMonetColors();
+        buildRootUi();
+        renderActiveTab();
+    }
+
+    // =========================================================================
+    // ADAPTIVE MONET PALETTE
+    // =========================================================================
+
+    private void refreshMonetColors() {
+        Resources res = getResources();
+        mDark = (res.getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+
+        int a100 = sysColor(res, "system_accent1_100", 0xFFD3E3FD);
+        int a200 = sysColor(res, "system_accent1_200", 0xFFA8C7FA);
+        int a600 = sysColor(res, "system_accent1_600", 0xFF1B6EF3);
+        int a700 = sysColor(res, "system_accent1_700", 0xFF0B57D0);
+        int a900 = sysColor(res, "system_accent1_900", 0xFF062E6F);
+
+        int n50  = sysColor(res, "system_neutral1_50",  0xFFF8F9FA);
+        int n100 = sysColor(res, "system_neutral1_100", 0xFFF1F3F4);
+        int n800 = sysColor(res, "system_neutral1_800", 0xFF28292D);
+        int n900 = sysColor(res, "system_neutral1_900", 0xFF1B1C1E);
+        int n1000= sysColor(res, "system_neutral1_1000",0xFF111214);
+        int n2_200 = sysColor(res, "system_neutral2_200", 0xFFC4C7C5);
+        int n2_600 = sysColor(res, "system_neutral2_600", 0xFF5E6368);
+        int n2_700 = sysColor(res, "system_neutral2_700", 0xFF444746);
+
+        if (mDark) {
+            cBg = blend(n1000, n900, 0.35f);
+            cCard = n900;
+            cCardAlt = n800;
+            cBorder = withAlpha(a200, 48);
+            cAccent = a200;
+            cAccentSoft = withAlpha(a700, 120);
+            cOnAccent = a900;
+            cText = n50;
+            cTextSub = n2_200;
+            cGood = 0xFF6DD58C;
+            cWarn = 0xFFFDD663;
+            cRed  = 0xFFF28B82;
+        } else {
+            cBg = n100;
+            cCard = Color.WHITE;
+            cCardAlt = n50;
+            cBorder = withAlpha(a600, 38);
+            cAccent = a600;
+            cAccentSoft = a100;
+            cOnAccent = Color.WHITE;
+            cText = n900;
+            cTextSub = n2_600;
+            cGood = 0xFF188038;
+            cWarn = 0xFFE37400;
+            cRed  = 0xFFD93025;
+        }
+
+        Window w = getWindow();
+        w.setStatusBarColor(cBg);
+        w.setNavigationBarColor(cBg);
+        int vis = w.getDecorView().getSystemUiVisibility();
+        if (mDark) {
+            vis &= ~(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        } else {
+            vis |= (View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        }
+        w.getDecorView().setSystemUiVisibility(vis);
+    }
+
+    // =========================================================================
+    // ROOT LAYOUT & NAVIGATION SHELL
+    // =========================================================================
+
+    private void buildRootUi() {
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+        outer.setBackgroundColor(cBg);
+        outer.setFitsSystemWindows(true);
+
+        // Centered tablet-friendly container (max width ~820dp)
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        LinearLayout centerWrap = new LinearLayout(this);
+        centerWrap.setOrientation(LinearLayout.VERTICAL);
+        centerWrap.setGravity(Gravity.CENTER_HORIZONTAL);
+        centerWrap.setPadding(dp(20), dp(14), dp(20), dp(28));
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        int maxW = Math.min(getResources().getDisplayMetrics().widthPixels - dp(40), dp(820));
+        col.setLayoutParams(new LinearLayout.LayoutParams(maxW, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 1. Top Header Bar
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        headerRow.setPadding(dp(4), dp(4), dp(4), dp(12));
+
+        LinearLayout titleBox = new LinearLayout(this);
+        titleBox.setOrientation(LinearLayout.VERTICAL);
+        titleBox.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView tvTitle = makeText("Audio Device Router", 24, true, cText);
+        TextView tvSub = makeText("Windows-style Output, Mic & Per-App Sound Control", 12.5f, false, cTextSub);
+        titleBox.addView(tvTitle);
+        titleBox.addView(tvSub);
+
+        mStatusPill = makeChip("● Connecting...", cCardAlt, cTextSub);
+        mStatusPill.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { fetchDaemonStatus(); }
+        });
+
+        headerRow.addView(titleBox);
+        headerRow.addView(mStatusPill);
+        col.addView(headerRow);
+
+        // 2. Live Routing Overview Card
+        LinearLayout overviewCard = makeCard(cCard);
+        LinearLayout overviewRow = new LinearLayout(this);
+        overviewRow.setOrientation(LinearLayout.HORIZONTAL);
+        overviewRow.setBaselineAligned(false);
+
+        LinearLayout outBox = new LinearLayout(this);
+        outBox.setOrientation(LinearLayout.VERTICAL);
+        outBox.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        outBox.setPadding(0, 0, dp(10), 0);
+        outBox.addView(makeText("ACTIVE OUTPUT", 10.5f, true, cAccent));
+        mSummaryOut = makeText("System Default (Auto)", 13.5f, true, cText);
+        mSummaryOut.setPadding(0, dp(3), 0, 0);
+        outBox.addView(mSummaryOut);
+
+        View divider = new View(this);
+        divider.setBackgroundColor(cBorder);
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT);
+        divLp.setMargins(dp(4), dp(2), dp(12), dp(2));
+        divider.setLayoutParams(divLp);
+
+        LinearLayout inBox = new LinearLayout(this);
+        inBox.setOrientation(LinearLayout.VERTICAL);
+        inBox.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        inBox.addView(makeText("ACTIVE MICROPHONE", 10.5f, true, cAccent));
+        mSummaryIn = makeText("System Default (Auto)", 13.5f, true, cText);
+        mSummaryIn.setPadding(0, dp(3), 0, 0);
+        inBox.addView(mSummaryIn);
+
+        overviewRow.addView(outBox);
+        overviewRow.addView(divider);
+        overviewRow.addView(inBox);
+        overviewCard.addView(overviewRow);
+        col.addView(overviewCard);
+
+        // 3. Segmented Tab Bar
+        LinearLayout tabBar = new LinearLayout(this);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        tabBar.setBackground(makeRoundedBg(cCard, dp(26), cBorder, dp(1)));
+        tabBar.setPadding(dp(4), dp(4), dp(4), dp(4));
+        LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tbLp.setMargins(0, dp(12), 0, dp(14));
+        tabBar.setLayoutParams(tbLp);
+
+        String[] tabLabels = new String[]{"Output & Format", "Input & Mic Test", "Per-App Profiles"};
+        for (int i = 0; i < 3; i++) {
+            final int idx = i;
+            TextView btn = makeText(tabLabels[i], 13f, true, cTextSub);
+            btn.setGravity(Gravity.CENTER);
+            btn.setPadding(dp(10), dp(11), dp(10), dp(11));
+            btn.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            btn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (mTabIndex == idx) return;
+                    if (mTabIndex == 1) stopMicEngine();
+                    mTabIndex = idx;
+                    updateTabStyles();
+                    renderActiveTab();
+                }
+            });
+            mTabButtons[i] = btn;
+            tabBar.addView(btn);
+        }
+        col.addView(tabBar);
+        updateTabStyles();
+
+        // 4. Dynamic Tab Content Host
+        mContentHost = new LinearLayout(this);
+        mContentHost.setOrientation(LinearLayout.VERTICAL);
+        col.addView(mContentHost);
+
+        centerWrap.addView(col);
+        scroll.addView(centerWrap);
+        outer.addView(scroll);
+        setContentView(outer);
+    }
+
+    private void updateTabStyles() {
+        for (int i = 0; i < 3; i++) {
+            if (mTabButtons[i] == null) continue;
+            if (i == mTabIndex) {
+                mTabButtons[i].setBackground(makeRoundedBg(cAccent, dp(22), 0, 0));
+                mTabButtons[i].setTextColor(cOnAccent);
+            } else {
+                mTabButtons[i].setBackground(null);
+                mTabButtons[i].setTextColor(cTextSub);
+            }
+        }
+    }
+
+    private void renderActiveTab() {
+        if (mContentHost == null) return;
+        mContentHost.removeAllViews();
+        if (mTabIndex == 0) {
+            renderOutputTab();
+        } else if (mTabIndex == 1) {
+            renderInputAndMicTestTab();
+        } else {
+            renderPerAppTab();
+        }
+    }
+
+    // =========================================================================
+    // TAB 1: OUTPUT DEVICE SELECTOR + FORMAT / SAMPLE RATE / CODEC SETTINGS
+    // =========================================================================
+
+    private void renderOutputTab() {
+        final JSONObject defOut = mConfig.optJSONObject("defaultOutput") != null
+                ? mConfig.optJSONObject("defaultOutput") : new JSONObject();
+        final int selType = defOut.optInt("type", 0);
+        final String selAddr = defOut.optString("address", "");
+
+        // Section 1: Output Device Picker
+        LinearLayout devCard = makeCard(cCard);
+        devCard.addView(makeSectionHeader("Choose Output Device", "Select default playback device for media & apps"));
+
+        // Auto option
+        devCard.addView(makeDeviceRow("System Default (Auto)", "Android automatic audio routing",
+                selType == 0, new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        updateDefaultOutput(0, "", "System Default (Auto)", defOut);
+                    }
+                }));
+
+        for (final DeviceItem d : mOutputs) {
+            boolean checked = (d.type == selType) && (selAddr.isEmpty() || selAddr.equalsIgnoreCase(d.address));
+            String subtitle = d.typeLabel + (d.address.isEmpty() ? "" : " • " + d.address);
+            if (d.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP && mBtCodecInfo.has("codecName")) {
+                subtitle += " • " + mBtCodecInfo.optString("codecName")
+                        + (mBtCodecInfo.optInt("sampleRate", 0) > 0 ? (" " + (mBtCodecInfo.optInt("sampleRate") / 1000f) + " kHz") : "");
+            }
+            devCard.addView(makeDeviceRow(d.name, subtitle, checked, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    updateDefaultOutput(d.type, d.address, d.name, defOut);
+                }
+            }));
+        }
+        mContentHost.addView(devCard);
+
+        // Section 2: Output Audio Format, Sample Rate, Bit Depth & Bluetooth Codec
+        LinearLayout fmtCard = makeCard(cCard);
+        addMarginTop(fmtCard, dp(12));
+        fmtCard.addView(makeSectionHeader("Output Format & Quality",
+                "Controls real Bluetooth A2DP Codec / Sample Rate or USB/Speaker AudioFlinger Mixer"));
+
+        final String[] codecLabels = new String[]{
+                "Auto (Device Default)",
+                "aptX Lossless (44.1 kHz / 24-bit)",
+                "aptX Adaptive (96 kHz / 24-bit)",
+                "aptX Adaptive (48 kHz / 24-bit)",
+                "LDAC",
+                "LHDC V5",
+                "aptX HD",
+                "aptX",
+                "AAC",
+                "SBC"
+        };
+        final int[] codecVals = new int[]{-1, 100, 101, 8, 4, 7, 3, 2, 1, 0};
+
+        final String[] srLabels = new String[]{"Auto", "44.1 kHz", "48 kHz", "88.2 kHz", "96 kHz", "192 kHz"};
+        final int[] srVals = new int[]{0, 44100, 48000, 88200, 96000, 192000};
+
+        final String[] bitLabels = new String[]{"Auto", "16-bit PCM", "24-bit PCM", "32-bit PCM", "32-bit Float"};
+        final int[] bitVals = new int[]{0, 16, 24, 32, 33};
+
+        final Spinner spCodec = makeStyledSpinner(codecLabels, indexOf(codecVals, defOut.optInt("btCodec", -1)));
+        final Spinner spSr = makeStyledSpinner(srLabels, indexOf(srVals, defOut.optInt("sampleRate", 0)));
+        final Spinner spBit = makeStyledSpinner(bitLabels, indexOf(bitVals, defOut.optInt("bitDepth", 0)));
+
+        fmtCard.addView(makeLabeledRow("Bluetooth A2DP Codec", spCodec));
+        fmtCard.addView(makeLabeledRow("Sample Rate", spSr));
+        fmtCard.addView(makeLabeledRow("Bit Depth / Format", spBit));
+
+        final Switch swBitPerfect = new Switch(this);
+        swBitPerfect.setChecked(defOut.optInt("mixerBehavior", 0) == 1);
+        fmtCard.addView(makeSwitchRow("Bit-Perfect Mixer Mode", "Bypass resampler on supported USB DACs", swBitPerfect));
+
+        // Action Buttons Row: Apply + Speaker Stereo L/R Test
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setPadding(0, dp(12), 0, 0);
+
+        TextView btnApply = makePrimaryButton("Apply Format & Routing", cAccent, cOnAccent);
+        btnApply.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
+        btnApply.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                try {
+                    JSONObject req = new JSONObject(defOut.toString());
+                    req.put("btCodec", codecVals[spCodec.getSelectedItemPosition()]);
+                    req.put("sampleRate", srVals[spSr.getSelectedItemPosition()]);
+                    req.put("bitDepth", bitVals[spBit.getSelectedItemPosition()]);
+                    req.put("mixerBehavior", swBitPerfect.isChecked() ? 1 : 0);
+                    postDaemon("/set_default_output", req, "Output format & routing applied");
+                } catch (Throwable ignored) {}
+            }
+        });
+
+        TextView btnTestSpk = makePrimaryButton("Test Speaker (L → R)", cAccentSoft, cText);
+        LinearLayout.LayoutParams tsLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tsLp.setMargins(dp(10), 0, 0, 0);
+        btnTestSpk.setLayoutParams(tsLp);
+        btnTestSpk.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                playStereoSpeakerTest(selType, selAddr);
+            }
+        });
+
+        btnRow.addView(btnApply);
+        btnRow.addView(btnTestSpk);
+        fmtCard.addView(btnRow);
+        mContentHost.addView(fmtCard);
+    }
+
+    private void updateDefaultOutput(int type, String addr, String name, JSONObject existing) {
+        try {
+            JSONObject req = new JSONObject(existing.toString());
+            req.put("type", type);
+            req.put("address", addr);
+            req.put("name", name);
+            postDaemon("/set_default_output", req, "Output set to " + name);
+        } catch (Throwable ignored) {}
+    }
+
+    // =========================================================================
+    // TAB 2: INPUT (MIC) SELECTOR + FORMAT + COMPLETE WINDOWS MIC TEST STUDIO
+    // =========================================================================
+
+    private void renderInputAndMicTestTab() {
+        final JSONObject defIn = mConfig.optJSONObject("defaultInput") != null
+                ? mConfig.optJSONObject("defaultInput") : new JSONObject();
+        final int selType = defIn.optInt("type", 0);
+        final String selAddr = defIn.optString("address", "");
+
+        mMicSampleRate = defIn.optInt("sampleRate", 48000);
+        mMicChannels = defIn.optInt("channels", 1);
+        mMicSource = defIn.optInt("audioSource", MediaRecorder.AudioSource.MIC);
+        mMicGainDb = defIn.optInt("gainDb", 0);
+        mMicAec = defIn.optBoolean("aec", true);
+        mMicNs = defIn.optBoolean("ns", true);
+        mMicAgc = defIn.optBoolean("agc", false);
+
+        // Section 1: Input Microphone Selector
+        LinearLayout micCard = makeCard(cCard);
+        micCard.addView(makeSectionHeader("Choose Input Device (Microphone)",
+                "Tip: Pick Built-in Mic to keep Bluetooth Earbuds in aptX Lossless during calls/gaming"));
+
+        micCard.addView(makeDeviceRow("System Default (Auto)", "Android automatic microphone routing",
+                selType == 0, new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        updateDefaultInput(0, "", "System Default (Auto)", defIn);
+                    }
+                }));
+
+        for (final DeviceItem d : mInputs) {
+            boolean checked = (d.type == selType) && (selAddr.isEmpty() || selAddr.equalsIgnoreCase(d.address));
+            String subtitle = d.typeLabel + (d.address.isEmpty() ? "" : " • " + d.address);
+            micCard.addView(makeDeviceRow(d.name, subtitle, checked, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    updateDefaultInput(d.type, d.address, d.name, defIn);
+                }
+            }));
+        }
+        mContentHost.addView(micCard);
+
+        // Section 2: Complete Windows-Style Mic Test Studio!
+        LinearLayout testCard = makeCard(cCard);
+        addMarginTop(testCard, dp(12));
+        testCard.addView(makeSectionHeader("Microphone Test Studio (Windows-Style)",
+                "Live dBFS level meter, waveform oscilloscope, sidetone monitor, and record/playback test"));
+
+        mMeterView = new MicMeterView(this);
+        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        mLp.setMargins(0, dp(6), 0, dp(8));
+        mMeterView.setLayoutParams(mLp);
+        testCard.addView(mMeterView);
+
+        mWaveView = new WaveformView(this);
+        LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(72));
+        wLp.setMargins(0, 0, 0, dp(8));
+        mWaveView.setLayoutParams(wLp);
+        testCard.addView(mWaveView);
+
+        mMicTelemetryView = makeText("Status: Idle • Tap 'Start Live Monitor' or 'Start 4s Test'", 12f, false, cTextSub);
+        mMicTelemetryView.setTypeface(Typeface.MONOSPACE);
+        testCard.addView(mMicTelemetryView);
+
+        mMicResultView = makeText(
+                mLastTestClip != null
+                        ? String.format(Locale.US, "Last test: Highest %.0f%% of max volume (Peak %.1f dBFS)", mLastTestMaxPct, mLastTestPeakDb)
+                        : "Speak into your microphone during test to check clarity & loudness.",
+                12.5f, true, cAccent);
+        mMicResultView.setPadding(0, dp(6), 0, dp(10));
+        testCard.addView(mMicResultView);
+
+        // Listen to this device (Windows sidetone loopback!)
+        final Switch swListen = new Switch(this);
+        swListen.setChecked(mListenEnabled);
+        swListen.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override public void onCheckedChanged(CompoundButton b, boolean checked) {
+                mListenEnabled = checked;
+            }
+        });
+        testCard.addView(makeSwitchRow("Listen to this device (Live Sidetone)",
+                "Hear microphone audio live through selected output device (use headphones to avoid feedback)", swListen));
+
+        // 3 Studio Action Buttons
+        LinearLayout studioBtns = new LinearLayout(this);
+        studioBtns.setOrientation(LinearLayout.HORIZONTAL);
+        studioBtns.setPadding(0, dp(10), 0, 0);
+
+        mBtnLiveMonitor = makePrimaryButton(mMicRunning ? "Stop Monitor" : "Live Monitor", cAccent, cOnAccent);
+        mBtnLiveMonitor.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        mBtnLiveMonitor.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (mMicRunning) stopMicEngine();
+                else startMicEngine(false, selType, selAddr);
+            }
+        });
+
+        mBtnRecordTest = makePrimaryButton("Start 4s Test", cAccentSoft, cText);
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        rLp.setMargins(dp(8), 0, dp(8), 0);
+        mBtnRecordTest.setLayoutParams(rLp);
+        mBtnRecordTest.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                stopMicEngine();
+                startMicEngine(true, selType, selAddr);
+            }
+        });
+
+        mBtnReplayTest = makePrimaryButton("Replay Clip", cCardAlt, cText);
+        mBtnReplayTest.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f));
+        mBtnReplayTest.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                replayLastMicClip();
+            }
+        });
+
+        studioBtns.addView(mBtnLiveMonitor);
+        studioBtns.addView(mBtnRecordTest);
+        studioBtns.addView(mBtnReplayTest);
+        testCard.addView(studioBtns);
+        mContentHost.addView(testCard);
+
+        // Section 3: Mic Format & Hardware DSP Settings
+        LinearLayout propCard = makeCard(cCard);
+        addMarginTop(propCard, dp(12));
+        propCard.addView(makeSectionHeader("Microphone Format & DSP Properties",
+                "Sample rate, channel count, boost gain, and Android AudioEffect processing"));
+
+        final String[] micSrLabels = new String[]{"16 kHz (Wideband Voice)", "44.1 kHz (CD Quality)", "48 kHz (Studio / Default)"};
+        final int[] micSrVals = new int[]{16000, 44100, 48000};
+
+        final String[] chLabels = new String[]{"Mono (1 ch)", "Stereo (2 ch)"};
+        final int[] chVals = new int[]{1, 2};
+
+        final String[] srcLabels = new String[]{"Default Mic", "Voice Communication (VoIP)", "Unprocessed (Raw)", "Camcorder"};
+        final int[] srcVals = new int[]{
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.UNPROCESSED,
+                MediaRecorder.AudioSource.CAMCORDER
+        };
+
+        final Spinner spMicSr = makeStyledSpinner(micSrLabels, indexOf(micSrVals, mMicSampleRate));
+        final Spinner spMicCh = makeStyledSpinner(chLabels, indexOf(chVals, mMicChannels));
+        final Spinner spMicSrc = makeStyledSpinner(srcLabels, indexOf(srcVals, mMicSource));
+
+        propCard.addView(makeLabeledRow("Mic Sample Rate", spMicSr));
+        propCard.addView(makeLabeledRow("Channels", spMicCh));
+        propCard.addView(makeLabeledRow("Capture Mode", spMicSrc));
+
+        // Gain Boost slider (0 to +18 dB)
+        final TextView tvGain = makeText("Input Gain Boost: +" + mMicGainDb + " dB", 13f, true, cText);
+        tvGain.setPadding(0, dp(8), 0, dp(4));
+        propCard.addView(tvGain);
+
+        final SeekBar sbGain = new SeekBar(this);
+        sbGain.setMax(18);
+        sbGain.setProgress(mMicGainDb);
+        sbGain.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                mMicGainDb = p;
+                tvGain.setText("Input Gain Boost: +" + p + " dB");
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) {}
+            @Override public void onStopTrackingTouch(SeekBar s) {}
+        });
+        propCard.addView(sbGain);
+
+        final Switch swAec = new Switch(this); swAec.setChecked(mMicAec);
+        final Switch swNs  = new Switch(this); swNs.setChecked(mMicNs);
+        final Switch swAgc = new Switch(this); swAgc.setChecked(mMicAgc);
+        propCard.addView(makeSwitchRow("Acoustic Echo Canceler (AEC)", "Reduces speaker bleed during calls", swAec));
+        propCard.addView(makeSwitchRow("Noise Suppression (NS)", "Filters ambient fan/room noise", swNs));
+        propCard.addView(makeSwitchRow("Automatic Gain Control (AGC)", "Normalizes quiet/loud speech", swAgc));
+
+        TextView btnSaveMic = makePrimaryButton("Save & Apply Mic Properties", cAccent, cOnAccent);
+        addMarginTop(btnSaveMic, dp(10));
+        btnSaveMic.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                try {
+                    mMicSampleRate = micSrVals[spMicSr.getSelectedItemPosition()];
+                    mMicChannels = chVals[spMicCh.getSelectedItemPosition()];
+                    mMicSource = srcVals[spMicSrc.getSelectedItemPosition()];
+                    mMicAec = swAec.isChecked();
+                    mMicNs = swNs.isChecked();
+                    mMicAgc = swAgc.isChecked();
+                    JSONObject req = new JSONObject(defIn.toString());
+                    req.put("sampleRate", mMicSampleRate);
+                    req.put("channels", mMicChannels);
+                    req.put("audioSource", mMicSource);
+                    req.put("gainDb", mMicGainDb);
+                    req.put("aec", mMicAec);
+                    req.put("ns", mMicNs);
+                    req.put("agc", mMicAgc);
+                    postDaemon("/set_default_input", req, "Mic properties saved (" + (mMicSampleRate / 1000f) + " kHz)");
+                } catch (Throwable ignored) {}
+            }
+        });
+        propCard.addView(btnSaveMic);
+        mContentHost.addView(propCard);
+    }
+
+    private void updateDefaultInput(int type, String addr, String name, JSONObject existing) {
+        try {
+            JSONObject req = new JSONObject(existing.toString());
+            req.put("type", type);
+            req.put("address", addr);
+            req.put("name", name);
+            postDaemon("/set_default_input", req, "Microphone set to " + name);
+        } catch (Throwable ignored) {}
+    }
+
+    // =========================================================================
+    // TAB 3: PER-APP AUDIO PROFILES (WINDOWS APP VOLUME & DEVICE PREFERENCES)
+    // =========================================================================
+
+    private void renderPerAppTab() {
+        final JSONObject perApp = mConfig.optJSONObject("perApp") != null
+                ? mConfig.optJSONObject("perApp") : new JSONObject();
+
+        LinearLayout topCard = makeCard(cCard);
+        topCard.addView(makeSectionHeader("Per-App Audio Profiles",
+                "Assign a dedicated Output Device, Microphone, and Codec/Sample Rate per app"));
+
+        LinearLayout filterRow = new LinearLayout(this);
+        filterRow.setOrientation(LinearLayout.HORIZONTAL);
+        filterRow.setGravity(Gravity.CENTER_VERTICAL);
+        filterRow.setPadding(0, dp(4), 0, dp(6));
+
+        EditText etSearch = new EditText(this);
+        etSearch.setHint("Search apps (e.g. WhatsApp, Spotify, Discord)...");
+        etSearch.setText(mAppSearchQuery);
+        etSearch.setTextColor(cText);
+        etSearch.setHintTextColor(cTextSub);
+        etSearch.setTextSize(13.5f);
+        etSearch.setSingleLine(true);
+        etSearch.setBackground(makeRoundedBg(cCardAlt, dp(14), cBorder, dp(1)));
+        etSearch.setPadding(dp(14), dp(10), dp(14), dp(10));
+        etSearch.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final LinearLayout listContainer = new LinearLayout(this);
+        listContainer.setOrientation(LinearLayout.VERTICAL);
+
+        etSearch.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+                mAppSearchQuery = s.toString().trim().toLowerCase(Locale.US);
+                populatePerAppList(listContainer, perApp);
+            }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+
+        TextView btnFilter = makeChip(mShowConfiguredOnly ? "Custom Only ✓" : "All Apps",
+                mShowConfiguredOnly ? cAccent : cCardAlt,
+                mShowConfiguredOnly ? cOnAccent : cText);
+        LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fLp.setMargins(dp(8), 0, 0, 0);
+        btnFilter.setLayoutParams(fLp);
+        btnFilter.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                mShowConfiguredOnly = !mShowConfiguredOnly;
+                renderActiveTab();
+            }
+        });
+
+        TextView btnReset = makeChip("Reset All", cCardAlt, cRed);
+        LinearLayout.LayoutParams rsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rsLp.setMargins(dp(6), 0, 0, 0);
+        btnReset.setLayoutParams(rsLp);
+        btnReset.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                postDaemon("/reset_all", new JSONObject(), "Reset all audio profiles to Default");
+            }
+        });
+
+        filterRow.addView(etSearch);
+        filterRow.addView(btnFilter);
+        filterRow.addView(btnReset);
+        topCard.addView(filterRow);
+        topCard.addView(listContainer);
+
+        populatePerAppList(listContainer, perApp);
+        mContentHost.addView(topCard);
+    }
+
+    private void populatePerAppList(LinearLayout container, final JSONObject perApp) {
+        container.removeAllViews();
+        List<AppItem> sorted = new ArrayList<AppItem>(mAllApps);
+        Collections.sort(sorted, new Comparator<AppItem>() {
+            @Override public int compare(AppItem a, AppItem b) {
+                boolean ha = perApp.has(a.pkg);
+                boolean hb = perApp.has(b.pkg);
+                if (ha != hb) return ha ? -1 : 1;
+                return a.label.compareToIgnoreCase(b.label);
+            }
+        });
+
+        int shown = 0;
+        for (final AppItem app : sorted) {
+            boolean hasCustom = perApp.has(app.pkg);
+            if (mShowConfiguredOnly && !hasCustom) continue;
+            if (!mAppSearchQuery.isEmpty()
+                    && !app.label.toLowerCase(Locale.US).contains(mAppSearchQuery)
+                    && !app.pkg.toLowerCase(Locale.US).contains(mAppSearchQuery)) {
+                continue;
+            }
+            if (shown >= 60 && mAppSearchQuery.isEmpty() && !hasCustom) break;
+            shown++;
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(makeRoundedBg(hasCustom ? cAccentSoft : cCardAlt, dp(14),
+                    hasCustom ? cAccent : 0, hasCustom ? dp(1) : 0));
+            row.setPadding(dp(12), dp(10), dp(12), dp(10));
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rLp.setMargins(0, dp(6), 0, 0);
+            row.setLayoutParams(rLp);
+
+            ImageView iv = new ImageView(this);
+            iv.setImageDrawable(app.icon);
+            iv.setLayoutParams(new LinearLayout.LayoutParams(dp(36), dp(36)));
+            row.addView(iv);
+
+            LinearLayout info = new LinearLayout(this);
+            info.setOrientation(LinearLayout.VERTICAL);
+            info.setPadding(dp(12), 0, dp(8), 0);
+            info.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            info.addView(makeText(app.label, 14f, true, cText));
+
+            String desc;
+            if (hasCustom) {
+                JSONObject p = perApp.optJSONObject(app.pkg);
+                String outN = p.optInt("outType", 0) > 0 ? p.optString("outName", "Custom Out") : "Default Out";
+                String inN  = p.optInt("inType", 0) > 0 ? p.optString("inName", "Custom Mic") : "Default Mic";
+                desc = "Out: " + outN + "  •  Mic: " + inN;
+                int sr = p.optInt("sampleRate", 0);
+                if (sr > 0) desc += "  •  " + (sr / 1000f) + " kHz";
+            } else {
+                desc = app.pkg + "  •  Follows Default Profile";
+            }
+            info.addView(makeText(desc, 11.5f, false, hasCustom ? cText : cTextSub));
+            row.addView(info);
+
+            TextView badge = makeChip(hasCustom ? "Custom" : "Edit", hasCustom ? cAccent : cCard, hasCustom ? cOnAccent : cTextSub);
+            row.addView(badge);
+
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    showPerAppDialog(app, perApp.optJSONObject(app.pkg));
+                }
+            });
+            container.addView(row);
+        }
+
+        if (shown == 0) {
+            TextView empty = makeText("No matching apps found.", 13f, false, cTextSub);
+            empty.setPadding(dp(8), dp(16), dp(8), dp(8));
+            container.addView(empty);
+        }
+    }
+
+    private void showPerAppDialog(final AppItem app, final JSONObject existing) {
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(20), dp(14), dp(20), dp(6));
+
+        // Output choices
+        final List<DeviceItem> outChoices = new ArrayList<DeviceItem>();
+        outChoices.add(new DeviceItem(0, 0, "Follow Global Default", "", ""));
+        outChoices.addAll(mOutputs);
+        String[] outNames = new String[outChoices.size()];
+        int outSel = 0;
+        int curOutType = existing != null ? existing.optInt("outType", 0) : 0;
+        String curOutAddr = existing != null ? existing.optString("outAddr", "") : "";
+        for (int i = 0; i < outChoices.size(); i++) {
+            outNames[i] = outChoices.get(i).name;
+            if (outChoices.get(i).type == curOutType && (curOutAddr.isEmpty() || curOutAddr.equalsIgnoreCase(outChoices.get(i).address))) {
+                outSel = i;
+            }
+        }
+
+        // Input choices
+        final List<DeviceItem> inChoices = new ArrayList<DeviceItem>();
+        inChoices.add(new DeviceItem(0, 0, "Follow Global Default", "", ""));
+        inChoices.addAll(mInputs);
+        String[] inNames = new String[inChoices.size()];
+        int inSel = 0;
+        int curInType = existing != null ? existing.optInt("inType", 0) : 0;
+        String curInAddr = existing != null ? existing.optString("inAddr", "") : "";
+        for (int i = 0; i < inChoices.size(); i++) {
+            inNames[i] = inChoices.get(i).name;
+            if (inChoices.get(i).type == curInType && (curInAddr.isEmpty() || curInAddr.equalsIgnoreCase(inChoices.get(i).address))) {
+                inSel = i;
+            }
+        }
+
+        // Codec / Sample Rate override
+        final String[] fmtLabels = new String[]{
+                "Follow Default", "aptX Lossless (44.1 kHz)", "aptX Adaptive (96 kHz)",
+                "LDAC", "44.1 kHz", "48 kHz", "96 kHz"
+        };
+        final int[] fmtCodec = new int[]{-1, 100, 101, 4, -1, -1, -1};
+        final int[] fmtSr    = new int[]{0, 44100, 96000, 0, 44100, 48000, 96000};
+        int fmtSel = 0;
+        if (existing != null) {
+            int ec = existing.optInt("btCodec", -1);
+            int es = existing.optInt("sampleRate", 0);
+            for (int i = 1; i < fmtLabels.length; i++) {
+                if ((fmtCodec[i] >= 0 && fmtCodec[i] == ec) || (fmtCodec[i] < 0 && ec < 0 && fmtSr[i] == es)) {
+                    fmtSel = i;
+                    break;
+                }
+            }
+        }
+
+        final Spinner spOut = makeStyledSpinner(outNames, outSel);
+        final Spinner spIn  = makeStyledSpinner(inNames, inSel);
+        final Spinner spFmt = makeStyledSpinner(fmtLabels, fmtSel);
+
+        body.addView(makeText("Output Device (Speaker / BT / USB)", 12f, true, cTextSub));
+        body.addView(spOut);
+        body.addView(makeText("Microphone Input Device", 12f, true, cTextSub));
+        body.addView(spIn);
+        body.addView(makeText("Codec / Sample Rate Override", 12f, true, cTextSub));
+        body.addView(spFmt);
+
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle(app.label + " — Audio Profile")
+                .setView(body)
+                .setPositiveButton("Save Profile", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        try {
+                            DeviceItem od = outChoices.get(spOut.getSelectedItemPosition());
+                            DeviceItem id = inChoices.get(spIn.getSelectedItemPosition());
+                            int fi = spFmt.getSelectedItemPosition();
+                            JSONObject req = new JSONObject();
+                            req.put("pkg", app.pkg);
+                            if (od.type == 0 && id.type == 0 && fi == 0) {
+                                req.put("remove", true);
+                            } else {
+                                req.put("outType", od.type);
+                                req.put("outAddr", od.address);
+                                req.put("outName", od.name);
+                                req.put("inType", id.type);
+                                req.put("inAddr", id.address);
+                                req.put("inName", id.name);
+                                req.put("btCodec", fmtCodec[fi]);
+                                req.put("sampleRate", fmtSr[fi]);
+                            }
+                            postDaemon("/set_app_profile", req, "Saved audio profile for " + app.label);
+                        } catch (Throwable ignored) {}
+                    }
+                })
+                .setNegativeButton("Cancel", null);
+
+        if (existing != null) {
+            b.setNeutralButton("Reset to Default", new DialogInterface.OnClickListener() {
+                @Override public void onClick(DialogInterface d, int w) {
+                    try {
+                        JSONObject req = new JSONObject();
+                        req.put("pkg", app.pkg);
+                        req.put("remove", true);
+                        postDaemon("/set_app_profile", req, "Cleared custom profile for " + app.label);
+                    } catch (Throwable ignored) {}
+                }
+            });
+        }
+        b.show();
+    }
+
+    // =========================================================================
+    // WINDOWS-STYLE MIC TEST ENGINE (LIVE METER, WAVEFORM, SIDETONE, REC+PLAY)
+    // =========================================================================
+
+    private void startMicEngine(final boolean record4SecTest, final int prefMicType, final String prefMicAddr) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+            Toast.makeText(this, "Grant Microphone permission to run Mic Test", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        stopMicEngine();
+        mMicRunning = true;
+        mRecordingTest = record4SecTest;
+        if (mBtnLiveMonitor != null) mBtnLiveMonitor.setText(record4SecTest ? "Stop Test" : "Stop Monitor");
+        if (mMicResultView != null && record4SecTest) {
+            mMicResultView.setText("Recording 4-second mic test... Speak normally!");
+        }
+
+        mMicThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                AudioRecord rec = null;
+                AudioTrack sidetone = null;
+                AcousticEchoCanceler aec = null;
+                NoiseSuppressor ns = null;
+                AutomaticGainControl agc = null;
+                try {
+                    int sr = mMicSampleRate;
+                    int chMask = (mMicChannels == 2) ? AudioFormat.CHANNEL_IN_STEREO : AudioFormat.CHANNEL_IN_MONO;
+                    int minBuf = AudioRecord.getMinBufferSize(sr, chMask, AudioFormat.ENCODING_PCM_16BIT);
+                    if (minBuf <= 0) {
+                        sr = 48000;
+                        chMask = AudioFormat.CHANNEL_IN_MONO;
+                        minBuf = Math.max(3840, AudioRecord.getMinBufferSize(sr, chMask, AudioFormat.ENCODING_PCM_16BIT));
+                    }
+                    int bufSize = Math.max(minBuf * 2, 4096);
+
+                    rec = new AudioRecord.Builder()
+                            .setAudioSource(mMicSource)
+                            .setAudioFormat(new AudioFormat.Builder()
+                                    .setSampleRate(sr)
+                                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                    .setChannelMask(chMask)
+                                    .build())
+                            .setBufferSizeInBytes(bufSize)
+                            .build();
+
+                    // Route explicitly to selected input mic device!
+                    if (prefMicType > 0) {
+                        AudioDeviceInfo prefDev = findLocalDevice(AudioManager.GET_DEVICES_INPUTS, prefMicType, prefMicAddr);
+                        if (prefDev != null) rec.setPreferredDevice(prefDev);
+                    }
+
+                    // Attach real Android AudioEffects (AEC, NS, AGC)
+                    int sessionId = rec.getAudioSessionId();
+                    try {
+                        if (AcousticEchoCanceler.isAvailable()) {
+                            aec = AcousticEchoCanceler.create(sessionId);
+                            if (aec != null) aec.setEnabled(mMicAec);
+                        }
+                        if (NoiseSuppressor.isAvailable()) {
+                            ns = NoiseSuppressor.create(sessionId);
+                            if (ns != null) ns.setEnabled(mMicNs);
+                        }
+                        if (AutomaticGainControl.isAvailable()) {
+                            agc = AutomaticGainControl.create(sessionId);
+                            if (agc != null) agc.setEnabled(mMicAgc);
+                        }
+                    } catch (Throwable ignored) {}
+
+                    rec.startRecording();
+
+                    final int actualSr = rec.getSampleRate();
+                    final int actualCh = rec.getChannelCount();
+                    final int outChMask = (actualCh == 2) ? AudioFormat.CHANNEL_OUT_STEREO : AudioFormat.CHANNEL_OUT_MONO;
+                    int outMin = Math.max(2048, AudioTrack.getMinBufferSize(actualSr, outChMask, AudioFormat.ENCODING_PCM_16BIT));
+                    sidetone = new AudioTrack.Builder()
+                            .setAudioAttributes(new AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                    .build())
+                            .setAudioFormat(new AudioFormat.Builder()
+                                    .setSampleRate(actualSr)
+                                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                    .setChannelMask(outChMask)
+                                    .build())
+                            .setBufferSizeInBytes(outMin * 2)
+                            .setTransferMode(AudioTrack.MODE_STREAM)
+                            .build();
+
+                    // Route sidetone to selected output device if configured
+                    JSONObject defOut = mConfig.optJSONObject("defaultOutput");
+                    if (defOut != null && defOut.optInt("type", 0) > 0) {
+                        AudioDeviceInfo outDev = findLocalDevice(AudioManager.GET_DEVICES_OUTPUTS,
+                                defOut.optInt("type", 0), defOut.optString("address", ""));
+                        if (outDev != null) sidetone.setPreferredDevice(outDev);
+                    }
+
+                    short[] chunk = new short[1024];
+                    ByteArrayOutputStream recBytes = record4SecTest ? new ByteArrayOutputStream() : null;
+                    long startMs = System.currentTimeMillis();
+                    float sessionPeakDb = -60f;
+                    float noiseFloorDb = -60f;
+                    boolean firstFloor = true;
+                    boolean sidetonePlaying = false;
+
+                    while (mMicRunning) {
+                        int n = rec.read(chunk, 0, chunk.length);
+                        if (n <= 0) continue;
+
+                        float gainMul = (float) Math.pow(10.0, mMicGainDb / 20.0);
+                        double sumSq = 0;
+                        int peakAbs = 0;
+                        for (int i = 0; i < n; i++) {
+                            int v = Math.round(chunk[i] * gainMul);
+                            if (v > 32767) v = 32767;
+                            if (v < -32768) v = -32768;
+                            chunk[i] = (short) v;
+                            int a = Math.abs(v);
+                            if (a > peakAbs) peakAbs = a;
+                            sumSq += (double) v * (double) v;
+                        }
+
+                        double rms = Math.sqrt(sumSq / n);
+                        final float rmsDb = rms > 1.0 ? (float) (20.0 * Math.log10(rms / 32767.0)) : -60f;
+                        final float peakDb = peakAbs > 1 ? (float) (20.0 * Math.log10(peakAbs / 32767.0)) : -60f;
+                        if (peakDb > sessionPeakDb) sessionPeakDb = peakDb;
+                        if (firstFloor) { noiseFloorDb = rmsDb; firstFloor = false; }
+                        else if (rmsDb < noiseFloorDb) noiseFloorDb = noiseFloorDb * 0.92f + rmsDb * 0.08f;
+
+                        // Live Sidetone ("Listen to this device")
+                        if (mListenEnabled && !record4SecTest) {
+                            if (!sidetonePlaying) { sidetone.play(); sidetonePlaying = true; }
+                            sidetone.write(chunk, 0, n);
+                        } else if (sidetonePlaying) {
+                            sidetone.pause();
+                            sidetone.flush();
+                            sidetonePlaying = false;
+                        }
+
+                        // Record 4s clip
+                        if (record4SecTest && recBytes != null) {
+                            for (int i = 0; i < n; i++) {
+                                recBytes.write(chunk[i] & 0xFF);
+                                recBytes.write((chunk[i] >> 8) & 0xFF);
+                            }
+                        }
+
+                        // Push visual frame to UI
+                        AudioDeviceInfo routed = rec.getRoutedDevice();
+                        final String routedName = routed != null
+                                ? (routed.getProductName() + " (type " + routed.getType() + ")") : "Unknown";
+                        final float fFloor = noiseFloorDb;
+                        final float fSessPeak = sessionPeakDb;
+                        final short[] waveCopy = new short[128];
+                        int step = Math.max(1, n / waveCopy.length);
+                        for (int i = 0; i < waveCopy.length; i++) {
+                            waveCopy[i] = chunk[Math.min(n - 1, i * step)];
+                        }
+                        final long elapsed = System.currentTimeMillis() - startMs;
+
+                        mMain.post(new Runnable() {
+                            @Override public void run() {
+                                if (mMeterView != null) mMeterView.update(rmsDb, peakDb);
+                                if (mWaveView != null) mWaveView.update(waveCopy);
+                                if (mMicTelemetryView != null) {
+                                    String extra = record4SecTest
+                                            ? String.format(Locale.US, " | REC %.1fs/4.0s", Math.min(4.0f, elapsed / 1000f))
+                                            : "";
+                                    mMicTelemetryView.setText(String.format(Locale.US,
+                                            "Routed: %s\nFormat: %d Hz • %s • 16-bit%s\nRMS: %.1f dBFS  |  Peak: %.1f dBFS  |  Floor: %.1f dBFS",
+                                            routedName, actualSr, actualCh == 2 ? "Stereo" : "Mono", extra,
+                                            rmsDb, fSessPeak, fFloor));
+                                }
+                            }
+                        });
+
+                        if (record4SecTest && elapsed >= 4000) {
+                            break;
+                        }
+                    }
+
+                    if (record4SecTest && recBytes != null && recBytes.size() > 0) {
+                        byte[] raw = recBytes.toByteArray();
+                        short[] clip = new short[raw.length / 2];
+                        for (int i = 0; i < clip.length; i++) {
+                            clip[i] = (short) ((raw[i * 2] & 0xFF) | (raw[i * 2 + 1] << 8));
+                        }
+                        mLastTestClip = clip;
+                        mLastTestSampleRate = actualSr;
+                        mLastTestChannels = actualCh;
+                        mLastTestPeakDb = sessionPeakDb;
+                        mLastTestMaxPct = Math.max(0f, Math.min(100f, ((sessionPeakDb + 60f) / 60f) * 100f));
+                        mMain.post(new Runnable() {
+                            @Override public void run() {
+                                if (mMicResultView != null) {
+                                    mMicResultView.setText(String.format(Locale.US,
+                                            "Test complete: Highest %.0f%% of max volume (Peak %.1f dBFS) — Playing back...",
+                                            mLastTestMaxPct, mLastTestPeakDb));
+                                }
+                            }
+                        });
+                    }
+                } catch (final Throwable t) {
+                    mMain.post(new Runnable() {
+                        @Override public void run() {
+                            Toast.makeText(MainActivity.this, "Mic error: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                } finally {
+                    try { if (aec != null) aec.release(); } catch (Throwable ignored) {}
+                    try { if (ns != null) ns.release(); } catch (Throwable ignored) {}
+                    try { if (agc != null) agc.release(); } catch (Throwable ignored) {}
+                    try { if (rec != null) { rec.stop(); rec.release(); } } catch (Throwable ignored) {}
+                    try { if (sidetone != null) { sidetone.stop(); sidetone.release(); } } catch (Throwable ignored) {}
+                    boolean shouldReplay = record4SecTest && mLastTestClip != null && mMicRunning;
+                    mMicRunning = false;
+                    mRecordingTest = false;
+                    mMain.post(new Runnable() {
+                        @Override public void run() {
+                            if (mBtnLiveMonitor != null) mBtnLiveMonitor.setText("Live Monitor");
+                        }
+                    });
+                    if (shouldReplay) {
+                        replayLastMicClip();
+                    }
+                }
+            }
+        }, "MuyuMicTest");
+        mMicThread.start();
+    }
+
+    private void stopMicEngine() {
+        mMicRunning = false;
+        mRecordingTest = false;
+        if (mBtnLiveMonitor != null) mBtnLiveMonitor.setText("Live Monitor");
+    }
+
+    private void replayLastMicClip() {
+        final short[] clip = mLastTestClip;
+        if (clip == null || clip.length == 0) {
+            Toast.makeText(this, "No recorded test clip yet — tap 'Start 4s Test' first", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override public void run() {
+                AudioTrack track = null;
+                try {
+                    int chMask = (mLastTestChannels == 2) ? AudioFormat.CHANNEL_OUT_STEREO : AudioFormat.CHANNEL_OUT_MONO;
+                    int buf = Math.max(4096, AudioTrack.getMinBufferSize(mLastTestSampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT));
+                    track = new AudioTrack.Builder()
+                            .setAudioAttributes(new AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                    .build())
+                            .setAudioFormat(new AudioFormat.Builder()
+                                    .setSampleRate(mLastTestSampleRate)
+                                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                    .setChannelMask(chMask)
+                                    .build())
+                            .setBufferSizeInBytes(buf)
+                            .setTransferMode(AudioTrack.MODE_STREAM)
+                            .build();
+                    JSONObject defOut = mConfig.optJSONObject("defaultOutput");
+                    if (defOut != null && defOut.optInt("type", 0) > 0) {
+                        AudioDeviceInfo outDev = findLocalDevice(AudioManager.GET_DEVICES_OUTPUTS,
+                                defOut.optInt("type", 0), defOut.optString("address", ""));
+                        if (outDev != null) track.setPreferredDevice(outDev);
+                    }
+                    track.play();
+                    track.write(clip, 0, clip.length);
+                    track.stop();
+                } catch (Throwable ignored) {
+                } finally {
+                    try { if (track != null) track.release(); } catch (Throwable ignored) {}
+                }
+            }
+        }, "MuyuMicReplay").start();
+    }
+
+    private void playStereoSpeakerTest(final int outType, final String outAddr) {
+        Toast.makeText(this, "Playing Left → Right stereo test chime...", Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                AudioTrack track = null;
+                try {
+                    int sr = 48000;
+                    int framesPerCh = sr / 2; // 0.5s left, 0.5s right
+                    short[] pcm = new short[framesPerCh * 2 * 2]; // stereo interleaved
+                    for (int i = 0; i < framesPerCh; i++) {
+                        double env = Math.sin(Math.PI * i / framesPerCh);
+                        short sL = (short) (Math.sin(2.0 * Math.PI * 523.25 * i / sr) * 14000 * env);
+                        pcm[i * 2] = sL;
+                        pcm[i * 2 + 1] = 0;
+                    }
+                    int off = framesPerCh * 2;
+                    for (int i = 0; i < framesPerCh; i++) {
+                        double env = Math.sin(Math.PI * i / framesPerCh);
+                        short sR = (short) (Math.sin(2.0 * Math.PI * 659.25 * i / sr) * 14000 * env);
+                        pcm[off + i * 2] = 0;
+                        pcm[off + i * 2 + 1] = sR;
+                    }
+                    track = new AudioTrack.Builder()
+                            .setAudioAttributes(new AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                    .build())
+                            .setAudioFormat(new AudioFormat.Builder()
+                                    .setSampleRate(sr)
+                                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                                    .build())
+                            .setBufferSizeInBytes(pcm.length * 2)
+                            .setTransferMode(AudioTrack.MODE_STATIC)
+                            .build();
+                    if (outType > 0) {
+                        AudioDeviceInfo dev = findLocalDevice(AudioManager.GET_DEVICES_OUTPUTS, outType, outAddr);
+                        if (dev != null) track.setPreferredDevice(dev);
+                    }
+                    track.write(pcm, 0, pcm.length);
+                    track.play();
+                    Thread.sleep(1150);
+                    track.stop();
+                } catch (Throwable ignored) {
+                } finally {
+                    try { if (track != null) track.release(); } catch (Throwable ignored) {}
+                }
+            }
+        }, "MuyuSpeakerTest").start();
+    }
+
+    // =========================================================================
+    // DAEMON HTTP IPC CLIENT
+    // =========================================================================
+
+    private void fetchDaemonStatus() {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    JSONObject res = httpJson("GET", "/status", null);
+                    if (res != null && res.optBoolean("ok", false)) {
+                        mDaemonOk = true;
+                        mActiveStatus = res.optString("activeStatus", "Default Profile");
+                        mConfig = res.optJSONObject("config") != null ? res.optJSONObject("config") : new JSONObject();
+                        mBtCodecInfo = res.optJSONObject("btCodecInfo") != null ? res.optJSONObject("btCodecInfo") : new JSONObject();
+                        parseDevices(res.optJSONArray("outputs"), mOutputs);
+                        parseDevices(res.optJSONArray("inputs"), mInputs);
+                    } else {
+                        mDaemonOk = false;
+                        populateLocalDevicesFallback();
+                    }
+                } catch (Throwable t) {
+                    mDaemonOk = false;
+                    populateLocalDevicesFallback();
+                }
+                mMain.post(new Runnable() {
+                    @Override public void run() {
+                        updateHeaderSummaries();
+                        renderActiveTab();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void postDaemon(final String path, final JSONObject payload, final String okToast) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    final JSONObject res = httpJson("POST", path, payload);
+                    mMain.post(new Runnable() {
+                        @Override public void run() {
+                            if (res != null && res.optBoolean("ok", false)) {
+                                Toast.makeText(MainActivity.this, okToast, Toast.LENGTH_SHORT).show();
+                            } else {
+                                Toast.makeText(MainActivity.this, "Daemon not reachable (reboot after install)", Toast.LENGTH_SHORT).show();
+                            }
+                            fetchDaemonStatus();
+                        }
+                    });
+                } catch (Throwable t) {
+                    mMain.post(new Runnable() {
+                        @Override public void run() {
+                            Toast.makeText(MainActivity.this, "Error: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                }
+            }
+        }).start();
+    }
+
+    private JSONObject httpJson(String method, String path, JSONObject body) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(DAEMON_URL + path).openConnection();
+        conn.setConnectTimeout(1500);
+        conn.setReadTimeout(2500);
+        conn.setRequestMethod(method);
+        if (body != null) {
+            conn.setDoOutput(true);
+            byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setFixedLengthStreamingMode(bytes.length);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(bytes);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+        }
+        conn.disconnect();
+        return new JSONObject(sb.toString());
+    }
+
+    private void parseDevices(JSONArray arr, List<DeviceItem> dest) {
+        dest.clear();
+        if (arr == null) return;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject o = arr.optJSONObject(i);
+            if (o == null) continue;
+            DeviceItem d = new DeviceItem(
+                    o.optInt("id", 0),
+                    o.optInt("type", 0),
+                    o.optString("name", "Audio Device"),
+                    o.optString("typeLabel", ""),
+                    o.optString("address", ""));
+            JSONArray srs = o.optJSONArray("sampleRates");
+            if (srs != null) for (int k = 0; k < srs.length(); k++) d.sampleRates.add(srs.optInt(k));
+            dest.add(d);
+        }
+    }
+
+    private void populateLocalDevicesFallback() {
+        mOutputs.clear();
+        mInputs.clear();
+        if (mAudio == null) return;
+        for (AudioDeviceInfo d : mAudio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            if (d.getType() == AudioDeviceInfo.TYPE_TELEPHONY || d.getType() == 25) continue;
+            mOutputs.add(new DeviceItem(d.getId(), d.getType(), String.valueOf(d.getProductName()), "Type " + d.getType(), d.getAddress()));
+        }
+        for (AudioDeviceInfo d : mAudio.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
+            if (d.getType() == AudioDeviceInfo.TYPE_TELEPHONY || d.getType() == 25) continue;
+            mInputs.add(new DeviceItem(d.getId(), d.getType(), String.valueOf(d.getProductName()), "Type " + d.getType(), d.getAddress()));
+        }
+    }
+
+    private void updateHeaderSummaries() {
+        if (mStatusPill != null) {
+            mStatusPill.setText(mDaemonOk ? ("● " + mActiveStatus) : "● Daemon Offline");
+            mStatusPill.setBackground(makeRoundedBg(mDaemonOk ? cAccentSoft : cCardAlt, dp(16), 0, 0));
+            mStatusPill.setTextColor(mDaemonOk ? cText : cRed);
+        }
+        JSONObject defOut = mConfig.optJSONObject("defaultOutput");
+        JSONObject defIn = mConfig.optJSONObject("defaultInput");
+        if (mSummaryOut != null) {
+            String outStr = defOut != null ? defOut.optString("name", "System Default (Auto)") : "System Default (Auto)";
+            if (mBtCodecInfo.has("codecName") && (defOut == null || defOut.optInt("type", 0) == 0 || defOut.optInt("type", 0) == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)) {
+                outStr += " • " + mBtCodecInfo.optString("codecName");
+            }
+            mSummaryOut.setText(outStr);
+        }
+        if (mSummaryIn != null) {
+            String inStr = defIn != null ? defIn.optString("name", "System Default (Auto)") : "System Default (Auto)";
+            int sr = defIn != null ? defIn.optInt("sampleRate", 48000) : 48000;
+            inStr += " • " + (sr / 1000f) + " kHz";
+            mSummaryIn.setText(inStr);
+        }
+    }
+
+    private void loadInstalledAppsAsync() {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                PackageManager pm = getPackageManager();
+                Intent intent = new Intent(Intent.ACTION_MAIN, null);
+                intent.addCategory(Intent.CATEGORY_LAUNCHER);
+                List<ResolveInfo> ris = pm.queryIntentActivities(intent, 0);
+                List<AppItem> items = new ArrayList<AppItem>();
+                for (ResolveInfo ri : ris) {
+                    if (ri.activityInfo == null) continue;
+                    String pkg = ri.activityInfo.packageName;
+                    if (getPackageName().equals(pkg)) continue;
+                    boolean dup = false;
+                    for (AppItem x : items) if (x.pkg.equals(pkg)) { dup = true; break; }
+                    if (dup) continue;
+                    String label = String.valueOf(ri.loadLabel(pm));
+                    Drawable icon = ri.loadIcon(pm);
+                    items.add(new AppItem(pkg, label, icon));
+                }
+                mAllApps.clear();
+                mAllApps.addAll(items);
+                mMain.post(new Runnable() {
+                    @Override public void run() {
+                        if (mTabIndex == 2) renderActiveTab();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private AudioDeviceInfo findLocalDevice(int flags, int type, String addr) {
+        if (mAudio == null) return null;
+        AudioDeviceInfo fb = null;
+        for (AudioDeviceInfo d : mAudio.getDevices(flags)) {
+            if (d.getType() == type) {
+                if (addr != null && !addr.isEmpty() && addr.equalsIgnoreCase(d.getAddress())) return d;
+                if (fb == null) fb = d;
+            }
+        }
+        return fb;
+    }
+
+    // =========================================================================
+    // CUSTOM 60FPS CANVAS WIDGETS: WINDOWS-STYLE dBFS VU METER & WAVEFORM
+    // =========================================================================
+
+    private final class MicMeterView extends View {
+        private float mRmsNorm = 0f;
+        private float mPeakHoldNorm = 0f;
+        private long mPeakHoldTs = 0L;
+        private final Paint pBg = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint pFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint pTick = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint pTxt = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF r = new RectF();
+
+        MicMeterView(Context ctx) {
+            super(ctx);
+            pTxt.setTextSize(sp(9.5f));
+            pTxt.setTypeface(Typeface.MONOSPACE);
+        }
+
+        void update(float rmsDb, float peakDb) {
+            float rn = Math.max(0f, Math.min(1f, (rmsDb + 60f) / 60f));
+            float pn = Math.max(0f, Math.min(1f, (peakDb + 60f) / 60f));
+            mRmsNorm = mRmsNorm * 0.45f + rn * 0.55f;
+            long now = System.currentTimeMillis();
+            if (pn >= mPeakHoldNorm || now - mPeakHoldTs > 950) {
+                mPeakHoldNorm = pn;
+                mPeakHoldTs = now;
+            }
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            float w = getWidth();
+            float barH = dp(16);
+            float rad = barH / 2f;
+
+            pBg.setColor(cCardAlt);
+            r.set(0, 0, w, barH);
+            c.drawRoundRect(r, rad, rad, pBg);
+
+            if (mRmsNorm > 0.005f) {
+                float fw = Math.max(barH, w * mRmsNorm);
+                pFill.setShader(new LinearGradient(0, 0, w, 0,
+                        new int[]{cGood, cAccent, cWarn, cRed},
+                        new float[]{0f, 0.55f, 0.82f, 0.98f}, Shader.TileMode.CLAMP));
+                r.set(0, 0, Math.min(w, fw), barH);
+                c.drawRoundRect(r, rad, rad, pFill);
+                pFill.setShader(null);
+            }
+
+            // Peak-hold marker tick
+            if (mPeakHoldNorm > 0.01f) {
+                float px = Math.max(dp(2), Math.min(w - dp(3), w * mPeakHoldNorm));
+                pTick.setColor(mPeakHoldNorm > 0.92f ? cRed : cText);
+                r.set(px - dp(1.5f), 0, px + dp(1.5f), barH);
+                c.drawRoundRect(r, dp(1.5f), dp(1.5f), pTick);
+            }
+
+            // dBFS Scale ticks (-60, -40, -20, -6, 0 dB)
+            pTxt.setColor(cTextSub);
+            String[] marks = new String[]{"-60", "-40", "-20", "-6", "0 dB"};
+            float[] pos = new float[]{0f, 0.333f, 0.666f, 0.90f, 1f};
+            for (int i = 0; i < marks.length; i++) {
+                float x = w * pos[i];
+                if (i == 0) pTxt.setTextAlign(Paint.Align.LEFT);
+                else if (i == marks.length - 1) pTxt.setTextAlign(Paint.Align.RIGHT);
+                else pTxt.setTextAlign(Paint.Align.CENTER);
+                c.drawText(marks[i], x, barH + dp(14), pTxt);
+            }
+        }
+    }
+
+    private final class WaveformView extends View {
+        private short[] mSamples = new short[128];
+        private final Paint pBg = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint pGrid = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint pWave = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path mPath = new Path();
+        private final RectF r = new RectF();
+
+        WaveformView(Context ctx) {
+            super(ctx);
+            pWave.setStyle(Paint.Style.STROKE);
+            pWave.setStrokeWidth(dp(2));
+            pWave.setStrokeCap(Paint.Cap.ROUND);
+            pWave.setStrokeJoin(Paint.Join.ROUND);
+            pGrid.setStrokeWidth(dp(1));
+        }
+
+        void update(short[] samples) {
+            mSamples = samples;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            float w = getWidth();
+            float h = getHeight();
+            float mid = h / 2f;
+
+            pBg.setColor(cCardAlt);
+            r.set(0, 0, w, h);
+            c.drawRoundRect(r, dp(12), dp(12), pBg);
+
+            pGrid.setColor(cBorder);
+            c.drawLine(dp(8), mid, w - dp(8), mid, pGrid);
+
+            if (mSamples == null || mSamples.length < 2) return;
+            pWave.setColor(cAccent);
+            mPath.reset();
+            float dx = (w - dp(16)) / (float) (mSamples.length - 1);
+            for (int i = 0; i < mSamples.length; i++) {
+                float x = dp(8) + i * dx;
+                float norm = Math.max(-1f, Math.min(1f, mSamples[i] / 24000f));
+                float y = mid - norm * (mid - dp(8));
+                if (i == 0) mPath.moveTo(x, y);
+                else mPath.lineTo(x, y);
+            }
+            c.drawPath(mPath, pWave);
+        }
+    }
+
+    // =========================================================================
+    // UI COMPONENT FACTORIES
+    // =========================================================================
+
+    private LinearLayout makeCard(int bgColor) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(makeRoundedBg(bgColor, dp(22), cBorder, dp(1)));
+        card.setPadding(dp(18), dp(16), dp(18), dp(16));
+        return card;
+    }
+
+    private View makeSectionHeader(String title, String sub) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, 0, 0, dp(8));
+        box.addView(makeText(title, 16f, true, cText));
+        if (sub != null && !sub.isEmpty()) {
+            TextView s = makeText(sub, 12f, false, cTextSub);
+            s.setPadding(0, dp(2), 0, 0);
+            box.addView(s);
+        }
+        return box;
+    }
+
+    private View makeDeviceRow(String name, String subtitle, boolean selected, View.OnClickListener onClick) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(makeRoundedBg(selected ? cAccentSoft : cCardAlt, dp(16),
+                selected ? cAccent : 0, selected ? dp(1.5f) : 0));
+        row.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(6), 0, 0);
+        row.setLayoutParams(lp);
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        texts.addView(makeText(name, 14f, true, cText));
+        texts.addView(makeText(subtitle, 11.5f, false, selected ? cText : cTextSub));
+        row.addView(texts);
+
+        TextView dot = makeChip(selected ? "Active ✓" : "Select",
+                selected ? cAccent : cCard, selected ? cOnAccent : cTextSub);
+        row.addView(dot);
+        row.setOnClickListener(onClick);
+        return row;
+    }
+
+    private View makeLabeledRow(String label, View control) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(6), 0, dp(6));
+        TextView tv = makeText(label, 13.5f, false, cText);
+        tv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(tv);
+        row.addView(control);
+        return row;
+    }
+
+    private View makeSwitchRow(String title, String sub, Switch sw) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(7), 0, dp(7));
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        box.setPadding(0, 0, dp(10), 0);
+        box.addView(makeText(title, 13.5f, true, cText));
+        box.addView(makeText(sub, 11.5f, false, cTextSub));
+        row.addView(box);
+        row.addView(sw);
+        return row;
+    }
+
+    private Spinner makeStyledSpinner(String[] items, int selectedIdx) {
+        Spinner sp = new Spinner(this);
+        ArrayAdapter<String> ad = new ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, items) {
+            @Override public View getView(int p, View cv, ViewGroup parent) {
+                TextView tv = (TextView) super.getView(p, cv, parent);
+                tv.setTextColor(cText);
+                tv.setTextSize(13f);
+                return tv;
+            }
+            @Override public View getDropDownView(int p, View cv, ViewGroup parent) {
+                TextView tv = (TextView) super.getDropDownView(p, cv, parent);
+                tv.setTextColor(cText);
+                tv.setBackgroundColor(cCard);
+                tv.setPadding(dp(14), dp(12), dp(14), dp(12));
+                return tv;
+            }
+        };
+        ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        sp.setAdapter(ad);
+        sp.setSelection(Math.max(0, Math.min(items.length - 1, selectedIdx)));
+        sp.setBackground(makeRoundedBg(cCardAlt, dp(12), cBorder, dp(1)));
+        sp.setPadding(dp(10), dp(6), dp(10), dp(6));
+        return sp;
+    }
+
+    private TextView makePrimaryButton(String label, int bg, int fg) {
+        TextView btn = makeText(label, 13.5f, true, fg);
+        btn.setGravity(Gravity.CENTER);
+        btn.setBackground(makeRoundedBg(bg, dp(22), 0, 0));
+        btn.setPadding(dp(14), dp(12), dp(14), dp(12));
+        return btn;
+    }
+
+    private TextView makeChip(String label, int bg, int fg) {
+        TextView tv = makeText(label, 11.5f, true, fg);
+        tv.setBackground(makeRoundedBg(bg, dp(16), 0, 0));
+        tv.setPadding(dp(11), dp(6), dp(11), dp(6));
+        return tv;
+    }
+
+    private TextView makeText(String s, float spSize, boolean bold, int color) {
+        TextView tv = new TextView(this);
+        tv.setText(s);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, spSize);
+        tv.setTypeface(Typeface.create("sans-serif-medium", bold ? Typeface.BOLD : Typeface.NORMAL));
+        tv.setTextColor(color);
+        return tv;
+    }
+
+    private GradientDrawable makeRoundedBg(int fillColor, float radiusPx, int strokeColor, int strokeWidthPx) {
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(fillColor);
+        gd.setCornerRadius(radiusPx);
+        if (strokeWidthPx > 0 && strokeColor != 0) {
+            gd.setStroke(strokeWidthPx, strokeColor);
+        }
+        return gd;
+    }
+
+    private void addMarginTop(View v, int topPx) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, topPx, 0, 0);
+        v.setLayoutParams(lp);
+    }
+
+    private int dp(float d) {
+        return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, d, getResources().getDisplayMetrics()));
+    }
+
+    private float sp(float s) {
+        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, s, getResources().getDisplayMetrics());
+    }
+
+    private static int indexOf(int[] arr, int val) {
+        for (int i = 0; i < arr.length; i++) if (arr[i] == val) return i;
+        return 0;
+    }
+
+    private static int sysColor(Resources res, String name, int fallback) {
+        try {
+            int id = res.getIdentifier(name, "color", "android");
+            if (id != 0) return res.getColor(id, null);
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    private static int withAlpha(int c, int a) {
+        return (c & 0x00FFFFFF) | ((a & 0xFF) << 24);
+    }
+
+    private static int blend(int a, int b, float ratio) {
+        int r = Math.round(Color.red(a) * (1f - ratio) + Color.red(b) * ratio);
+        int g = Math.round(Color.green(a) * (1f - ratio) + Color.green(b) * ratio);
+        int bl = Math.round(Color.blue(a) * (1f - ratio) + Color.blue(b) * ratio);
+        return Color.rgb(r, g, bl);
+    }
+}

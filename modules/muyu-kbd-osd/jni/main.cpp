@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "dex_payload.h"
@@ -136,6 +137,18 @@ static void companionHandler(int clientFd) {
 
     scanKeyboardNodes(nodes, &nodeCount);
 
+    int lastCapsLed = -1;
+    bool sawCapsKeyRecently = false;
+    struct timespec lastCapsKeyTs = {0, 0};
+
+    // Seed initial LED_CAPSL state without triggering OSD
+    for (int i = 0; i < nodeCount; ++i) {
+        uint8_t leds[(LED_MAX / 8) + 1] = {0};
+        if (ioctl(nodes[i].fd, EVIOCGLED(sizeof(leds)), leds) >= 0) {
+            lastCapsLed = (leds[LED_CAPSL / 8] & (1u << (LED_CAPSL % 8))) ? 1 : 0;
+        }
+    }
+
     while (true) {
         struct pollfd pfds[MAX_EVDEVS + 1];
         pfds[0].fd = clientFd;
@@ -169,7 +182,6 @@ static void companionHandler(int clientFd) {
         }
 
         if (rc == 0) {
-            // Periodic rescan for newly attached/reattached keyboards
             scanKeyboardNodes(nodes, &nodeCount);
             continue;
         }
@@ -192,28 +204,32 @@ static void companionHandler(int clientFd) {
                     break;
                 }
                 if (n != (ssize_t) sizeof(ev)) break;
-                if (ev.type != EV_KEY) continue;
 
                 uint8_t outEvt = 0;
-                if (ev.code == KEY_VOLUMEUP && (ev.value == 1 || ev.value == 2)) {
-                    outEvt = EVT_VOL_UP;
-                } else if (ev.code == KEY_VOLUMEDOWN && (ev.value == 1 || ev.value == 2)) {
-                    outEvt = EVT_VOL_DOWN;
-                } else if (ev.code == KEY_MUTE && ev.value == 1) {
-                    outEvt = EVT_VOL_MUTE;
-                } else if (ev.code == KEY_BRIGHTNESSUP && (ev.value == 1 || ev.value == 2)) {
-                    outEvt = EVT_BRI_UP;
-                } else if (ev.code == KEY_BRIGHTNESSDOWN && (ev.value == 1 || ev.value == 2)) {
-                    outEvt = EVT_BRI_DOWN;
-                } else if (ev.code == KEY_CAPSLOCK && ev.value == 1) {
-                    // Wait 30ms so kernel/Android toggles hardware LED_CAPSL bit
-                    usleep(30 * 1000);
-                    uint8_t leds[(LED_MAX / 8) + 1] = {0};
-                    if (ioctl(nodes[i].fd, EVIOCGLED(sizeof(leds)), leds) >= 0) {
-                        bool capsOn = (leds[LED_CAPSL / 8] & (1u << (LED_CAPSL % 8))) != 0;
-                        outEvt = capsOn ? EVT_CAPS_ON : EVT_CAPS_OFF;
-                    } else {
-                        outEvt = EVT_CAPS_ON;
+
+                // Authoritative Caps Lock state directly from kernel EV_LED (never inverted!)
+                if (ev.type == EV_LED && ev.code == LED_CAPSL) {
+                    int val = ev.value ? 1 : 0;
+                    if (val != lastCapsLed) {
+                        lastCapsLed = val;
+                        outEvt = val ? EVT_CAPS_ON : EVT_CAPS_OFF;
+                        sawCapsKeyRecently = false;
+                    }
+                } else if (ev.type == EV_KEY) {
+                    if (ev.code == KEY_VOLUMEUP && (ev.value == 1 || ev.value == 2)) {
+                        outEvt = EVT_VOL_UP;
+                    } else if (ev.code == KEY_VOLUMEDOWN && (ev.value == 1 || ev.value == 2)) {
+                        outEvt = EVT_VOL_DOWN;
+                    } else if (ev.code == KEY_MUTE && ev.value == 1) {
+                        outEvt = EVT_VOL_MUTE;
+                    } else if (ev.code == KEY_BRIGHTNESSUP && (ev.value == 1 || ev.value == 2)) {
+                        outEvt = EVT_BRI_UP;
+                    } else if (ev.code == KEY_BRIGHTNESSDOWN && (ev.value == 1 || ev.value == 2)) {
+                        outEvt = EVT_BRI_DOWN;
+                    } else if (ev.code == KEY_CAPSLOCK && ev.value == 0) {
+                        // Fallback ONLY for keyboards that don't emit EV_LED back to evdev
+                        clock_gettime(CLOCK_MONOTONIC, &lastCapsKeyTs);
+                        sawCapsKeyRecently = true;
                     }
                 }
 
@@ -225,6 +241,26 @@ static void companionHandler(int clientFd) {
                     }
                 }
             }
+        }
+
+        // If KEY_CAPSLOCK was released on a keyboard without EV_LED echo, read EVIOCGLED after 60ms
+        if (sawCapsKeyRecently) {
+            usleep(60 * 1000);
+            for (int i = 0; i < nodeCount; ++i) {
+                uint8_t leds[(LED_MAX / 8) + 1] = {0};
+                if (ioctl(nodes[i].fd, EVIOCGLED(sizeof(leds)), leds) >= 0) {
+                    int val = (leds[LED_CAPSL / 8] & (1u << (LED_CAPSL % 8))) ? 1 : 0;
+                    if (val != lastCapsLed) {
+                        lastCapsLed = val;
+                        if (!sendEvent(clientFd, val ? EVT_CAPS_ON : EVT_CAPS_OFF)) {
+                            closeAllNodes(nodes, &nodeCount);
+                            close(clientFd);
+                            return;
+                        }
+                    }
+                }
+            }
+            sawCapsKeyRecently = false;
         }
 
         if (needRescan) {

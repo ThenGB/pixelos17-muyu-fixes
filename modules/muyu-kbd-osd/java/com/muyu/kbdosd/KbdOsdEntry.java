@@ -32,6 +32,8 @@ import android.util.Log;
 import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
@@ -49,9 +51,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Pure-Zygisk Adaptive Monet Hardware-Keyboard HUD Overlay for com.android.systemui.
- * Replaces stock Volume & Brightness dialogs when triggered from physical/magnetic keyboard
- * and adds an adaptive Caps Lock ON/OFF HUD — zero Vector/LSPosed required.
+ * Pure-Zygisk Adaptive Monet Interactive Hardware-Keyboard HUD Overlay for com.android.systemui.
+ * v1.1.0:
+ *  - Authoritative Caps Lock state directly from EV_LED (never inverted)
+ *  - Real-time VOLUME_CHANGED_ACTION + fallback adjustStreamVolume (volume always changes & updates live)
+ *  - Fully interactive touch scrubbing on Volume & Brightness bars + tap Speaker icon to Mute/Unmute
  */
 public final class KbdOsdEntry {
     private static final String TAG = "MuyuKbdOSD";
@@ -70,14 +74,14 @@ public final class KbdOsdEntry {
     private static final int MODE_BRIGHTNESS = 2;
     private static final int MODE_CAPS = 3;
 
-    // AOSP Gamma BrightnessUtils constants (matches QS brightness slider 1:1)
+    // AOSP Gamma BrightnessUtils constants (1:1 with QS brightness slider)
     private static final float GAMMA_R = 0.5f;
     private static final float GAMMA_A = 0.17883277f;
     private static final float GAMMA_B = 0.28466892f;
     private static final float GAMMA_C = 0.55991073f;
 
     private static final long SUPPRESS_WINDOW_MS = 1400L;
-    private static final long AUTO_HIDE_MS = 1700L;
+    private static final long AUTO_HIDE_MS = 1850L;
 
     private static final AtomicBoolean sInstalled = new AtomicBoolean(false);
     private static final Handler sMain = new Handler(Looper.getMainLooper());
@@ -85,6 +89,8 @@ public final class KbdOsdEntry {
     private static volatile Application sApp;
     private static volatile long sLastKbdVolumeMs = 0L;
     private static volatile long sLastKbdBrightnessMs = 0L;
+    private static volatile long sLastVolumeBroadcastMs = 0L;
+    private static volatile int sActiveStream = AudioManager.STREAM_MUSIC;
     private static volatile boolean sVolumeHookReady = false;
     private static volatile int sVolumeHookAttempts = 0;
 
@@ -101,9 +107,10 @@ public final class KbdOsdEntry {
                 try {
                     sHud = new OsdWindowController(app);
                     installBrightnessDialogSuppressor(app);
+                    installVolumeChangeReceiver(app);
                     installPreviewReceiver(app);
                     scheduleVolumeCallbackHook();
-                    Log.i(TAG, "Adaptive Keyboard OSD installed in " + app.getPackageName());
+                    Log.i(TAG, "Adaptive Keyboard OSD v1.1.0 installed in " + app.getPackageName());
                 } catch (Throwable t) {
                     Log.e(TAG, "Failed to install KbdOsdEntry", t);
                 }
@@ -112,7 +119,7 @@ public final class KbdOsdEntry {
     }
 
     /**
-     * Called from native companion reader thread whenever a hardware keyboard key fires.
+     * Called from native companion reader thread whenever a hardware keyboard key or LED fires.
      */
     public static void onHardwareKey(final int eventCode) {
         final long now = SystemClock.uptimeMillis();
@@ -132,23 +139,17 @@ public final class KbdOsdEntry {
                         case EVT_VOL_DOWN:
                         case EVT_VOL_MUTE:
                             if (!sVolumeHookReady) tryInstallVolumeCallbackHook();
-                            // Slight delay so AudioService applies the volume step first
-                            sMain.postDelayed(new Runnable() {
-                                @Override public void run() { showLiveVolumeHud(); }
-                            }, 35);
-                            sMain.postDelayed(new Runnable() {
-                                @Override public void run() { showLiveVolumeHud(); }
-                            }, 120);
+                            handleKeyboardVolumeKey(eventCode, now);
                             break;
 
                         case EVT_BRI_UP:
                         case EVT_BRI_DOWN:
                             sMain.postDelayed(new Runnable() {
                                 @Override public void run() { showLiveBrightnessHud(); }
-                            }, 45);
+                            }, 40);
                             sMain.postDelayed(new Runnable() {
                                 @Override public void run() { showLiveBrightnessHud(); }
-                            }, 150);
+                            }, 160);
                             break;
 
                         case EVT_CAPS_ON:
@@ -166,33 +167,85 @@ public final class KbdOsdEntry {
         });
     }
 
-    private static void showLiveVolumeHud() {
+    private static void handleKeyboardVolumeKey(final int eventCode, final long eventTs) {
+        final AudioManager am = (AudioManager) sApp.getSystemService(Context.AUDIO_SERVICE);
+        if (am == null) return;
+
+        final int stream = resolveTargetAudioStream(am);
+        sActiveStream = stream;
+        final int volBefore = am.getStreamVolume(stream);
+        final int maxVol = Math.max(1, am.getStreamMaxVolume(stream));
+        final boolean muteBefore = am.isStreamMute(stream);
+
+        // Immediately show current HUD so response feels instant, then verify/fallback if OS didn't step volume
+        showLiveVolumeHud(stream);
+
+        sMain.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (sApp == null || sHud == null) return;
+                int volAfter = am.getStreamVolume(stream);
+                boolean muteAfter = am.isStreamMute(stream);
+                boolean broadcastSeen = (sLastVolumeBroadcastMs >= eventTs);
+
+                if (!broadcastSeen && volAfter == volBefore && muteAfter == muteBefore) {
+                    // Fallback: if an app or policy swallowed the key without stepping volume, step it directly!
+                    boolean atBoundary = (eventCode == EVT_VOL_UP && volBefore >= maxVol)
+                            || (eventCode == EVT_VOL_DOWN && volBefore <= 0);
+                    if (!atBoundary) {
+                        int dir = (eventCode == EVT_VOL_UP) ? AudioManager.ADJUST_RAISE
+                                : (eventCode == EVT_VOL_DOWN) ? AudioManager.ADJUST_LOWER
+                                : AudioManager.ADJUST_TOGGLE_MUTE;
+                        try {
+                            am.adjustStreamVolume(stream, dir, 0 /* NO FLAG_SHOW_UI */);
+                            Log.i(TAG, "Applied direct volume fallback stream=" + stream + " dir=" + dir);
+                        } catch (Throwable t) {
+                            Log.w(TAG, "Fallback adjustStreamVolume failed", t);
+                        }
+                    }
+                }
+                showLiveVolumeHud(stream);
+            }
+        }, 85);
+
+        // Catch slow Bluetooth AVRCP Absolute Volume updates
+        sMain.postDelayed(new Runnable() {
+            @Override public void run() { showLiveVolumeHud(sActiveStream); }
+        }, 240);
+    }
+
+    private static int resolveTargetAudioStream(AudioManager am) {
+        int mode = am.getMode();
+        if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION) {
+            return AudioManager.STREAM_VOICE_CALL;
+        }
+        return AudioManager.STREAM_MUSIC;
+    }
+
+    private static void showLiveVolumeHud(int stream) {
         if (sApp == null || sHud == null) return;
+        if (sHud.isDragging()) return;
         AudioManager am = (AudioManager) sApp.getSystemService(Context.AUDIO_SERVICE);
         if (am == null) return;
 
-        int stream = AudioManager.STREAM_MUSIC;
-        int mode = am.getMode();
-        if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION) {
-            stream = AudioManager.STREAM_VOICE_CALL;
-        }
-
+        sActiveStream = stream;
         int cur = am.getStreamVolume(stream);
         int max = am.getStreamMaxVolume(stream);
         if (max <= 0) max = 15;
         boolean muted = (cur <= 0) || am.isStreamMute(stream);
         float frac = muted ? 0f : Math.max(0f, Math.min(1f, (float) cur / (float) max));
 
-        String title;
-        if (stream == AudioManager.STREAM_VOICE_CALL) {
-            title = "Call Volume";
-        } else if (isBluetoothAudioActive(am)) {
-            title = "Bluetooth Audio";
-        } else {
-            title = "Volume";
-        }
-
+        String title = streamDisplayTitle(am, stream);
         sHud.showSlider(MODE_VOLUME, title, frac, muted);
+    }
+
+    private static String streamDisplayTitle(AudioManager am, int stream) {
+        if (stream == AudioManager.STREAM_VOICE_CALL) return "Call Volume";
+        if (stream == AudioManager.STREAM_RING) return "Ring Volume";
+        if (stream == AudioManager.STREAM_ALARM) return "Alarm Volume";
+        if (stream == AudioManager.STREAM_NOTIFICATION) return "Notifications";
+        if (isBluetoothAudioActive(am)) return "Bluetooth Audio";
+        return "Volume";
     }
 
     private static boolean isBluetoothAudioActive(AudioManager am) {
@@ -215,11 +268,13 @@ public final class KbdOsdEntry {
 
     private static void showLiveBrightnessHud() {
         if (sApp == null || sHud == null) return;
+        if (sHud.isDragging()) return;
         float frac = readPerceptualBrightness(sApp);
         sHud.showSlider(MODE_BRIGHTNESS, "Brightness", frac, false);
     }
 
-    private static float readPerceptualBrightness(Context ctx) {
+    private static float[] readBrightnessRange(Context ctx) {
+        float[] out = new float[]{0f, 1f, -1f}; // min, max, cur
         try {
             DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
             Display disp = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
@@ -228,17 +283,21 @@ public final class KbdOsdEntry {
                 if (getInfo != null) {
                     Object info = getInfo.invoke(disp);
                     if (info != null) {
-                        float val = getFloatField(info, "brightness", -1f);
-                        float min = getFloatField(info, "brightnessMinimum", 0f);
-                        float max = getFloatField(info, "brightnessMaximum", 1f);
-                        if (val >= 0f && max > min) {
-                            return convertLinearToGammaFloat(val, min, max);
-                        }
+                        out[0] = getFloatField(info, "brightnessMinimum", 0f);
+                        out[1] = getFloatField(info, "brightnessMaximum", 1f);
+                        out[2] = getFloatField(info, "brightness", -1f);
                     }
                 }
             }
         } catch (Throwable ignored) {}
+        return out;
+    }
 
+    private static float readPerceptualBrightness(Context ctx) {
+        float[] r = readBrightnessRange(ctx);
+        if (r[2] >= 0f && r[1] > r[0]) {
+            return convertLinearToGammaFloat(r[2], r[0], r[1]);
+        }
         try {
             int raw = Settings.System.getInt(ctx.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128);
             return Math.max(0f, Math.min(1f, raw / 255f));
@@ -246,11 +305,36 @@ public final class KbdOsdEntry {
         return 0.5f;
     }
 
+    private static void applyPerceptualBrightness(Context ctx, float gammaFrac) {
+        float clamped = Math.max(0f, Math.min(1f, gammaFrac));
+        float[] r = readBrightnessRange(ctx);
+        float min = r[0];
+        float max = (r[1] > r[0]) ? r[1] : 1f;
+        float linear = convertGammaToLinearFloat(clamped, min, max);
+
+        try {
+            DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+            if (dm != null) {
+                Method setBri = findMethod(dm.getClass(), "setBrightness", int.class, float.class);
+                if (setBri != null) {
+                    setBri.invoke(dm, Display.DEFAULT_DISPLAY, linear);
+                    return;
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "DisplayManager.setBrightness failed", t);
+        }
+
+        try {
+            int raw = Math.max(1, Math.min(255, Math.round(clamped * 255f)));
+            Settings.System.putInt(ctx.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, raw);
+        } catch (Throwable ignored) {}
+    }
+
     private static float convertLinearToGammaFloat(float val, float min, float max) {
         float norm = (val - min) / (max - min);
         if (norm <= 0f) return 0f;
         if (norm >= 1f) return 1f;
-        // Map [0,1] -> [0,12] per AOSP BrightnessUtils
         float normalizedVal = norm * 12f;
         float ret;
         if (normalizedVal <= 1f) {
@@ -261,17 +345,53 @@ public final class KbdOsdEntry {
         return Math.max(0f, Math.min(1f, ret));
     }
 
+    private static float convertGammaToLinearFloat(float gamma, float min, float max) {
+        float ret;
+        if (gamma <= GAMMA_R) {
+            ret = (gamma / GAMMA_R) * (gamma / GAMMA_R);
+        } else {
+            ret = (float) Math.exp((gamma - GAMMA_C) / GAMMA_A) + GAMMA_B;
+        }
+        float norm = Math.max(0f, Math.min(1f, ret / 12f));
+        return min + norm * (max - min);
+    }
+
     // =========================================================================
-    // STOCK DIALOG SUPPRESSORS (KEYBOARD-TRIGGERED ONLY!)
+    // LIVE VOLUME BROADCAST RECEIVER & STOCK DIALOG SUPPRESSORS
     // =========================================================================
+
+    private static void installVolumeChangeReceiver(Application app) {
+        IntentFilter filter = new IntentFilter();
+        filter.addAction("android.media.VOLUME_CHANGED_ACTION");
+        filter.addAction("android.media.STREAM_MUTE_CHANGED_ACTION");
+
+        BroadcastReceiver br = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null || sHud == null) return;
+                long now = SystemClock.uptimeMillis();
+                sLastVolumeBroadcastMs = now;
+
+                // Only update HUD if triggered by keyboard recently OR our Volume HUD is already open!
+                boolean kbdRecent = (now - sLastKbdVolumeMs) < SUPPRESS_WINDOW_MS;
+                boolean hudOpenOnVol = sHud.isShowingMode(MODE_VOLUME);
+                if (!kbdRecent && !hudOpenOnVol) return;
+
+                int stream = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", sActiveStream);
+                if (stream >= 0) {
+                    showLiveVolumeHud(stream);
+                }
+            }
+        };
+        registerReceiverSafe(app, br, filter, null);
+    }
 
     private static void installBrightnessDialogSuppressor(Application app) {
         app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
             @Override
             public void onActivityCreated(Activity activity, Bundle savedInstanceState) {
                 if (activity == null) return;
-                String name = activity.getClass().getName();
-                if (name.endsWith("BrightnessDialog")) {
+                if (activity.getClass().getName().endsWith("BrightnessDialog")) {
                     long age = SystemClock.uptimeMillis() - sLastKbdBrightnessMs;
                     if (age >= 0 && age < SUPPRESS_WINDOW_MS) {
                         try {
@@ -303,9 +423,7 @@ public final class KbdOsdEntry {
         sMain.postDelayed(new Runnable() {
             @Override
             public void run() {
-                if (tryInstallVolumeCallbackHook()) {
-                    return;
-                }
+                if (tryInstallVolumeCallbackHook()) return;
                 if (sVolumeHookAttempts++ < 25) {
                     sMain.postDelayed(this, 600);
                 }
@@ -366,10 +484,11 @@ public final class KbdOsdEntry {
                     @Override
                     public Object invoke(Object p, Method method, Object[] args) throws Throwable {
                         String mname = method.getName();
-                        if ("onShowRequested".equals(mname) || "onVolumeChangedFromKey".equals(mname)) {
+                        // Suppress ONLY stock VolumeDialog showing when triggered by keyboard;
+                        // keep onVolumeChangedFromKey & onStateChanged intact so AudioService stays happy!
+                        if ("onShowRequested".equals(mname)) {
                             long age = SystemClock.uptimeMillis() - sLastKbdVolumeMs;
                             if (age >= 0 && age < SUPPRESS_WINDOW_MS) {
-                                // Suppress stock VolumeDialog when triggered from physical keyboard!
                                 return null;
                             }
                         }
@@ -417,26 +536,40 @@ public final class KbdOsdEntry {
                 }
             }
         };
+        registerReceiverSafe(app, br, f, "android.permission.DUMP");
+    }
+
+    private static void registerReceiverSafe(Application app, BroadcastReceiver br,
+                                             IntentFilter f, String perm) {
         try {
-            Method reg4 = findMethod(app.getClass(), "registerReceiver",
+            Method reg5 = findMethod(app.getClass(), "registerReceiver",
                     BroadcastReceiver.class, IntentFilter.class, String.class, Handler.class, int.class);
-            if (reg4 != null) {
-                reg4.invoke(app, br, f, "android.permission.DUMP", sMain, 2);
+            if (reg5 != null) {
+                reg5.invoke(app, br, f, perm, sMain, 2 /* RECEIVER_EXPORTED */);
                 return;
             }
         } catch (Throwable ignored) {}
         try {
-            app.registerReceiver(br, f, "android.permission.DUMP", sMain);
+            if (perm != null) app.registerReceiver(br, f, perm, sMain);
+            else app.registerReceiver(br, f);
         } catch (Throwable t) {
-            Log.w(TAG, "preview receiver fallback", t);
+            Log.w(TAG, "registerReceiver fallback failed", t);
         }
     }
 
     // =========================================================================
-    // FLOATING WINDOW CONTROLLER & CUSTOM ADAPTIVE MONET HUD VIEW
+    // INTERACTIVE TOUCH-ENABLED FLOATING WINDOW CONTROLLER & MONET HUD VIEW
     // =========================================================================
 
-    private static final class OsdWindowController {
+    private interface TouchCallback {
+        void onTouchStarted();
+        void onTouchEnded();
+        void onScrubSlider(int mode, float frac);
+        void onToggleMute();
+        void onCapsTap();
+    }
+
+    private static final class OsdWindowController implements TouchCallback {
         private final Context mCtx;
         private final WindowManager mWm;
         private final FrameLayout mRoot;
@@ -444,11 +577,13 @@ public final class KbdOsdEntry {
         private final WindowManager.LayoutParams mLp;
         private boolean mAttached = false;
         private boolean mShowing = false;
+        private boolean mDragging = false;
+        private int mLastAppliedVolIndex = -1;
 
         private final Runnable mHideRunnable = new Runnable() {
             @Override
             public void run() {
-                animateHide();
+                if (!mDragging) animateHide();
             }
         };
 
@@ -461,15 +596,15 @@ public final class KbdOsdEntry {
             mRoot.setClipChildren(false);
             mRoot.setClipToPadding(false);
 
-            mPill = new OsdPillView(ctx);
+            mPill = new OsdPillView(ctx, this);
             FrameLayout.LayoutParams childLp = new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                     Gravity.CENTER);
             mRoot.addView(mPill, childLp);
 
+            // Interactive on the pill itself; touches outside pass straight through, never steals focus!
             int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                    | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                     | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                     | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                     | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
@@ -485,9 +620,17 @@ public final class KbdOsdEntry {
             mLp.setTitle("MuyuKeyboardOSD");
         }
 
+        boolean isDragging() {
+            return mDragging;
+        }
+
+        boolean isShowingMode(int mode) {
+            return mShowing && mAttached && mPill.getMode() == mode;
+        }
+
         void showSlider(int mode, String title, float fraction, boolean muted) {
             mPill.refreshPalette();
-            mPill.setSliderState(mode, title, fraction, muted);
+            mPill.setSliderState(mode, title, fraction, muted, false);
             showInternal();
         }
 
@@ -501,7 +644,71 @@ public final class KbdOsdEntry {
             sMain.removeCallbacks(mHideRunnable);
             mPill.animate().cancel();
             mShowing = false;
+            mDragging = false;
             detachSafe();
+        }
+
+        @Override
+        public void onTouchStarted() {
+            mDragging = true;
+            mLastAppliedVolIndex = -1;
+            sMain.removeCallbacks(mHideRunnable);
+        }
+
+        @Override
+        public void onTouchEnded() {
+            mDragging = false;
+            sMain.removeCallbacks(mHideRunnable);
+            sMain.postDelayed(mHideRunnable, AUTO_HIDE_MS);
+        }
+
+        @Override
+        public void onScrubSlider(int mode, float frac) {
+            float clamped = Math.max(0f, Math.min(1f, frac));
+            if (mode == MODE_VOLUME) {
+                sLastKbdVolumeMs = SystemClock.uptimeMillis();
+                AudioManager am = (AudioManager) mCtx.getSystemService(Context.AUDIO_SERVICE);
+                if (am != null) {
+                    int max = Math.max(1, am.getStreamMaxVolume(sActiveStream));
+                    int idx = Math.round(clamped * max);
+                    if (idx != mLastAppliedVolIndex) {
+                        mLastAppliedVolIndex = idx;
+                        try {
+                            am.setStreamVolume(sActiveStream, idx, 0);
+                            mPill.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                        } catch (Throwable t) {
+                            Log.w(TAG, "Touch setStreamVolume failed", t);
+                        }
+                    }
+                    String title = streamDisplayTitle(am, sActiveStream);
+                    mPill.setSliderState(MODE_VOLUME, title, (float) idx / (float) max, idx == 0, true);
+                }
+            } else if (mode == MODE_BRIGHTNESS) {
+                sLastKbdBrightnessMs = SystemClock.uptimeMillis();
+                applyPerceptualBrightness(mCtx, clamped);
+                mPill.setSliderState(MODE_BRIGHTNESS, "Brightness", clamped, false, true);
+            }
+        }
+
+        @Override
+        public void onToggleMute() {
+            sLastKbdVolumeMs = SystemClock.uptimeMillis();
+            AudioManager am = (AudioManager) mCtx.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            try {
+                am.adjustStreamVolume(sActiveStream, AudioManager.ADJUST_TOGGLE_MUTE, 0);
+                mPill.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                sMain.postDelayed(new Runnable() {
+                    @Override public void run() { showLiveVolumeHud(sActiveStream); }
+                }, 40);
+            } catch (Throwable t) {
+                Log.w(TAG, "Touch toggle mute failed", t);
+            }
+        }
+
+        @Override
+        public void onCapsTap() {
+            animateHide();
         }
 
         private void showInternal() {
@@ -513,7 +720,6 @@ public final class KbdOsdEntry {
                     mWm.addView(mRoot, mLp);
                     mAttached = true;
                 } catch (Throwable t) {
-                    // Fallback to TYPE_APPLICATION_OVERLAY if needed
                     try {
                         mLp.type = 2038;
                         mWm.addView(mRoot, mLp);
@@ -547,7 +753,9 @@ public final class KbdOsdEntry {
                 mPill.setScaleY(1f);
             }
 
-            sMain.postDelayed(mHideRunnable, AUTO_HIDE_MS);
+            if (!mDragging) {
+                sMain.postDelayed(mHideRunnable, AUTO_HIDE_MS);
+            }
         }
 
         private void animateHide() {
@@ -564,9 +772,7 @@ public final class KbdOsdEntry {
                     .setListener(new AnimatorListenerAdapter() {
                         @Override
                         public void onAnimationEnd(Animator animation) {
-                            if (!mShowing) {
-                                detachSafe();
-                            }
+                            if (!mShowing) detachSafe();
                         }
                     })
                     .start();
@@ -584,14 +790,21 @@ public final class KbdOsdEntry {
 
     private static final class OsdPillView extends View {
         private final float mDensity;
+        private final TouchCallback mCallback;
 
         private int mMode = MODE_VOLUME;
         private String mTitle = "Volume";
-        private float mTargetProgress = 0.5f;
         private float mDisplayProgress = 0.5f;
         private boolean mMuted = false;
         private boolean mCapsOn = false;
+        private boolean mIsScrubbing = false;
+        private boolean mTouchStartedOnIcon = false;
         private ValueAnimator mProgressAnim;
+
+        // Cached layout geometry for touch scrubbing
+        private float mIconRightX = 0f;
+        private float mTrackLeftX = 0f;
+        private float mTrackRightX = 0f;
 
         // Adaptive Monet palette
         private int mColorSurface;
@@ -617,6 +830,7 @@ public final class KbdOsdEntry {
         private final Paint mIconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint mTrackBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint mTrackFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mThumbPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint mTitlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint mValuePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint mChipBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -624,10 +838,10 @@ public final class KbdOsdEntry {
         private final RectF mRect = new RectF();
         private final Path mPath = new Path();
 
-        OsdPillView(Context ctx) {
+        OsdPillView(Context ctx, TouchCallback cb) {
             super(ctx);
             mDensity = ctx.getResources().getDisplayMetrics().density;
-            // Software layer only for crisp shadow layer? No — use hardware elevation + clean custom border!
+            mCallback = cb;
             setLayerType(LAYER_TYPE_SOFTWARE, null);
 
             mBorderPaint.setStyle(Paint.Style.STROKE);
@@ -645,6 +859,71 @@ public final class KbdOsdEntry {
             mChipTextPaint.setTextAlign(Paint.Align.CENTER);
 
             refreshPalette();
+        }
+
+        int getMode() {
+            return mMode;
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            if (mCallback == null) return false;
+            int action = ev.getActionMasked();
+            float x = ev.getX();
+
+            if (mMode == MODE_CAPS) {
+                if (action == MotionEvent.ACTION_UP) {
+                    mCallback.onCapsTap();
+                }
+                return true;
+            }
+
+            switch (action) {
+                case MotionEvent.ACTION_DOWN:
+                    mCallback.onTouchStarted();
+                    mTouchStartedOnIcon = (mMode == MODE_VOLUME && x <= mIconRightX + 6f * mDensity);
+                    if (!mTouchStartedOnIcon) {
+                        mIsScrubbing = true;
+                        dispatchScrub(x);
+                    }
+                    invalidate();
+                    return true;
+
+                case MotionEvent.ACTION_MOVE:
+                    if (mTouchStartedOnIcon && x > mIconRightX + 12f * mDensity) {
+                        mTouchStartedOnIcon = false;
+                        mIsScrubbing = true;
+                    }
+                    if (mIsScrubbing) {
+                        dispatchScrub(x);
+                    }
+                    return true;
+
+                case MotionEvent.ACTION_UP:
+                    if (mTouchStartedOnIcon && mMode == MODE_VOLUME) {
+                        mCallback.onToggleMute();
+                    }
+                    mTouchStartedOnIcon = false;
+                    mIsScrubbing = false;
+                    mCallback.onTouchEnded();
+                    invalidate();
+                    return true;
+
+                case MotionEvent.ACTION_CANCEL:
+                    mTouchStartedOnIcon = false;
+                    mIsScrubbing = false;
+                    mCallback.onTouchEnded();
+                    invalidate();
+                    return true;
+            }
+            return super.onTouchEvent(ev);
+        }
+
+        private void dispatchScrub(float x) {
+            float span = mTrackRightX - mTrackLeftX;
+            if (span <= 1f) return;
+            float frac = Math.max(0f, Math.min(1f, (x - mTrackLeftX) / span));
+            mCallback.onScrubSlider(mMode, frac);
         }
 
         void refreshPalette() {
@@ -706,17 +985,17 @@ public final class KbdOsdEntry {
             }
         }
 
-        void setSliderState(int mode, String title, float progress, boolean muted) {
+        void setSliderState(int mode, String title, float progress, boolean muted, boolean immediate) {
             boolean modeChanged = (mMode != mode);
             mMode = mode;
             mTitle = title;
             mMuted = muted;
             float clamped = Math.max(0f, Math.min(1f, progress));
-            mTargetProgress = clamped;
 
-            if (modeChanged) {
+            if (modeChanged || immediate) {
+                if (mProgressAnim != null) mProgressAnim.cancel();
                 mDisplayProgress = clamped;
-                requestLayout();
+                if (modeChanged) requestLayout();
             } else {
                 animateProgressTo(clamped);
             }
@@ -728,9 +1007,7 @@ public final class KbdOsdEntry {
             mMode = MODE_CAPS;
             mTitle = "Caps Lock";
             mCapsOn = on;
-            if (modeChanged) {
-                requestLayout();
-            }
+            if (modeChanged) requestLayout();
             invalidate();
         }
 
@@ -742,7 +1019,7 @@ public final class KbdOsdEntry {
                 return;
             }
             mProgressAnim = ValueAnimator.ofFloat(mDisplayProgress, target);
-            mProgressAnim.setDuration(110);
+            mProgressAnim.setDuration(105);
             mProgressAnim.setInterpolator(new DecelerateInterpolator(1.8f));
             mProgressAnim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
                 @Override
@@ -778,7 +1055,7 @@ public final class KbdOsdEntry {
             mSurfacePaint.setShader(null);
 
             // Luminous hairline border
-            mBorderPaint.setColor(mColorBorder);
+            mBorderPaint.setColor(mIsScrubbing ? mColorAccentEnd : mColorBorder);
             float inset = 0.75f * mDensity;
             mRect.set(inset, inset, w - inset, h - inset);
             canvas.drawRoundRect(mRect, radius - inset, radius - inset, mBorderPaint);
@@ -787,6 +1064,7 @@ public final class KbdOsdEntry {
             float circleR = ((mMode == MODE_CAPS) ? 19f : 21.5f) * mDensity;
             float cx = 13.5f * mDensity + circleR;
             float cy = h / 2f;
+            mIconRightX = cx + circleR;
 
             boolean inactive = (mMode == MODE_VOLUME && mMuted) || (mMode == MODE_CAPS && !mCapsOn);
             mIconBgPaint.setColor(inactive ? mColorIconBgMuted : mColorIconBg);
@@ -802,14 +1080,15 @@ public final class KbdOsdEntry {
             }
 
             if (mMode == MODE_CAPS) {
-                drawCapsContent(canvas, cx + circleR + 13f * mDensity, w - 16f * mDensity, cy);
+                drawCapsContent(canvas, mIconRightX + 13f * mDensity, w - 16f * mDensity, cy);
             } else {
-                drawSliderContent(canvas, cx + circleR + 14f * mDensity, w - 25f * mDensity, h);
+                mTrackLeftX = mIconRightX + 14f * mDensity;
+                mTrackRightX = w - 25f * mDensity;
+                drawSliderContent(canvas, mTrackLeftX, mTrackRightX, h);
             }
         }
 
         private void drawSliderContent(Canvas canvas, float left, float right, float h) {
-            // Top row: Title on left, Tabular % (or Muted) on right
             mTitlePaint.setColor(mColorTitle);
             mTitlePaint.setTextAlign(Paint.Align.LEFT);
             float topBaseline = 27.5f * mDensity;
@@ -822,10 +1101,11 @@ public final class KbdOsdEntry {
             mValuePaint.setTextAlign(Paint.Align.RIGHT);
             canvas.drawText(valStr, right, topBaseline, mValuePaint);
 
-            // Bottom row: Expressive Material 3 thick pill progress track
-            float trackH = 9.5f * mDensity;
-            float trackTop = h - 24f * mDensity;
-            float trackBottom = trackTop + trackH;
+            // Thick expressive progress track (expands slightly during touch scrubbing!)
+            float trackH = (mIsScrubbing ? 11f : 9.5f) * mDensity;
+            float trackCy = h - 19.2f * mDensity;
+            float trackTop = trackCy - trackH / 2f;
+            float trackBottom = trackCy + trackH / 2f;
             float trackR = trackH / 2f;
 
             mTrackBgPaint.setColor(mColorTrackBg);
@@ -845,6 +1125,12 @@ public final class KbdOsdEntry {
                 mRect.set(left, trackTop, fillRight, trackBottom);
                 canvas.drawRoundRect(mRect, trackR, trackR, mTrackFillPaint);
                 mTrackFillPaint.setShader(null);
+
+                // Tactile pill thumb dot while scrubbing
+                if (mIsScrubbing) {
+                    mThumbPaint.setColor(mColorValue);
+                    canvas.drawCircle(fillRight - trackR, trackCy, trackR * 0.72f, mThumbPaint);
+                }
             }
         }
 
@@ -857,7 +1143,6 @@ public final class KbdOsdEntry {
             canvas.drawText("Caps Lock", left, textY, mTitlePaint);
             mTitlePaint.setTextSize(sp(getContext(), 12.5f));
 
-            // Right status chip ("ON" / "OFF")
             float chipW = 46f * mDensity;
             float chipH = 26f * mDensity;
             float chipLeft = right - chipW;
@@ -872,13 +1157,11 @@ public final class KbdOsdEntry {
             canvas.drawText(mCapsOn ? "ON" : "OFF", chipLeft + chipW / 2f, chipTextY, mChipTextPaint);
         }
 
-        // Crisp custom vector Speaker Icon (0/1/2/3 dynamic sound waves + mute slash)
         private void drawVolumeIcon(Canvas c, float cx, float cy, float r, int color, float level, boolean muted) {
             mIconPaint.setColor(color);
             mIconPaint.setStyle(Paint.Style.FILL);
             float sx = cx - r * 0.25f;
 
-            // Speaker body + cone
             mPath.reset();
             mPath.moveTo(sx - r * 0.65f, cy - r * 0.32f);
             mPath.lineTo(sx - r * 0.22f, cy - r * 0.32f);
@@ -894,7 +1177,6 @@ public final class KbdOsdEntry {
             mIconPaint.setStrokeWidth(1.85f * mDensity);
 
             if (muted || level <= 0.005f) {
-                // Crisp X slash to the right of speaker
                 float x1 = sx + r * 0.52f;
                 float x2 = sx + r * 1.02f;
                 float dy = r * 0.28f;
@@ -910,7 +1192,6 @@ public final class KbdOsdEntry {
             }
         }
 
-        // Crisp custom vector Sun Icon (smoothly rotating rays proportional to brightness)
         private void drawSunIcon(Canvas c, float cx, float cy, float r, int color, float level) {
             mIconPaint.setColor(color);
             mIconPaint.setStyle(Paint.Style.FILL);
@@ -932,14 +1213,12 @@ public final class KbdOsdEntry {
             }
         }
 
-        // Crisp custom vector Caps Lock Keycap Arrow (⇪)
         private void drawCapsIcon(Canvas c, float cx, float cy, float r, int color, boolean filled) {
             mIconPaint.setColor(color);
             mIconPaint.setStrokeCap(Paint.Cap.ROUND);
             mIconPaint.setStrokeJoin(Paint.Join.ROUND);
             mIconPaint.setStrokeWidth(1.8f * mDensity);
 
-            // Upward hollow/filled arrow
             mPath.reset();
             mPath.moveTo(cx, cy - r * 0.85f);
             mPath.lineTo(cx + r * 0.72f, cy - r * 0.02f);
@@ -953,7 +1232,6 @@ public final class KbdOsdEntry {
             mIconPaint.setStyle(filled ? Paint.Style.FILL_AND_STROKE : Paint.Style.STROKE);
             c.drawPath(mPath, mIconPaint);
 
-            // Base underline bar
             mIconPaint.setStyle(Paint.Style.STROKE);
             float baseY = cy + r * 0.78f;
             c.drawLine(cx - r * 0.42f, baseY, cx + r * 0.42f, baseY, mIconPaint);

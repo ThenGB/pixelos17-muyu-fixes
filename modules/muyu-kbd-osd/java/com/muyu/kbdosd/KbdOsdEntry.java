@@ -20,6 +20,7 @@ import android.graphics.PixelFormat;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.hardware.display.DisplayManager;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
@@ -35,18 +36,33 @@ import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.SeekBar;
+import android.widget.TextView;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -81,12 +97,16 @@ public final class KbdOsdEntry {
     private static final float GAMMA_C = 0.55991073f;
 
     private static final long SUPPRESS_WINDOW_MS = 1400L;
-    private static final long AUTO_HIDE_MS = 1850L;
+    private static final long AUTO_HIDE_MS = 2100L;
+    private static final long MIXER_AUTO_HIDE_MS = 5500L;
+    private static final String ROUTER_DAEMON_URL = "http://127.0.0.1:47621";
 
     private static final AtomicBoolean sInstalled = new AtomicBoolean(false);
     private static final Handler sMain = new Handler(Looper.getMainLooper());
+    private static final ExecutorService sMixerIo = Executors.newFixedThreadPool(2);
 
     private static volatile Application sApp;
+    private static volatile JSONObject sLastMixerJson = null;
     private static volatile long sLastKbdVolumeMs = 0L;
     private static volatile long sLastKbdBrightnessMs = 0L;
     private static volatile long sLastVolumeBroadcastMs = 0L;
@@ -491,6 +511,18 @@ public final class KbdOsdEntry {
                             if (age >= 0 && age < SUPPRESS_WINDOW_MS) {
                                 return null;
                             }
+                            // Normal system volume button pressed -> show Per-App Volume dock alongside stock panel!
+                            sMain.post(new Runnable() {
+                                @Override public void run() {
+                                    if (sHud != null) sHud.showSystemVolumeMixerDock();
+                                }
+                            });
+                        } else if ("onDismissRequested".equals(mname)) {
+                            sMain.post(new Runnable() {
+                                @Override public void run() {
+                                    if (sHud != null) sHud.onStockVolumeDialogDismissed();
+                                }
+                            });
                         }
                         if (args == null) return method.invoke(origCb);
                         return method.invoke(origCb, args);
@@ -526,6 +558,12 @@ public final class KbdOsdEntry {
                 if ("vol".equals(mode)) {
                     sHud.showSlider(MODE_VOLUME, title != null ? title : "Bluetooth Audio",
                             Math.max(0f, Math.min(1f, val / 100f)), muted);
+                } else if ("mixer".equals(mode)) {
+                    sHud.showSlider(MODE_VOLUME, title != null ? title : "Bluetooth Audio",
+                            Math.max(0f, Math.min(1f, val / 100f)), muted);
+                    sHud.openMixerExpanded();
+                } else if ("sysdock".equals(mode)) {
+                    sHud.showSystemVolumeMixerDock();
                 } else if ("bri".equals(mode)) {
                     sHud.showSlider(MODE_BRIGHTNESS, title != null ? title : "Brightness",
                             Math.max(0f, Math.min(1f, val / 100f)), false);
@@ -572,12 +610,17 @@ public final class KbdOsdEntry {
     private static final class OsdWindowController implements TouchCallback {
         private final Context mCtx;
         private final WindowManager mWm;
-        private final FrameLayout mRoot;
+        private final LinearLayout mRoot;
+        private final LinearLayout mMixerCard;
+        private final LinearLayout mBottomRow;
         private final OsdPillView mPill;
+        private final TextView mMixerChip;
         private final WindowManager.LayoutParams mLp;
         private boolean mAttached = false;
         private boolean mShowing = false;
         private boolean mDragging = false;
+        private boolean mMixerExpanded = false;
+        private boolean mSysDockOnly = false;
         private int mLastAppliedVolIndex = -1;
 
         private final Runnable mHideRunnable = new Runnable() {
@@ -590,20 +633,60 @@ public final class KbdOsdEntry {
         OsdWindowController(Context ctx) {
             mCtx = ctx;
             mWm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
-            mRoot = new FrameLayout(ctx);
-            int pad = dp(ctx, 18);
+
+            mRoot = new LinearLayout(ctx);
+            mRoot.setOrientation(LinearLayout.VERTICAL);
+            mRoot.setGravity(Gravity.CENTER_HORIZONTAL);
+            int pad = dp(ctx, 14);
             mRoot.setPadding(pad, pad, pad, pad);
             mRoot.setClipChildren(false);
             mRoot.setClipToPadding(false);
 
-            mPill = new OsdPillView(ctx, this);
-            FrameLayout.LayoutParams childLp = new FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.CENTER);
-            mRoot.addView(mPill, childLp);
+            // 1. Expandable Adaptive Monet Per-App Volume & Output Mixer Card
+            mMixerCard = new LinearLayout(ctx);
+            mMixerCard.setOrientation(LinearLayout.VERTICAL);
+            mMixerCard.setVisibility(View.GONE);
+            LinearLayout.LayoutParams mcLp = new LinearLayout.LayoutParams(
+                    dp(ctx, 360), ViewGroup.LayoutParams.WRAP_CONTENT);
+            mcLp.setMargins(0, 0, 0, dp(ctx, 10));
+            mRoot.addView(mMixerCard, mcLp);
 
-            // Interactive on the pill itself; touches outside pass straight through, never steals focus!
+            // 2. Bottom Row: Main OSD Pill + Compact Mixer Toggle Chip
+            mBottomRow = new LinearLayout(ctx);
+            mBottomRow.setOrientation(LinearLayout.HORIZONTAL);
+            mBottomRow.setGravity(Gravity.CENTER_VERTICAL);
+            mBottomRow.setClipChildren(false);
+            mBottomRow.setClipToPadding(false);
+
+            mPill = new OsdPillView(ctx, this);
+            mBottomRow.addView(mPill, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            mMixerChip = new TextView(ctx);
+            mMixerChip.setText("Apps");
+            mMixerChip.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            mMixerChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            mMixerChip.setGravity(Gravity.CENTER);
+            mMixerChip.setPadding(dp(ctx, 15), dp(ctx, 12), dp(ctx, 15), dp(ctx, 12));
+            mMixerChip.setVisibility(View.GONE);
+            LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            chipLp.setMargins(dp(ctx, 10), 0, 0, 0);
+            mMixerChip.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    if (mMixerExpanded) {
+                        collapseMixer();
+                    } else {
+                        openMixerExpanded();
+                    }
+                }
+            });
+            mBottomRow.addView(mMixerChip, chipLp);
+            mRoot.addView(mBottomRow, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
             int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                     | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                     | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
@@ -625,27 +708,440 @@ public final class KbdOsdEntry {
         }
 
         boolean isShowingMode(int mode) {
-            return mShowing && mAttached && mPill.getMode() == mode;
+            return mShowing && mAttached && !mSysDockOnly && mPill.getMode() == mode;
         }
 
         void showSlider(int mode, String title, float fraction, boolean muted) {
+            mSysDockOnly = false;
+            mPill.setVisibility(View.VISIBLE);
             mPill.refreshPalette();
             mPill.setSliderState(mode, title, fraction, muted, false);
+            if (mode == MODE_VOLUME) {
+                styleMixerChip();
+                mMixerChip.setVisibility(View.VISIBLE);
+                fetchMixerStateAsync(false);
+            } else {
+                mMixerExpanded = false;
+                mMixerCard.setVisibility(View.GONE);
+                mMixerChip.setVisibility(View.GONE);
+            }
             showInternal();
         }
 
         void showCaps(boolean on) {
+            mSysDockOnly = false;
+            mMixerExpanded = false;
+            mMixerCard.setVisibility(View.GONE);
+            mMixerChip.setVisibility(View.GONE);
+            mPill.setVisibility(View.VISIBLE);
             mPill.refreshPalette();
             mPill.setCapsState(on);
             showInternal();
         }
 
+        /**
+         * Called when the normal SystemUI Volume Dialog opens (physical volume buttons).
+         * Shows a compact Monet "App Volume" dock pill at bottom-center without covering the stock panel.
+         */
+        void showSystemVolumeMixerDock() {
+            if (mShowing && !mSysDockOnly && mPill.getMode() == MODE_VOLUME) {
+                // Already showing full keyboard volume OSD
+                return;
+            }
+            mSysDockOnly = true;
+            mPill.setVisibility(View.GONE);
+            mPill.refreshPalette();
+            styleMixerChip();
+            mMixerChip.setVisibility(View.VISIBLE);
+            fetchMixerStateAsync(false);
+            showInternal();
+        }
+
+        void onStockVolumeDialogDismissed() {
+            if (mSysDockOnly && !mMixerExpanded && !mDragging) {
+                animateHide();
+            }
+        }
+
+        void openMixerExpanded() {
+            mMixerExpanded = true;
+            mPill.refreshPalette();
+            styleMixerChip();
+            mMixerCard.setVisibility(View.VISIBLE);
+            rebuildMixerCardUi(sLastMixerJson);
+            fetchMixerStateAsync(true);
+            showInternal();
+            resetAutoHide(MIXER_AUTO_HIDE_MS);
+        }
+
+        void collapseMixer() {
+            mMixerExpanded = false;
+            mMixerCard.setVisibility(View.GONE);
+            styleMixerChip();
+            resetAutoHide(AUTO_HIDE_MS);
+        }
+
         void hideNow() {
             sMain.removeCallbacks(mHideRunnable);
-            mPill.animate().cancel();
+            mRoot.animate().cancel();
             mShowing = false;
             mDragging = false;
+            mMixerExpanded = false;
+            mSysDockOnly = false;
+            mMixerCard.setVisibility(View.GONE);
             detachSafe();
+        }
+
+        private void resetAutoHide(long delayMs) {
+            sMain.removeCallbacks(mHideRunnable);
+            if (!mDragging) {
+                sMain.postDelayed(mHideRunnable, delayMs);
+            }
+        }
+
+        private void fetchMixerStateAsync(final boolean rebuildCard) {
+            sMixerIo.execute(new Runnable() {
+                @Override
+                public void run() {
+                    final JSONObject json = routerHttpRequest("GET", "/mixer", null);
+                    if (json != null && json.optBoolean("ok", false)) {
+                        sLastMixerJson = json;
+                        sMain.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (!mShowing) return;
+                                styleMixerChip();
+                                if (rebuildCard || mMixerExpanded) {
+                                    rebuildMixerCardUi(json);
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        }
+
+        private void styleMixerChip() {
+            Resources res = mCtx.getResources();
+            boolean dark = (res.getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                    == Configuration.UI_MODE_NIGHT_YES;
+            int accent200 = sysColor(res, "system_accent1_200", 0xFFA8C7FA);
+            int accent600 = sysColor(res, "system_accent1_600", 0xFF1B6EF3);
+            int accent900 = sysColor(res, "system_accent1_900", 0xFF062E6F);
+            int neutral50 = sysColor(res, "system_neutral1_50", 0xFFF8F9FA);
+            int neutral900 = sysColor(res, "system_neutral1_900", 0xFF1B1C1E);
+
+            int bg = mMixerExpanded
+                    ? (dark ? accent200 : accent600)
+                    : (dark ? withAlpha(neutral900, 236) : withAlpha(neutral50, 244));
+            int fg = mMixerExpanded
+                    ? (dark ? accent900 : Color.WHITE)
+                    : (dark ? accent200 : accent600);
+            int border = dark ? withAlpha(accent200, 90) : withAlpha(accent600, 75);
+
+            GradientDrawable gd = new GradientDrawable();
+            gd.setColor(bg);
+            gd.setCornerRadius(dp(mCtx, 24));
+            gd.setStroke(dp(mCtx, 1.2f), border);
+            mMixerChip.setBackground(gd);
+            mMixerChip.setTextColor(fg);
+
+            int appCnt = 0;
+            if (sLastMixerJson != null) {
+                JSONArray arr = sLastMixerJson.optJSONArray("apps");
+                if (arr != null) appCnt = arr.length();
+            }
+            if (mMixerExpanded) {
+                mMixerChip.setText("Hide ▾");
+            } else if (mSysDockOnly) {
+                mMixerChip.setText(appCnt > 0 ? ("App Volume (" + appCnt + ")") : "App Volume");
+            } else {
+                mMixerChip.setText(appCnt > 0 ? ("Mixer • " + appCnt) : "Mixer");
+            }
+        }
+
+        private void rebuildMixerCardUi(final JSONObject json) {
+            mMixerCard.removeAllViews();
+            Resources res = mCtx.getResources();
+            boolean dark = (res.getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                    == Configuration.UI_MODE_NIGHT_YES;
+
+            int accent100 = sysColor(res, "system_accent1_100", 0xFFD3E3FD);
+            int accent200 = sysColor(res, "system_accent1_200", 0xFFA8C7FA);
+            int accent600 = sysColor(res, "system_accent1_600", 0xFF1B6EF3);
+            int accent700 = sysColor(res, "system_accent1_700", 0xFF0B57D0);
+            int accent900 = sysColor(res, "system_accent1_900", 0xFF062E6F);
+            int neutral50 = sysColor(res, "system_neutral1_50", 0xFFF8F9FA);
+            int neutral800 = sysColor(res, "system_neutral1_800", 0xFF28292D);
+            int neutral900 = sysColor(res, "system_neutral1_900", 0xFF1B1C1E);
+            int n2_200 = sysColor(res, "system_neutral2_200", 0xFFC4C7C5);
+            int n2_600 = sysColor(res, "system_neutral2_600", 0xFF5E6368);
+
+            final int cSurf = dark ? withAlpha(neutral900, 242) : withAlpha(neutral50, 248);
+            final int cRow = dark ? withAlpha(neutral800, 220) : 0xFFEFF2F7;
+            final int cBorder = dark ? withAlpha(accent200, 75) : withAlpha(accent600, 60);
+            final int cAccent = dark ? accent200 : accent600;
+            final int cAccentSoft = dark ? withAlpha(accent700, 145) : accent100;
+            final int cOnAccent = dark ? accent900 : Color.WHITE;
+            final int cTxt = dark ? neutral50 : neutral900;
+            final int cSub = dark ? n2_200 : n2_600;
+
+            GradientDrawable cardBg = new GradientDrawable();
+            cardBg.setColor(cSurf);
+            cardBg.setCornerRadius(dp(mCtx, 24));
+            cardBg.setStroke(dp(mCtx, 1.25f), cBorder);
+            mMixerCard.setBackground(cardBg);
+            mMixerCard.setPadding(dp(mCtx, 16), dp(mCtx, 14), dp(mCtx, 16), dp(mCtx, 14));
+
+            // Header row: Title + Multi-Audio Focus quick toggle chip
+            LinearLayout hdr = new LinearLayout(mCtx);
+            hdr.setOrientation(LinearLayout.HORIZONTAL);
+            hdr.setGravity(Gravity.CENTER_VERTICAL);
+
+            TextView tvTitle = new TextView(mCtx);
+            tvTitle.setText("Per-App Volume & Output");
+            tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            tvTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            tvTitle.setTextColor(cTxt);
+            hdr.addView(tvTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            final boolean mafOn = json != null && json.optBoolean("multiAudioFocus", false);
+            final TextView mafChip = new TextView(mCtx);
+            mafChip.setText(mafOn ? "Multi-Audio: ON" : "Multi-Audio: OFF");
+            mafChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            mafChip.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            mafChip.setTextColor(mafOn ? cOnAccent : cSub);
+            mafChip.setPadding(dp(mCtx, 10), dp(mCtx, 5), dp(mCtx, 10), dp(mCtx, 5));
+            GradientDrawable mafBg = new GradientDrawable();
+            mafBg.setColor(mafOn ? cAccent : cRow);
+            mafBg.setCornerRadius(dp(mCtx, 14));
+            mafChip.setBackground(mafBg);
+            mafChip.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    resetAutoHide(MIXER_AUTO_HIDE_MS);
+                    final boolean next = !mafOn;
+                    sMixerIo.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                JSONObject req = new JSONObject();
+                                req.put("enabled", next);
+                                routerHttpRequest("POST", "/set_multi_audio_focus", req.toString());
+                                fetchMixerStateAsync(true);
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+                }
+            });
+            hdr.addView(mafChip);
+            mMixerCard.addView(hdr);
+
+            final JSONArray outputs = json != null ? json.optJSONArray("outputs") : null;
+            JSONArray apps = json != null ? json.optJSONArray("apps") : null;
+
+            if (json == null) {
+                TextView tvWait = new TextView(mCtx);
+                tvWait.setText("Connecting to Audio Router daemon...");
+                tvWait.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+                tvWait.setTextColor(cSub);
+                tvWait.setPadding(0, dp(mCtx, 10), 0, dp(mCtx, 4));
+                mMixerCard.addView(tvWait);
+                return;
+            }
+
+            if (apps == null || apps.length() == 0) {
+                TextView tvEmpty = new TextView(mCtx);
+                tvEmpty.setText("No active media apps playing right now.\nPlay audio in any app to control its volume & output device here.");
+                tvEmpty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+                tvEmpty.setTextColor(cSub);
+                tvEmpty.setPadding(0, dp(mCtx, 10), 0, dp(mCtx, 4));
+                mMixerCard.addView(tvEmpty);
+                return;
+            }
+
+            int maxRows = Math.min(apps.length(), 4);
+            for (int i = 0; i < maxRows; i++) {
+                JSONObject app = apps.optJSONObject(i);
+                if (app == null) continue;
+                mMixerCard.addView(buildOsdAppRow(app, outputs, cRow, cAccent, cAccentSoft, cTxt, cSub));
+            }
+        }
+
+        private View buildOsdAppRow(JSONObject app, final JSONArray outputs,
+                                    int cRow, int cAccent, int cAccentSoft, int cTxt, int cSub) {
+            final String pkg = app.optString("pkg", "");
+            final String label = app.optString("label", pkg);
+            final boolean playing = app.optBoolean("playing", false);
+            final int[] vol = new int[]{app.optInt("volumePct", 100)};
+            final boolean[] muted = new boolean[]{app.optBoolean("muted", false)};
+            final int[] curOutType = new int[]{app.optInt("outType", 0)};
+            final String[] curOutAddr = new String[]{app.optString("outAddr", "")};
+            String curOutName = app.optString("outName", "Default");
+
+            LinearLayout row = new LinearLayout(mCtx);
+            row.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable rBg = new GradientDrawable();
+            rBg.setColor(cRow);
+            rBg.setCornerRadius(dp(mCtx, 16));
+            row.setBackground(rBg);
+            row.setPadding(dp(mCtx, 12), dp(mCtx, 8), dp(mCtx, 12), dp(mCtx, 8));
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rLp.setMargins(0, dp(mCtx, 8), 0, 0);
+            row.setLayoutParams(rLp);
+
+            // Top line: App name + Output device cycle chip
+            LinearLayout top = new LinearLayout(mCtx);
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+
+            TextView tvName = new TextView(mCtx);
+            tvName.setText((playing ? "● " : "") + label);
+            tvName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            tvName.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            tvName.setTextColor(playing ? cAccent : cTxt);
+            tvName.setSingleLine(true);
+            top.addView(tvName, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            final TextView outChip = new TextView(mCtx);
+            outChip.setText(shortDeviceLabel(curOutName) + " ⇄");
+            outChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            outChip.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            outChip.setTextColor(cTxt);
+            outChip.setPadding(dp(mCtx, 9), dp(mCtx, 3), dp(mCtx, 9), dp(mCtx, 3));
+            GradientDrawable oBg = new GradientDrawable();
+            oBg.setColor(curOutType[0] > 0 ? cAccentSoft : 0x22888888);
+            oBg.setCornerRadius(dp(mCtx, 11));
+            outChip.setBackground(oBg);
+            outChip.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    resetAutoHide(MIXER_AUTO_HIDE_MS);
+                    cycleAppOutputDevice(pkg, curOutType, curOutAddr, outputs, outChip, cAccentSoft);
+                }
+            });
+            top.addView(outChip);
+            row.addView(top);
+
+            // Bottom line: SeekBar + %
+            LinearLayout bot = new LinearLayout(mCtx);
+            bot.setOrientation(LinearLayout.HORIZONTAL);
+            bot.setGravity(Gravity.CENTER_VERTICAL);
+            bot.setPadding(0, dp(mCtx, 3), 0, 0);
+
+            final TextView tvPct = new TextView(mCtx);
+            tvPct.setText(muted[0] ? "Mute" : (vol[0] + "%"));
+            tvPct.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            tvPct.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            tvPct.setTextColor(muted[0] ? cSub : cTxt);
+            tvPct.setMinWidth(dp(mCtx, 38));
+            tvPct.setGravity(Gravity.END);
+
+            SeekBar sb = new SeekBar(mCtx);
+            sb.setMax(100);
+            sb.setProgress(muted[0] ? 0 : vol[0]);
+            sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override
+                public void onProgressChanged(SeekBar seekBar, final int progress, boolean fromUser) {
+                    if (!fromUser) return;
+                    vol[0] = progress;
+                    muted[0] = (progress == 0);
+                    tvPct.setText(muted[0] ? "Mute" : (progress + "%"));
+                    sMixerIo.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                JSONObject req = new JSONObject();
+                                req.put("pkg", pkg);
+                                req.put("volumePct", progress);
+                                req.put("muted", progress == 0);
+                                routerHttpRequest("POST", "/set_app_volume", req.toString());
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+                }
+                @Override
+                public void onStartTrackingTouch(SeekBar seekBar) {
+                    mDragging = true;
+                    sMain.removeCallbacks(mHideRunnable);
+                }
+                @Override
+                public void onStopTrackingTouch(SeekBar seekBar) {
+                    mDragging = false;
+                    resetAutoHide(MIXER_AUTO_HIDE_MS);
+                }
+            });
+
+            bot.addView(sb, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            bot.addView(tvPct);
+            row.addView(bot);
+            return row;
+        }
+
+        private void cycleAppOutputDevice(final String pkg, int[] curType, String[] curAddr,
+                                          JSONArray outputs, TextView chip, int cAccentSoft) {
+            List<Integer> types = new ArrayList<Integer>();
+            List<String> addrs = new ArrayList<String>();
+            List<String> names = new ArrayList<String>();
+            types.add(0); addrs.add(""); names.add("Default");
+            if (outputs != null) {
+                for (int i = 0; i < outputs.length(); i++) {
+                    JSONObject o = outputs.optJSONObject(i);
+                    if (o == null) continue;
+                    int t = o.optInt("type", 0);
+                    if (t == 1 /* earpiece */) continue;
+                    types.add(t);
+                    addrs.add(o.optString("address", ""));
+                    names.add(o.optString("name", "Output"));
+                }
+            }
+            int idx = 0;
+            for (int i = 0; i < types.size(); i++) {
+                if (types.get(i) == curType[0] && (curAddr[0].isEmpty() || curAddr[0].equalsIgnoreCase(addrs.get(i)))) {
+                    idx = i;
+                    break;
+                }
+            }
+            int next = (idx + 1) % types.size();
+            final int nType = types.get(next);
+            final String nAddr = addrs.get(next);
+            final String nName = names.get(next);
+            curType[0] = nType;
+            curAddr[0] = nAddr;
+            chip.setText(shortDeviceLabel(nName) + " ⇄");
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(nType > 0 ? cAccentSoft : 0x22888888);
+            bg.setCornerRadius(dp(mCtx, 11));
+            chip.setBackground(bg);
+
+            sMixerIo.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        JSONObject req = new JSONObject();
+                        req.put("pkg", pkg);
+                        req.put("outType", nType);
+                        req.put("outAddr", nAddr);
+                        req.put("outName", nName);
+                        routerHttpRequest("POST", "/set_app_output", req.toString());
+                        fetchMixerStateAsync(false);
+                    } catch (Throwable ignored) {}
+                }
+            });
+        }
+
+        private String shortDeviceLabel(String full) {
+            if (full == null || full.isEmpty() || "Default".equalsIgnoreCase(full) || full.startsWith("Follow")) {
+                return "Default";
+            }
+            if (full.contains("Speaker")) return "Speaker";
+            if (full.contains("USB")) return "USB DAC";
+            int p = full.indexOf(" (");
+            if (p > 0) return full.substring(0, Math.min(p, 12));
+            return full.length() > 12 ? full.substring(0, 12) : full;
         }
 
         @Override
@@ -658,8 +1154,7 @@ public final class KbdOsdEntry {
         @Override
         public void onTouchEnded() {
             mDragging = false;
-            sMain.removeCallbacks(mHideRunnable);
-            sMain.postDelayed(mHideRunnable, AUTO_HIDE_MS);
+            resetAutoHide(mMixerExpanded ? MIXER_AUTO_HIDE_MS : AUTO_HIDE_MS);
         }
 
         @Override
@@ -713,7 +1208,7 @@ public final class KbdOsdEntry {
 
         private void showInternal() {
             sMain.removeCallbacks(mHideRunnable);
-            mPill.animate().cancel();
+            mRoot.animate().cancel();
 
             if (!mAttached) {
                 try {
@@ -733,11 +1228,11 @@ public final class KbdOsdEntry {
 
             if (!mShowing) {
                 mShowing = true;
-                mPill.setAlpha(0f);
-                mPill.setTranslationY(dp(mCtx, 14));
-                mPill.setScaleX(0.94f);
-                mPill.setScaleY(0.94f);
-                mPill.animate()
+                mRoot.setAlpha(0f);
+                mRoot.setTranslationY(dp(mCtx, 14));
+                mRoot.setScaleX(0.95f);
+                mRoot.setScaleY(0.95f);
+                mRoot.animate()
                         .alpha(1f)
                         .translationY(0f)
                         .scaleX(1f)
@@ -747,22 +1242,23 @@ public final class KbdOsdEntry {
                         .setListener(null)
                         .start();
             } else {
-                mPill.setAlpha(1f);
-                mPill.setTranslationY(0f);
-                mPill.setScaleX(1f);
-                mPill.setScaleY(1f);
+                mRoot.setAlpha(1f);
+                mRoot.setTranslationY(0f);
+                mRoot.setScaleX(1f);
+                mRoot.setScaleY(1f);
             }
 
             if (!mDragging) {
-                sMain.postDelayed(mHideRunnable, AUTO_HIDE_MS);
+                sMain.postDelayed(mHideRunnable, mMixerExpanded ? MIXER_AUTO_HIDE_MS : AUTO_HIDE_MS);
             }
         }
 
         private void animateHide() {
             if (!mAttached) return;
             mShowing = false;
-            mPill.animate().cancel();
-            mPill.animate()
+            mMixerExpanded = false;
+            mRoot.animate().cancel();
+            mRoot.animate()
                     .alpha(0f)
                     .translationY(dp(mCtx, 10))
                     .scaleX(0.96f)
@@ -772,7 +1268,10 @@ public final class KbdOsdEntry {
                     .setListener(new AnimatorListenerAdapter() {
                         @Override
                         public void onAnimationEnd(Animator animation) {
-                            if (!mShowing) detachSafe();
+                            if (!mShowing) {
+                                mMixerCard.setVisibility(View.GONE);
+                                detachSafe();
+                            }
                         }
                     })
                     .start();
@@ -785,6 +1284,37 @@ public final class KbdOsdEntry {
                 } catch (Throwable ignored) {}
                 mAttached = false;
             }
+        }
+    }
+
+    private static JSONObject routerHttpRequest(String method, String path, String body) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(ROUTER_DAEMON_URL + path);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setConnectTimeout(1200);
+            conn.setReadTimeout(1800);
+            conn.setRequestMethod(method);
+            if (body != null) {
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json");
+                byte[] b = body.getBytes(StandardCharsets.UTF_8);
+                conn.setFixedLengthStreamingMode(b.length);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(b);
+                }
+            }
+            InputStream is = conn.getInputStream();
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = is.read(buf)) > 0) baos.write(buf, 0, n);
+            is.close();
+            return new JSONObject(new String(baos.toByteArray(), StandardCharsets.UTF_8));
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
         }
     }
 

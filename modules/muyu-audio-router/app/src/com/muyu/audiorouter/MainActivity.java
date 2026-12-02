@@ -90,8 +90,11 @@ public final class MainActivity extends Activity {
 
     // Daemon & live state
     private boolean mDaemonOk = false;
+    private boolean mMultiAudioFocus = false;
+    private String mDynamicPolicyStatus = "Idle";
     private String mActiveStatus = "Connecting...";
     private JSONObject mConfig = new JSONObject();
+    private JSONArray mMixerApps = new JSONArray();
     private final List<DeviceItem> mOutputs = new ArrayList<DeviceItem>();
     private final List<DeviceItem> mInputs = new ArrayList<DeviceItem>();
     private JSONObject mBtCodecInfo = new JSONObject();
@@ -137,6 +140,7 @@ public final class MainActivity extends Activity {
     private static final class DeviceItem {
         int id, type;
         String name, typeLabel, address;
+        boolean bitPerfectSupported;
         List<Integer> sampleRates = new ArrayList<Integer>();
         DeviceItem(int id, int type, String name, String typeLabel, String address) {
             this.id = id; this.type = type; this.name = name; this.typeLabel = typeLabel; this.address = address;
@@ -337,7 +341,7 @@ public final class MainActivity extends Activity {
         tbLp.setMargins(0, dp(12), 0, dp(14));
         tabBar.setLayoutParams(tbLp);
 
-        String[] tabLabels = new String[]{"Output & Format", "Input & Mic Test", "Per-App Profiles"};
+        String[] tabLabels = new String[]{"Mixer & Output", "Input & Mic Test", "Per-App Profiles"};
         for (int i = 0; i < 3; i++) {
             final int idx = i;
             TextView btn = makeText(tabLabels[i], 13f, true, cTextSub);
@@ -406,9 +410,53 @@ public final class MainActivity extends Activity {
         final int selType = defOut.optInt("type", 0);
         final String selAddr = defOut.optString("address", "");
 
+        // Section 0: Multi Audio Focus & Live Windows-Style Volume Mixer
+        LinearLayout mixerCard = makeCard(cCard);
+        mixerCard.addView(makeSectionHeader("Multi-Audio & Live App Volume Mixer",
+                "Play multiple apps simultaneously, control each app's volume, and route each app to its own speaker/Bluetooth/USB device"));
+
+        final Switch swMultiFocus = new Switch(this);
+        swMultiFocus.setChecked(mMultiAudioFocus);
+        swMultiFocus.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                mMultiAudioFocus = isChecked;
+                try {
+                    JSONObject req = new JSONObject();
+                    req.put("enabled", isChecked);
+                    postDaemon("/set_multi_audio_focus", req,
+                            isChecked ? "Multi Audio Focus enabled (simultaneous apps)" : "Multi Audio Focus disabled");
+                } catch (Throwable ignored) {}
+            }
+        });
+        mixerCard.addView(makeSwitchRow("Multi Audio Focus",
+                "Synced with Android Settings → Sound • Allows 2+ apps to play together without pausing",
+                swMultiFocus));
+
+        // Live Per-App Volume & Quick Output Device rows
+        if (mMixerApps != null && mMixerApps.length() > 0) {
+            TextView tvActiveHdr = makeText("ACTIVE & CONFIGURED APPS  •  " + mDynamicPolicyStatus, 10.5f, true, cAccent);
+            tvActiveHdr.setPadding(0, dp(10), 0, dp(4));
+            mixerCard.addView(tvActiveHdr);
+
+            for (int i = 0; i < mMixerApps.length(); i++) {
+                JSONObject appObj = mMixerApps.optJSONObject(i);
+                if (appObj != null) {
+                    mixerCard.addView(buildLiveMixerAppRow(appObj));
+                }
+            }
+        } else {
+            TextView tvEmpty = makeText("No apps currently playing audio. Start playing music/video or configure apps in Per-App Profiles.",
+                    12f, false, cTextSub);
+            tvEmpty.setPadding(0, dp(8), 0, dp(2));
+            mixerCard.addView(tvEmpty);
+        }
+        mContentHost.addView(mixerCard);
+
         // Section 1: Output Device Picker
         LinearLayout devCard = makeCard(cCard);
-        devCard.addView(makeSectionHeader("Choose Output Device", "Select default playback device for media & apps"));
+        addMarginTop(devCard, dp(12));
+        devCard.addView(makeSectionHeader("Choose Global Output Device", "Default playback device for apps set to Follow Global Default"));
 
         // Auto option
         devCard.addView(makeDeviceRow("System Default (Auto)", "Android automatic audio routing",
@@ -467,9 +515,16 @@ public final class MainActivity extends Activity {
         fmtCard.addView(makeLabeledRow("Sample Rate", spSr));
         fmtCard.addView(makeLabeledRow("Bit Depth / Format", spBit));
 
+        boolean anyBitPerfect = false;
+        for (DeviceItem d : mOutputs) {
+            if (d.bitPerfectSupported) { anyBitPerfect = true; break; }
+        }
         final Switch swBitPerfect = new Switch(this);
         swBitPerfect.setChecked(defOut.optInt("mixerBehavior", 0) == 1);
-        fmtCard.addView(makeSwitchRow("Bit-Perfect Mixer Mode", "Bypass resampler on supported USB DACs", swBitPerfect));
+        String bpSub = anyBitPerfect
+                ? "Supported on connected USB DAC (MIXER_BEHAVIOR_BIT_PERFECT available)"
+                : "Not exposed by current output/HAL (HIDL 7.1 — use UAPP/HiBy Direct USB for USB DAC bit-perfect)";
+        fmtCard.addView(makeSwitchRow("Bit-Perfect Mixer Mode", bpSub, swBitPerfect));
 
         // Action Buttons Row: Apply + Speaker Stereo L/R Test
         LinearLayout btnRow = new LinearLayout(this);
@@ -505,6 +560,139 @@ public final class MainActivity extends Activity {
         btnRow.addView(btnTestSpk);
         fmtCard.addView(btnRow);
         mContentHost.addView(fmtCard);
+    }
+
+    private View buildLiveMixerAppRow(JSONObject appObj) {
+        final String pkg = appObj.optString("pkg", "");
+        final String label = appObj.optString("label", pkg);
+        final boolean playing = appObj.optBoolean("playing", false);
+        final int[] curVol = new int[]{appObj.optInt("volumePct", 100)};
+        final boolean[] curMuted = new boolean[]{appObj.optBoolean("muted", false)};
+        final String curOutName = appObj.optString("outName", "Default");
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(makeRoundedBg(cCardAlt, dp(14), playing ? cAccent : 0, playing ? dp(1) : 0));
+        box.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bLp.setMargins(0, dp(6), 0, 0);
+        box.setLayoutParams(bLp);
+
+        // Top row: App Name + Playing badge + Quick Output Device selector chip
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView tvName = makeText(label + (playing ? "  ● Playing" : ""), 13.5f, true, playing ? cAccent : cText);
+        tvName.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        top.addView(tvName);
+
+        String shortOut = "Default".equals(curOutName) ? "Default Out" : curOutName;
+        if (shortOut.length() > 18) shortOut = shortOut.substring(0, 18) + "…";
+        TextView outChip = makeChip("Out: " + shortOut + " ▾",
+                "Default".equals(curOutName) ? cCard : cAccentSoft, cText);
+        outChip.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                showQuickOutputPicker(pkg, label);
+            }
+        });
+        top.addView(outChip);
+        box.addView(top);
+
+        // Bottom row: Mute button + Volume SeekBar + %
+        LinearLayout bot = new LinearLayout(this);
+        bot.setOrientation(LinearLayout.HORIZONTAL);
+        bot.setGravity(Gravity.CENTER_VERTICAL);
+        bot.setPadding(0, dp(6), 0, 0);
+
+        final TextView btnMute = makeChip(curMuted[0] ? "Muted" : "Mute",
+                curMuted[0] ? cRed : cCard, curMuted[0] ? Color.WHITE : cTextSub);
+        final TextView tvPct = makeText(curMuted[0] ? "0%" : (curVol[0] + "%"), 12.5f, true, cText);
+        tvPct.setMinWidth(dp(40));
+        tvPct.setGravity(Gravity.END);
+
+        final SeekBar sb = new SeekBar(this);
+        sb.setMax(100);
+        sb.setProgress(curMuted[0] ? 0 : curVol[0]);
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        sbLp.setMargins(dp(8), 0, dp(8), 0);
+        sb.setLayoutParams(sbLp);
+
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (!fromUser) return;
+                curVol[0] = progress;
+                curMuted[0] = (progress == 0);
+                tvPct.setText(progress + "%");
+                btnMute.setText(curMuted[0] ? "Muted" : "Mute");
+                btnMute.setBackground(makeRoundedBg(curMuted[0] ? cRed : cCard, dp(16), 0, 0));
+                btnMute.setTextColor(curMuted[0] ? Color.WHITE : cTextSub);
+                sendAppVolumeSilent(pkg, progress, curMuted[0]);
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+        });
+
+        btnMute.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                curMuted[0] = !curMuted[0];
+                if (!curMuted[0] && curVol[0] == 0) curVol[0] = 80;
+                sb.setProgress(curMuted[0] ? 0 : curVol[0]);
+                tvPct.setText(curMuted[0] ? "0%" : (curVol[0] + "%"));
+                btnMute.setText(curMuted[0] ? "Muted" : "Mute");
+                btnMute.setBackground(makeRoundedBg(curMuted[0] ? cRed : cCard, dp(16), 0, 0));
+                btnMute.setTextColor(curMuted[0] ? Color.WHITE : cTextSub);
+                sendAppVolumeSilent(pkg, curVol[0], curMuted[0]);
+            }
+        });
+
+        bot.addView(btnMute);
+        bot.addView(sb);
+        bot.addView(tvPct);
+        box.addView(bot);
+        return box;
+    }
+
+    private void showQuickOutputPicker(final String pkg, final String appLabel) {
+        final List<DeviceItem> choices = new ArrayList<DeviceItem>();
+        choices.add(new DeviceItem(0, 0, "Follow Global Default", "", ""));
+        choices.addAll(mOutputs);
+        String[] labels = new String[choices.size()];
+        for (int i = 0; i < choices.size(); i++) labels[i] = choices.get(i).name;
+
+        new AlertDialog.Builder(this)
+                .setTitle("Output Device for " + appLabel)
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        DeviceItem picked = choices.get(which);
+                        try {
+                            JSONObject req = new JSONObject();
+                            req.put("pkg", pkg);
+                            req.put("outType", picked.type);
+                            req.put("outAddr", picked.address);
+                            req.put("outName", picked.type == 0 ? "Default" : picked.name);
+                            postDaemon("/set_app_output", req, appLabel + " → " + picked.name);
+                        } catch (Throwable ignored) {}
+                    }
+                })
+                .show();
+    }
+
+    private void sendAppVolumeSilent(final String pkg, final int pct, final boolean muted) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    JSONObject req = new JSONObject();
+                    req.put("pkg", pkg);
+                    req.put("volumePct", pct);
+                    req.put("muted", muted);
+                    httpJson("POST", "/set_app_volume", req);
+                } catch (Throwable ignored) {}
+            }
+        }).start();
     }
 
     private void updateDefaultOutput(int type, String addr, String name, JSONObject existing) {
@@ -819,7 +1007,9 @@ public final class MainActivity extends Activity {
 
         int shown = 0;
         for (final AppItem app : sorted) {
-            boolean hasCustom = perApp.has(app.pkg);
+            JSONObject vols = mConfig.optJSONObject("appVolumes");
+            boolean hasCustomVol = vols != null && vols.has(app.pkg);
+            boolean hasCustom = perApp.has(app.pkg) || hasCustomVol;
             if (mShowConfiguredOnly && !hasCustom) continue;
             if (!mAppSearchQuery.isEmpty()
                     && !app.label.toLowerCase(Locale.US).contains(mAppSearchQuery)
@@ -854,10 +1044,14 @@ public final class MainActivity extends Activity {
             String desc;
             if (hasCustom) {
                 JSONObject p = perApp.optJSONObject(app.pkg);
-                String outN = p.optInt("outType", 0) > 0 ? p.optString("outName", "Custom Out") : "Default Out";
-                String inN  = p.optInt("inType", 0) > 0 ? p.optString("inName", "Custom Mic") : "Default Mic";
-                desc = "Out: " + outN + "  •  Mic: " + inN;
-                int sr = p.optInt("sampleRate", 0);
+                JSONObject vObj = vols != null ? vols.optJSONObject(app.pkg) : null;
+                String outN = (p != null && p.optInt("outType", 0) > 0) ? p.optString("outName", "Custom Out") : "Default Out";
+                String inN  = (p != null && p.optInt("inType", 0) > 0) ? p.optString("inName", "Custom Mic") : "Default Mic";
+                String volS = (vObj != null)
+                        ? (vObj.optBoolean("muted", false) ? "Muted" : (vObj.optInt("volumePct", 100) + "%"))
+                        : "100%";
+                desc = "Vol: " + volS + "  •  Out: " + outN + "  •  Mic: " + inN;
+                int sr = p != null ? p.optInt("sampleRate", 0) : 0;
                 if (sr > 0) desc += "  •  " + (sr / 1000f) + " kHz";
             } else {
                 desc = app.pkg + "  •  Follows Default Profile";
@@ -941,12 +1135,49 @@ public final class MainActivity extends Activity {
         final Spinner spIn  = makeStyledSpinner(inNames, inSel);
         final Spinner spFmt = makeStyledSpinner(fmtLabels, fmtSel);
 
-        body.addView(makeText("Output Device (Speaker / BT / USB)", 12f, true, cTextSub));
+        JSONObject vols = mConfig.optJSONObject("appVolumes");
+        JSONObject vObj = vols != null ? vols.optJSONObject(app.pkg) : null;
+        final int[] appVol = new int[]{vObj != null ? vObj.optInt("volumePct", 100) : 100};
+        final boolean[] appMuted = new boolean[]{vObj != null && vObj.optBoolean("muted", false)};
+
+        final TextView tvVolLbl = makeText("App Volume: " + (appMuted[0] ? "Muted" : (appVol[0] + "%")), 12f, true, cTextSub);
+        tvVolLbl.setPadding(0, dp(8), 0, dp(2));
+        final SeekBar sbVol = new SeekBar(this);
+        sbVol.setMax(100);
+        sbVol.setProgress(appMuted[0] ? 0 : appVol[0]);
+        final CheckBox cbMute = new CheckBox(this);
+        cbMute.setText("Mute this app");
+        cbMute.setTextColor(cText);
+        cbMute.setChecked(appMuted[0]);
+        sbVol.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                if (!fromUser) return;
+                appVol[0] = p;
+                appMuted[0] = (p == 0);
+                cbMute.setChecked(appMuted[0]);
+                tvVolLbl.setText("App Volume: " + (appMuted[0] ? "Muted" : (p + "%")));
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) {}
+            @Override public void onStopTrackingTouch(SeekBar s) {}
+        });
+        cbMute.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override public void onCheckedChanged(CompoundButton b, boolean checked) {
+                appMuted[0] = checked;
+                if (!checked && appVol[0] == 0) appVol[0] = 80;
+                sbVol.setProgress(checked ? 0 : appVol[0]);
+                tvVolLbl.setText("App Volume: " + (checked ? "Muted" : (appVol[0] + "%")));
+            }
+        });
+
+        body.addView(makeText("Output Device (Simultaneous Per-App Routing)", 12f, true, cTextSub));
         body.addView(spOut);
         body.addView(makeText("Microphone Input Device", 12f, true, cTextSub));
         body.addView(spIn);
         body.addView(makeText("Codec / Sample Rate Override", 12f, true, cTextSub));
         body.addView(spFmt);
+        body.addView(tvVolLbl);
+        body.addView(sbVol);
+        body.addView(cbMute);
 
         AlertDialog.Builder b = new AlertDialog.Builder(this)
                 .setTitle(app.label + " — Audio Profile")
@@ -959,7 +1190,9 @@ public final class MainActivity extends Activity {
                             int fi = spFmt.getSelectedItemPosition();
                             JSONObject req = new JSONObject();
                             req.put("pkg", app.pkg);
-                            if (od.type == 0 && id.type == 0 && fi == 0) {
+                            req.put("volumePct", appVol[0]);
+                            req.put("muted", appMuted[0]);
+                            if (od.type == 0 && id.type == 0 && fi == 0 && appVol[0] == 100 && !appMuted[0]) {
                                 req.put("remove", true);
                             } else {
                                 req.put("outType", od.type);
@@ -1335,7 +1568,10 @@ public final class MainActivity extends Activity {
                     if (res != null && res.optBoolean("ok", false)) {
                         mDaemonOk = true;
                         mActiveStatus = res.optString("activeStatus", "Default Profile");
+                        mMultiAudioFocus = res.optBoolean("multiAudioFocus", false);
+                        mDynamicPolicyStatus = res.optString("dynamicPolicyStatus", "Idle");
                         mConfig = res.optJSONObject("config") != null ? res.optJSONObject("config") : new JSONObject();
+                        mMixerApps = res.optJSONArray("apps") != null ? res.optJSONArray("apps") : new JSONArray();
                         mBtCodecInfo = res.optJSONObject("btCodecInfo") != null ? res.optJSONObject("btCodecInfo") : new JSONObject();
                         parseDevices(res.optJSONArray("outputs"), mOutputs);
                         parseDevices(res.optJSONArray("inputs"), mInputs);
@@ -1418,6 +1654,7 @@ public final class MainActivity extends Activity {
                     o.optString("name", "Audio Device"),
                     o.optString("typeLabel", ""),
                     o.optString("address", ""));
+            d.bitPerfectSupported = o.optBoolean("bitPerfectSupported", false);
             JSONArray srs = o.optJSONArray("sampleRates");
             if (srs != null) for (int k = 0; k < srs.length(); k++) d.sampleRates.add(srs.optInt(k));
             dest.add(d);

@@ -1,6 +1,6 @@
 id=muyu_kbd_osd
-name=Adaptive Keyboard OSD Overlay (Pure Zygisk)
-version=v1.1.0
-versionCode=110
+name=Adaptive Keyboard OSD + Per-App Volume Mixer (Zygisk)
+version=v2.0.0
+versionCode=200
 author=ThenGB
-description=Pure Zygisk (no Vector/LSPosed) interactive Material You adaptive Monet HUD overlay for hardware keyboard Volume, Brightness, and Caps Lock keys. Supports direct touch scrubbing & tap-to-mute on the overlay, authoritative EV_LED Caps Lock sync, and replaces stock Volume & Brightness dialogs cleanly.
+description=Pure-Zygisk adaptive Material You interactive OSD for keyboard Volume, Brightness & Caps Lock with integrated live Per-App Volume, Per-App Output Device switcher, and Multi Audio Focus toggle — works seamlessly with both Keyboard OSD and the standard SystemUI Volume Dialog. Zero Vector/LSPosed.

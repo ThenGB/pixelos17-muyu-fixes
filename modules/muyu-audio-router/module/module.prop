@@ -1,6 +1,6 @@
 id=muyu_audio_router
-name=Windows-Style Audio Device & Mic Router (Per-App + Mic Test)
-version=v1.0.0
-versionCode=100
+name=Audio Device Router, Per-App Volume & Multi-Audio Focus
+version=v2.0.0
+versionCode=200
 author=ThenGB
-description=Windows-style Speaker/Output & Microphone device selector with Default + Per-App Profiles, real Bluetooth A2DP Codec / Sample Rate / Bit Depth / USB Bit-Perfect Mixer control, and a complete Windows-style Mic Test Studio (live dBFS VU meter, waveform oscilloscope, sidetone monitor, record & playback). Zero Vector/LSPosed required.
+description=Windows-style Output & Microphone selector, Per-App Volume Mixer, Multi Audio Focus (simultaneous multi-app playback with separate per-app output devices via Dynamic AudioPolicy), Android Settings Sound integration, BT Codec/Format control, and Mic Test Studio. Zero Vector/LSPosed required.

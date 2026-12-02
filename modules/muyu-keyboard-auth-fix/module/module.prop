@@ -1,0 +1,6 @@
+id=muyu_keyboard_auth_fix
+name=muyu Keyboard MiAuth SELinux Fix (PixelOS 17)
+version=v1.0.0
+versionCode=100
+author=ThenGB
+description=Fixes Xiaomi Pad 7 Pro (muyu) magnetic keyboard dying after idle on PixelOS 17 (20261130+): adds the missing SELinux binder rule so xiaomi-keyboard-auth can call midevauthd for MiAuth STEP 5, and stops toucheventcheck if still running.

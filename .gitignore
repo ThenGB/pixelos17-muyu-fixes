@@ -1,0 +1,7 @@
+dist/
+build/
+**/dex_payload.h
+**/*.so
+*.zip
+*.class
+*.dex

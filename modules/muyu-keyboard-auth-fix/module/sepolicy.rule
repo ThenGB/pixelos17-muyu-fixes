@@ -1,0 +1,2 @@
+allow xiaomi_kbd_auth hal_midevauth_default binder { call transfer }
+allow hal_midevauth_default xiaomi_kbd_auth binder { call transfer }

@@ -1,0 +1,6 @@
+id=muyu_integrity_fix
+name=muyu Play Integrity STRONG Fix (PixelOS 17)
+version=v1.1.0
+versionCode=110
+author=ThenGB
+description=Reboot-persistent Play Integrity STRONG fix for Xiaomi Pad 7 Pro (muyu) on PixelOS 17 with Tricky Store + Play Integrity Fix: restores ro.boot.vbmeta.digest & Verified Boot props, fixes custom_muyu CANNOT_ATTEST_IDS & userdebug leaks, persistently disables conflicting PixelOS PropImitationHooks, and keeps Tricky Store Leaf Hack + security_patch aligned.

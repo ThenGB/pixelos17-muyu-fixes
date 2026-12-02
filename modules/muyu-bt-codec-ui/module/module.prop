@@ -1,0 +1,6 @@
+id=muyu_bt_codec_ui
+name=Bluetooth Codec Indicator & Switcher (Pure Zygisk)
+version=v1.0.0
+versionCode=100
+author=ThenGB
+description=Pure Zygisk (no Vector/LSPosed) Bluetooth codec indicator & per-device codec switcher inside Settings: displays live codec info (aptX Lossless, aptX Adaptive, LDAC, LHDC V5, aptX HD, AAC, SBC, LE Audio LC3) on connected devices and adds an interactive Audio Codec switcher in Device Details. Only loads in com.android.settings (dlcloses in all other apps).

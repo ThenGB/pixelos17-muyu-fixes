@@ -425,12 +425,13 @@ public final class MainActivity extends Activity {
         int bits = mTelemetry.optInt("bitDepth", 24);
         String srText = (srHz % 1000 == 0) ? (srHz / 1000) + " kHz"
                 : String.format(Locale.US, "%.1f kHz", srHz / 1000.0);
+        String codecLabel = mTelemetry.optString("codecName", "PCM");
         String pipeMode = mTelemetry.optString("pipelineMode", "Idle");
         String actDevName = mTelemetry.optString("activeDeviceName", "Built-in Speaker");
         int latMs = mTelemetry.optInt("latencyMs", 0);
-        boolean bpSup = mTelemetry.optBoolean("bitPerfectSupported", false);
         boolean bpAct = mTelemetry.optBoolean("bitPerfectActive", false);
-        String bpReason = mTelemetry.optString("bitPerfectReason", "Querying hardware capability...");
+        String bpStatus = mTelemetry.optString("bitPerfectStatus", bpAct ? "ON" : "OFF");
+        String bpReason = mTelemetry.optString("bitPerfectReason", "Bit-Perfect: OFF");
 
         // Telemetry readout banner
         LinearLayout telBanner = new LinearLayout(this);
@@ -442,25 +443,25 @@ public final class MainActivity extends Activity {
         telTop.setOrientation(LinearLayout.HORIZONTAL);
         telTop.setGravity(Gravity.CENTER_VERTICAL);
         String rateHeadline = isPlaying
-                ? (srText + "  •  " + bits + "-bit  •  " + actDevName)
-                : ("Idle  •  Ready on " + actDevName);
+                ? (srText + "  •  " + bits + "-bit  •  " + codecLabel)
+                : ("Idle  •  " + codecLabel + " on " + actDevName);
         TextView tvRate = makeText(rateHeadline, 14f, true, isPlaying ? cAccent : cText);
         tvRate.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         telTop.addView(tvRate);
 
-        String bpBadgeText = bpAct ? "Bit-Perfect Active ✓" : (bpSup ? "Bit-Perfect Ready" : "Bit-Perfect N/A");
-        int bpBadgeBg = bpAct ? cGood : (bpSup ? cAccentSoft : cCard);
-        int bpBadgeFg = bpAct ? Color.BLACK : (bpSup ? cText : cWarn);
+        String bpBadgeText = "Bit-Perfect: " + bpStatus;
+        int bpBadgeBg = bpAct ? cGood : cCard;
+        int bpBadgeFg = bpAct ? Color.BLACK : cTextSub;
         telTop.addView(makeChip(bpBadgeText, bpBadgeBg, bpBadgeFg));
         telBanner.addView(telTop);
 
-        String detailStr = "Pipeline: " + pipeMode
-                + (latMs > 0 ? ("  •  Latency: ~" + latMs + " ms") : "")
-                + (mGameModeEngaged ? "  •  Game LL Active ✓" : "");
+        String detailStr = "Output: " + actDevName + "  •  " + pipeMode
+                + (latMs > 0 ? ("  •  ~" + latMs + " ms") : "")
+                + (mGameModeEngaged ? "  •  Game LL ✓" : "");
         TextView tvPipe = makeText(detailStr, 12f, false, cText);
         tvPipe.setPadding(0, dp(4), 0, dp(2));
         telBanner.addView(tvPipe);
-        telBanner.addView(makeText("Bit-Perfect Status: " + bpReason, 11.5f, false, cTextSub));
+        telBanner.addView(makeText(bpReason, 11.5f, false, cTextSub));
         telCard.addView(telBanner);
 
         // Status Bar Sample Rate Notification switch

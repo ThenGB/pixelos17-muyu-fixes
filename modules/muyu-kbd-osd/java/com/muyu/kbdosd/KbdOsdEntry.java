@@ -5,6 +5,7 @@ import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.Application;
+import android.app.KeyguardManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -27,6 +28,7 @@ import android.media.AudioManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
@@ -115,6 +117,7 @@ public final class KbdOsdEntry {
     private static volatile int sVolumeHookAttempts = 0;
 
     private static OsdWindowController sHud;
+    private static StatusBarAudioChipController sStatusBarChip;
 
     public static void install(final Application app) {
         if (app == null) return;
@@ -126,11 +129,13 @@ public final class KbdOsdEntry {
             public void run() {
                 try {
                     sHud = new OsdWindowController(app);
+                    sStatusBarChip = new StatusBarAudioChipController(app);
+                    sStatusBarChip.start();
                     installBrightnessDialogSuppressor(app);
                     installVolumeChangeReceiver(app);
                     installPreviewReceiver(app);
                     scheduleVolumeCallbackHook();
-                    Log.i(TAG, "Adaptive Keyboard OSD v1.1.0 installed in " + app.getPackageName());
+                    Log.i(TAG, "Adaptive Keyboard OSD v2.1.1 (+ Live StatusBar Rate/Codec/BP Chip) installed in " + app.getPackageName());
                 } catch (Throwable t) {
                     Log.e(TAG, "Failed to install KbdOsdEntry", t);
                 }
@@ -620,6 +625,8 @@ public final class KbdOsdEntry {
                             Math.max(0f, Math.min(1f, val / 100f)), false);
                 } else if ("caps".equals(mode)) {
                     sHud.showCaps(state);
+                } else if ("sb_refresh".equals(mode)) {
+                    if (sStatusBarChip != null) sStatusBarChip.pollOnceNow();
                 } else if ("hide".equals(mode)) {
                     sHud.hideNow();
                 }
@@ -1155,19 +1162,20 @@ public final class KbdOsdEntry {
             hdr.addView(mafChip);
             mMixerCard.addView(hdr);
 
-            // Live Sample Rate & Bit-Perfect status line when audio is playing
+            // Live Sample Rate, Active Codec & Bit-Perfect ON/OFF status line when audio is playing
             JSONObject tel = json != null ? json.optJSONObject("telemetry") : null;
             if (tel != null && tel.optBoolean("isPlaying", false)) {
                 int sr = tel.optInt("sampleRateHz", 48000);
                 int bits = tel.optInt("bitDepth", 24);
                 boolean bpAct = tel.optBoolean("bitPerfectActive", false);
+                String codec = tel.optString("codecName", "PCM");
+                String bpStat = tel.optString("bitPerfectStatus", bpAct ? "ON" : "OFF");
                 String srStr = (sr % 1000 == 0) ? (sr / 1000) + " kHz" : String.format(java.util.Locale.US, "%.1f kHz", sr / 1000.0);
-                String lineStr = srStr + " • " + bits + "-bit • " + tel.optString("pipelineMode", "Mixer")
-                        + (bpAct ? " • Bit-Perfect ✓" : "");
+                String lineStr = srStr + " • " + bits + "-bit • " + codec + " • Bit-Perfect: " + bpStat;
                 TextView tvTel = new TextView(mCtx);
                 tvTel.setText(lineStr);
                 tvTel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-                tvTel.setTextColor(bpAct ? cAccent : cSub);
+                tvTel.setTextColor(bpAct ? 0xFF34D399 : cAccent);
                 tvTel.setPadding(0, dp(mCtx, 3), 0, dp(mCtx, 2));
                 mMixerCard.addView(tvTel);
             }
@@ -2092,6 +2100,234 @@ public final class KbdOsdEntry {
             mIconPaint.setStyle(Paint.Style.STROKE);
             float baseY = cy + r * 0.78f;
             c.drawLine(cx - r * 0.42f, baseY, cx + r * 0.42f, baseY, mIconPaint);
+        }
+    }
+
+    // =========================================================================
+    // LIVE STATUS BAR SAMPLE RATE + CODEC + BIT-PERFECT ON/OFF PILL CONTROLLER
+    // =========================================================================
+
+    private static final class StatusBarAudioChipController {
+        private static final long POLL_INTERVAL_MS = 2000L;
+
+        private final Context mCtx;
+        private final WindowManager mWm;
+        private final PowerManager mPm;
+        private final KeyguardManager mKm;
+        private final LinearLayout mChip;
+        private final View mDot;
+        private final TextView mTvMain;
+        private final TextView mTvSep;
+        private final TextView mTvBp;
+        private final WindowManager.LayoutParams mLp;
+
+        private boolean mAttached = false;
+        private boolean mStarted = false;
+        private String mLastSignature = "";
+
+        private final Runnable mPollTick = new Runnable() {
+            @Override
+            public void run() {
+                if (!mStarted) return;
+                pollOnceNow();
+                sMain.postDelayed(this, POLL_INTERVAL_MS);
+            }
+        };
+
+        StatusBarAudioChipController(Context ctx) {
+            mCtx = ctx;
+            mWm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+            mPm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            mKm = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+
+            mChip = new LinearLayout(ctx);
+            mChip.setOrientation(LinearLayout.HORIZONTAL);
+            mChip.setGravity(Gravity.CENTER_VERTICAL);
+            mChip.setPadding(dp(ctx, 8), dp(ctx, 2), dp(ctx, 8), dp(ctx, 2));
+
+            mDot = new View(ctx);
+            int dotSz = dp(ctx, 5.5f);
+            LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dotSz, dotSz);
+            dotLp.setMargins(0, 0, dp(ctx, 5), 0);
+            mChip.addView(mDot, dotLp);
+
+            mTvMain = new TextView(ctx);
+            mTvMain.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+            mTvMain.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            mTvMain.setTextColor(Color.WHITE);
+            mTvMain.setSingleLine(true);
+            mTvMain.setIncludeFontPadding(false);
+            mChip.addView(mTvMain);
+
+            mTvSep = new TextView(ctx);
+            mTvSep.setText(" · ");
+            mTvSep.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+            mTvSep.setTextColor(0x99FFFFFF);
+            mTvSep.setSingleLine(true);
+            mTvSep.setIncludeFontPadding(false);
+            mChip.addView(mTvSep);
+
+            mTvBp = new TextView(ctx);
+            mTvBp.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+            mTvBp.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            mTvBp.setSingleLine(true);
+            mTvBp.setIncludeFontPadding(false);
+            mChip.addView(mTvBp);
+
+            int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                    | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                    | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
+
+            int pillH = dp(ctx, 19);
+            int sbH = resolveStatusBarHeight(ctx);
+            mLp = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    pillH,
+                    2020 /* TYPE_VOLUME_OVERLAY */,
+                    flags,
+                    PixelFormat.TRANSLUCENT);
+            mLp.gravity = Gravity.TOP | Gravity.END;
+            mLp.x = dp(ctx, 198);
+            mLp.y = Math.max(dp(ctx, 2), (sbH - pillH) / 2);
+            mLp.setTitle("MuyuStatusBarAudioChip");
+            try {
+                // LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS (3) so pill sits cleanly inside top bar
+                Field f = WindowManager.LayoutParams.class.getField("layoutInDisplayCutoutMode");
+                f.setInt(mLp, 3);
+            } catch (Throwable ignored) {}
+        }
+
+        void start() {
+            if (mStarted) return;
+            mStarted = true;
+            sMain.postDelayed(mPollTick, 1200L);
+        }
+
+        void pollOnceNow() {
+            boolean interactive = (mPm == null) || mPm.isInteractive();
+            boolean locked = (mKm != null) && mKm.isKeyguardLocked();
+            if (!interactive || locked) {
+                detachChip();
+                return;
+            }
+            sMixerIo.execute(new Runnable() {
+                @Override
+                public void run() {
+                    final JSONObject json = routerHttpRequest("GET", "/mixer", null);
+                    if (json != null && json.optBoolean("ok", false)) {
+                        sLastMixerJson = json;
+                    }
+                    sMain.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            applyTelemetry(json);
+                        }
+                    });
+                }
+            });
+        }
+
+        private void applyTelemetry(JSONObject json) {
+            if (json == null || !json.optBoolean("ok", false)) {
+                detachChip();
+                return;
+            }
+            JSONObject tel = json.optJSONObject("telemetry");
+            if (tel == null) {
+                detachChip();
+                return;
+            }
+            boolean showPref = tel.optBoolean("statusBarRateNotif", true);
+            boolean isPlaying = tel.optBoolean("isPlaying", false);
+            boolean locked = (mKm != null) && mKm.isKeyguardLocked();
+            boolean interactive = (mPm == null) || mPm.isInteractive();
+            if (!showPref || !isPlaying || locked || !interactive) {
+                detachChip();
+                return;
+            }
+
+            int sr = tel.optInt("sampleRateHz", 48000);
+            int bits = tel.optInt("bitDepth", 24);
+            String codec = tel.optString("codecName", "PCM");
+            if (codec == null || codec.isEmpty() || "PCM".equalsIgnoreCase(codec)) {
+                codec = "PCM " + bits + "b";
+            } else if (codec.length() > 16) {
+                codec = codec.substring(0, 15) + "…";
+            }
+            boolean bpAct = tel.optBoolean("bitPerfectActive", false);
+            String bpStat = tel.optString("bitPerfectStatus", bpAct ? "ON" : "OFF");
+            String srShort = (sr % 1000 == 0)
+                    ? (sr / 1000) + "kHz"
+                    : String.format(java.util.Locale.US, "%.1fkHz", sr / 1000.0);
+
+            String mainText = srShort + " · " + codec;
+            String bpText = "BP " + bpStat;
+            int sbH = resolveStatusBarHeight(mCtx);
+            int accent200 = sysColor(mCtx.getResources(), "system_accent1_200", 0xFFA8C7FA);
+            String sig = mainText + "|" + bpText + "|" + bpAct + "|" + sbH + "|" + accent200;
+
+            if (!sig.equals(mLastSignature)) {
+                mLastSignature = sig;
+                mTvMain.setText(mainText);
+                mTvBp.setText(bpText);
+
+                int dotColor = bpAct ? 0xFF34D399 : accent200;
+                int borderColor = bpAct ? 0xCC34D399 : withAlpha(accent200, 125);
+                mTvBp.setTextColor(bpAct ? 0xFF34D399 : 0xFFB8C2CE);
+
+                GradientDrawable dotBg = new GradientDrawable();
+                dotBg.setShape(GradientDrawable.OVAL);
+                dotBg.setColor(dotColor);
+                mDot.setBackground(dotBg);
+
+                GradientDrawable pillBg = new GradientDrawable();
+                pillBg.setColor(0xCC121418);
+                pillBg.setCornerRadius(dp(mCtx, 10));
+                pillBg.setStroke(dp(mCtx, 0.9f), borderColor);
+                mChip.setBackground(pillBg);
+
+                int pillH = dp(mCtx, 19);
+                mLp.height = pillH;
+                mLp.y = Math.max(dp(mCtx, 2), (sbH - pillH) / 2);
+
+                if (mAttached && mWm != null) {
+                    try {
+                        mWm.updateViewLayout(mChip, mLp);
+                    } catch (Throwable ignored) {}
+                }
+            }
+
+            if (!mAttached && mWm != null) {
+                try {
+                    mWm.addView(mChip, mLp);
+                    mAttached = true;
+                } catch (Throwable t) {
+                    Log.w(TAG, "Failed attaching status bar audio chip", t);
+                }
+            }
+        }
+
+        private void detachChip() {
+            if (!mAttached || mWm == null) return;
+            try {
+                mWm.removeViewImmediate(mChip);
+            } catch (Throwable ignored) {}
+            mAttached = false;
+            mLastSignature = "";
+        }
+
+        private static int resolveStatusBarHeight(Context ctx) {
+            try {
+                Resources res = ctx.getResources();
+                int id = res.getIdentifier("status_bar_height", "dimen", "android");
+                if (id > 0) {
+                    int h = res.getDimensionPixelSize(id);
+                    if (h > 0) return h;
+                }
+            } catch (Throwable ignored) {}
+            return dp(ctx, 30);
         }
     }
 

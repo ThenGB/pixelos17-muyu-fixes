@@ -27,15 +27,15 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 /**
- * Lightweight background audio telemetry & status-bar sample rate indicator service.
- * Displays real-time sample rate (e.g. 44.1 / 48 / 96 / 192 kHz), bit depth,
- * active output device, Bit-Perfect status, and audio latency in the status bar & notification shade
- * whenever audio is actively playing.
+ * Background audio telemetry & status-bar sample rate + codec + Bit-Perfect indicator service.
+ * Uses a silent IMPORTANCE_DEFAULT channel (no sound, no vibration) so Android 15-17
+ * renders the live sample-rate icon right in the status bar while audio is playing,
+ * plus rich codec + Bit-Perfect ON/OFF details in the notification shade.
  */
 public final class AudioTelemetryService extends Service {
     private static final String DAEMON_URL = "http://127.0.0.1:47621/mixer";
     private static final String CH_IDLE = "muyu_audio_idle";
-    private static final String CH_LIVE = "muyu_audio_live_rate";
+    private static final String CH_LIVE = "muyu_audio_live_rate_v2";
     private static final int NOTIF_ID_FG = 4701;
     private static final int NOTIF_ID_LIVE = 4702;
 
@@ -54,7 +54,7 @@ public final class AudioTelemetryService extends Service {
                     pollOnce();
                 }
             }).start();
-            mHandler.postDelayed(this, 2000);
+            mHandler.postDelayed(this, 1800);
         }
     };
 
@@ -96,18 +96,25 @@ public final class AudioTelemetryService extends Service {
 
     private void ensureChannels() {
         if (mNm == null) return;
+        // Remove legacy LOW-importance channel that hid status bar icons on Android 17
+        try { mNm.deleteNotificationChannel("muyu_audio_live_rate"); } catch (Throwable ignored) {}
+
         NotificationChannel idle = new NotificationChannel(
                 CH_IDLE, "Audio Telemetry Background", NotificationManager.IMPORTANCE_MIN);
-        idle.setDescription("Silent background monitor for live audio sample rate");
+        idle.setDescription("Silent background monitor for live audio telemetry");
         idle.setShowBadge(false);
         idle.setSound(null, null);
+        idle.enableVibration(false);
         mNm.createNotificationChannel(idle);
 
+        // IMPORTANCE_DEFAULT + silent (no sound, no vibration) = REAL status bar icon on Android 15-17!
         NotificationChannel live = new NotificationChannel(
-                CH_LIVE, "Live Sample Rate & Bit-Perfect Status", NotificationManager.IMPORTANCE_LOW);
-        live.setDescription("Displays live audio sample rate and Bit-Perfect mode status in status bar");
+                CH_LIVE, "Live Sample Rate, Codec & Bit-Perfect", NotificationManager.IMPORTANCE_DEFAULT);
+        live.setDescription("Shows live sample rate icon, active codec & Bit-Perfect ON/OFF in status bar");
         live.setShowBadge(false);
         live.setSound(null, null);
+        live.enableVibration(false);
+        live.enableLights(false);
         mNm.createNotificationChannel(live);
     }
 
@@ -170,20 +177,21 @@ public final class AudioTelemetryService extends Service {
             final int sr = tel.optInt("sampleRateHz", 48000);
             final int bits = tel.optInt("bitDepth", 24);
             final String dev = tel.optString("activeDeviceName", "Output");
+            final String codec = tel.optString("codecName", "PCM");
             final String pipeline = tel.optString("pipelineMode", "Mixer");
             final boolean bpAct = tel.optBoolean("bitPerfectActive", false);
-            final boolean bpSup = tel.optBoolean("bitPerfectSupported", false);
+            final String bpStatus = tel.optString("bitPerfectStatus", bpAct ? "ON" : "OFF");
             final int latMs = tel.optInt("latencyMs", 0);
             final boolean gameMode = tel.optBoolean("gameModeEngaged", false);
 
-            final String sig = sr + "|" + bits + "|" + dev + "|" + pipeline + "|" + bpAct + "|" + latMs + "|" + gameMode;
+            final String sig = sr + "|" + bits + "|" + dev + "|" + codec + "|" + bpStatus + "|" + latMs + "|" + gameMode;
             if (sig.equals(mLastLiveSig)) return;
             mLastLiveSig = sig;
 
             mHandler.post(new Runnable() {
                 @Override
                 public void run() {
-                    postLiveSampleRateNotification(sr, bits, dev, pipeline, bpAct, bpSup, latMs, gameMode);
+                    postLiveSampleRateNotification(sr, bits, dev, codec, pipeline, bpAct, bpStatus, latMs, gameMode);
                 }
             });
         } catch (Throwable ignored) {
@@ -192,8 +200,9 @@ public final class AudioTelemetryService extends Service {
         }
     }
 
-    private void postLiveSampleRateNotification(int sr, int bits, String dev, String pipeline,
-                                                boolean bpAct, boolean bpSup, int latMs, boolean gameMode) {
+    private void postLiveSampleRateNotification(int sr, int bits, String dev, String codec,
+                                                String pipeline, boolean bpAct, String bpStatus,
+                                                int latMs, boolean gameMode) {
         if (mNm == null) return;
         String badgeText;
         if (sr == 44100) badgeText = "44.1";
@@ -204,10 +213,9 @@ public final class AudioTelemetryService extends Service {
 
         String srFull = (sr % 1000 == 0) ? (sr / 1000) + " kHz"
                 : String.format(Locale.US, "%.1f kHz", sr / 1000.0);
-        String title = srFull + " • " + bits + "-bit • " + (bpAct ? "Bit-Perfect ✓" : pipeline);
-        String bpState = bpAct ? "Bit-Perfect Active ✓"
-                : (bpSup ? "Bit-Perfect Ready" : "Bit-Perfect N/A");
-        String text = dev + " • " + bpState
+        String title = srFull + " • " + bits + "-bit • " + codec;
+        String text = dev + " • Bit-Perfect: " + bpStatus
+                + " • " + pipeline
                 + (latMs > 0 ? (" • ~" + latMs + "ms") : "")
                 + (gameMode ? " • Game LL" : "");
 
@@ -222,6 +230,7 @@ public final class AudioTelemetryService extends Service {
                 .setStyle(new Notification.BigTextStyle().bigText(text))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
+                .setShowWhen(false)
                 .setContentIntent(pi)
                 .build();
         mNm.notify(NOTIF_ID_LIVE, n);
@@ -235,15 +244,13 @@ public final class AudioTelemetryService extends Service {
         p.setColor(Color.WHITE);
         p.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
         p.setTextAlign(Paint.Align.CENTER);
-        float ts = text.length() >= 4 ? 30f : (text.length() == 3 ? 34f : 40f);
+        float ts = text.length() >= 4 ? 32f : (text.length() == 3 ? 36f : 44f);
         p.setTextSize(ts);
         Paint.FontMetrics fm = p.getFontMetrics();
-        float cy = (bitPerfect ? 32f : 38f) - (fm.ascent + fm.descent) / 2f;
+        float cy = (bitPerfect ? 28f : 36f) - (fm.ascent + fm.descent) / 2f;
         c.drawText(text, size / 2f, cy, p);
-        if (bitPerfect) {
-            p.setTextSize(18f);
-            c.drawText("BP", size / 2f, 64f, p);
-        }
+        p.setTextSize(18f);
+        c.drawText(bitPerfect ? "BP" : "kHz", size / 2f, 64f, p);
         return bmp;
     }
 }

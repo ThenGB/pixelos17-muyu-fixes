@@ -37,8 +37,13 @@ pm grant com.muyu.audiorouter android.permission.POST_NOTIFICATIONS 2>/dev/null 
 ) >/dev/null 2>&1 &
 echo "Launched MuyuAudioRouterd supervisor."
 
-# Start Status Bar Live Sample Rate & Bit-Perfect telemetry service after daemon is up
+# Start Status Bar Live Sample Rate & Bit-Perfect telemetry service once User 0 unlocks
 (
-  sleep 4
+  WAIT_UNLOCK=0
+  while [ "$(getprop sys.user.0.ce_available)" != "true" ] && [ ! -d /sdcard/Android ] && [ "$WAIT_UNLOCK" -lt 600 ]; do
+    sleep 2
+    WAIT_UNLOCK=$((WAIT_UNLOCK + 2))
+  done
+  sleep 3
   am start-foreground-service -n com.muyu.audiorouter/.AudioTelemetryService >/dev/null 2>&1 || true
 ) >/dev/null 2>&1 &

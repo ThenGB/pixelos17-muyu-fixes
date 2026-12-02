@@ -1,6 +1,6 @@
 id=muyu_kbd_osd
 name=Adaptive Keyboard OSD + Multi-Device & Per-App Mixer (Zygisk)
-version=v2.1.0
-versionCode=210
+version=v2.1.1
+versionCode=211
 author=ThenGB
-description=Pure-Zygisk adaptive Material You interactive OSD showing actual active playback device name, simultaneous multi-device volume sliders (keyboard controls primary, touch adjusts secondary), playing-only Per-App Volume & Output switcher, live sample-rate/Bit-Perfect readout, and seamless stock SystemUI Volume Dialog integration.
+description=Pure-Zygisk adaptive Material You interactive OSD with live status bar Sample Rate + Active Codec + Bit-Perfect ON/OFF pill, actual active playback device name, simultaneous multi-device volume sliders, playing-only Per-App Volume & Output switcher, and seamless stock SystemUI Volume Dialog integration.

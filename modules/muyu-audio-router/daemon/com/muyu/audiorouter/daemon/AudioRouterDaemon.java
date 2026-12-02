@@ -113,13 +113,17 @@ public final class AudioRouterDaemon {
     private static volatile String sActiveGamePkg = "";
     private static volatile boolean sSwitchedAptxForGame = false;
 
-    // Live AudioFlinger telemetry cache (updated when audio is playing)
+    // Live AudioFlinger & Bluetooth codec telemetry cache
     private static volatile long sLastTelemetryProbeMs = 0L;
     private static volatile int sCachedHalSampleRate = 0;
     private static volatile int sCachedHalBitDepth = 0;
     private static volatile String sCachedPipelineMode = "Idle";
     private static volatile boolean sCachedBitPerfectActive = false;
+    private static volatile boolean sCachedDirectOrOffload = false;
+    private static volatile int sCachedTrackSampleRate = 0;
     private static volatile int sCachedLatencyMs = 0;
+    private static volatile long sLastBtDumpProbeMs = 0L;
+    private static volatile JSONObject sCachedBtDumpCodec = new JSONObject();
 
     // Runtime tracking
     private static volatile String sLastAppliedAppOut = "";
@@ -834,13 +838,18 @@ public final class AudioRouterDaemon {
             boolean curStandbyNo = false;
             boolean curBitPerfect = false;
 
-            int bestSr = 0, bestBits = 0, bestLat = 0;
+            int bestSr = 0, bestBits = 0, bestLat = 0, bestTrackSr = 0;
             String bestMode = "Idle";
             boolean bestBp = false;
+            boolean bestDirect = false;
             int bestPriority = -1;
 
             Pattern pLat = Pattern.compile("latency=([0-9]+(?:\\.[0-9]+)?)\\s*ms");
             Pattern pSr = Pattern.compile("Sample rate:\\s*(\\d+)\\s*Hz");
+            Pattern pTrackSr = Pattern.compile("\\s+yes\\s+\\d+/\\d+.*?\\s+(\\d{4,6})\\s+\\d+\\s+");
+
+            boolean curDirect = false;
+            int curTrackSr = 0;
 
             while ((line = br.readLine()) != null) {
                 if (line.startsWith("Output thread ")) {
@@ -852,6 +861,8 @@ public final class AudioRouterDaemon {
                             bestBits = curBits;
                             bestLat = curLat;
                             bestBp = curBitPerfect;
+                            bestDirect = curDirect;
+                            bestTrackSr = curTrackSr;
                             bestMode = describePipelineMode(curType, curFlags, curBitPerfect);
                         }
                     }
@@ -861,8 +872,10 @@ public final class AudioRouterDaemon {
                     curSr = 0;
                     curBits = 0;
                     curLat = 0;
+                    curTrackSr = 0;
                     curStandbyNo = false;
                     curBitPerfect = line.contains("BIT_PERFECT");
+                    curDirect = line.contains("DIRECT") || line.contains("OFFLOAD");
                 } else if (inActiveThread) {
                     String t = line.trim();
                     if (t.equals("Standby: no")) {
@@ -877,9 +890,23 @@ public final class AudioRouterDaemon {
                     } else if (t.contains("AudioStreamOut:") && t.contains("flags")) {
                         curFlags = t;
                         if (t.contains("BIT_PERFECT")) curBitPerfect = true;
+                        if (t.contains("DIRECT") || t.contains("OFFLOAD")) curDirect = true;
                     } else if (t.contains("latency=")) {
                         Matcher m = pLat.matcher(t);
                         if (m.find()) curLat = Math.round(Float.parseFloat(m.group(1)));
+                    } else if (t.contains(" yes ") && (t.contains("AudioTrack") || t.contains("DIRECT") || t.contains("OFFLOAD") || t.contains("MIXER"))) {
+                        if (t.contains(" yes") && t.contains("BitPerfect")) {
+                            // skip header
+                        } else {
+                            Matcher mt = pTrackSr.matcher(line);
+                            if (mt.find()) {
+                                int sr = Integer.parseInt(mt.group(1));
+                                if (sr >= 8000 && sr <= 384000) curTrackSr = sr;
+                            }
+                            if (line.contains(" true ") && line.indexOf(" true ") > line.length() - 35) {
+                                curBitPerfect = true;
+                            }
+                        }
                     }
                 }
             }
@@ -890,6 +917,8 @@ public final class AudioRouterDaemon {
                     bestBits = curBits;
                     bestLat = curLat;
                     bestBp = curBitPerfect;
+                    bestDirect = curDirect;
+                    bestTrackSr = curTrackSr;
                     bestMode = describePipelineMode(curType, curFlags, curBitPerfect);
                 }
             }
@@ -900,6 +929,8 @@ public final class AudioRouterDaemon {
             sCachedHalBitDepth = bestBits;
             sCachedPipelineMode = bestMode;
             sCachedBitPerfectActive = bestBp;
+            sCachedDirectOrOffload = bestDirect;
+            sCachedTrackSampleRate = bestTrackSr;
             if (bestLat > 0) sCachedLatencyMs = bestLat;
         } catch (Throwable ignored) {}
     }
@@ -939,30 +970,44 @@ public final class AudioRouterDaemon {
                 if (btBits > 0) liveBits = btBits;
             }
 
-            // 2. Track sample rate from playing AudioPlaybackConfiguration if available
-            int trackSr = 0;
+            // 2. Track sample rate from playing AudioPlaybackConfiguration / AudioFlinger
+            int trackSr = sCachedTrackSampleRate;
             for (PlayingAppInfo app : sPlayingApps.values()) {
                 if (app.sampleRate > 0) { trackSr = app.sampleRate; break; }
             }
             if (liveSr <= 0) {
                 liveSr = sCachedHalSampleRate > 0 ? sCachedHalSampleRate : (trackSr > 0 ? trackSr : 48000);
             }
+            if (!isBt) {
+                codecName = "PCM " + liveBits + "-bit";
+            }
 
-            // 3. Bit-Perfect capability & reason for current device
+            // 3. Bit-Perfect ON / OFF status strictly for this active playback (NEVER stuck on "N/A"!)
             boolean bpSupported = primaryDev != null && supportsBitPerfectMixer(primaryDev);
             boolean bpRequested = sConfig.optJSONObject("defaultOutput") != null
                     && sConfig.optJSONObject("defaultOutput").optInt("mixerBehavior", 0) == 1;
-            boolean bpActive = bpSupported && bpRequested && sCachedBitPerfectActive && isPlaying;
+            boolean directExact = sCachedDirectOrOffload && (trackSr <= 0 || trackSr == liveSr);
+            boolean bpActive = isPlaying && ((bpSupported && bpRequested && sCachedBitPerfectActive)
+                    || (bpRequested && directExact));
 
+            String bpStatus = bpActive ? "ON" : "OFF";
             String bpReason;
-            if (bpSupported) {
-                bpReason = bpActive ? "Bit-Perfect USB path active" : "Supported on this USB DAC";
+            if (bpActive) {
+                bpReason = sCachedBitPerfectActive
+                        ? "Active (USB Bit-Perfect Bypass)"
+                        : "Active (Direct / Offload 1:1)";
+            } else if (!bpRequested) {
+                bpReason = isBt
+                        ? ("Toggle OFF • Streaming via " + codecName + " (" + (liveSr / 1000f) + " kHz / " + liveBits + "-bit)")
+                        : ("Toggle OFF • Standard " + (liveSr / 1000f) + " kHz / " + liveBits + "-bit Mixer");
             } else if (devType == AudioDeviceInfo.TYPE_USB_DEVICE || devType == AudioDeviceInfo.TYPE_USB_HEADSET) {
-                bpReason = "Not exposed by vendor USB HAL (HIDL 7.1 lacks BIT_PERFECT enum)";
+                bpReason = bpSupported
+                        ? "Ready (waiting for Bit-Perfect USB track)"
+                        : "OFF • ROM vendor USB HAL is HIDL 7.1 (use UAPP/HiBy Direct USB)";
             } else if (isBt) {
-                bpReason = "Bluetooth uses A2DP Offload (" + codecName + "), not USB Bit-Perfect";
+                bpReason = "OFF • Resampled via Android Mixer → " + codecName + " A2DP Offload";
             } else {
-                bpReason = "Built-in Speaker uses fixed 48 kHz / 24-bit DSP pipeline";
+                bpReason = "OFF • Built-in Speaker uses fixed 48 kHz / 24-bit DSP";
             }
 
             String pipeline = isPlaying ? sCachedPipelineMode : "Idle";
@@ -981,6 +1026,7 @@ public final class AudioRouterDaemon {
             t.put("bitPerfectSupported", bpSupported);
             t.put("bitPerfectRequested", bpRequested);
             t.put("bitPerfectActive", bpActive);
+            t.put("bitPerfectStatus", bpStatus);
             t.put("bitPerfectReason", bpReason);
             t.put("latencyMs", sCachedLatencyMs);
             t.put("lowLatencyMode", getLowLatencyMode());
@@ -1969,29 +2015,123 @@ public final class AudioRouterDaemon {
     private static JSONObject getLiveBluetoothCodecInfoJson() {
         JSONObject info = new JSONObject();
         try {
-            if (sA2dpProxy == null) return info;
-            List<BluetoothDevice> devs = sA2dpProxy.getConnectedDevices();
-            if (devs == null || devs.isEmpty()) return info;
-            BluetoothDevice d = devs.get(0);
-            Object st = callMethod(sA2dpProxy, "getCodecStatus", new Class<?>[]{BluetoothDevice.class}, new Object[]{d});
-            Object cfg = st != null ? callNoArg(st, "getCodecConfig") : null;
-            if (cfg != null) {
-                int ct = getIntNoArg(cfg, "getCodecType", -1);
-                int sr = getIntNoArg(cfg, "getSampleRate", 0);
-                int bps = getIntNoArg(cfg, "getBitsPerSample", 0);
-                long spec3 = getLongNoArg(cfg, "getCodecSpecific3");
-                long spec4 = getLongNoArg(cfg, "getCodecSpecific4");
-                boolean isLossless = (ct == CODEC_APTX_ADAPTIVE && (spec3 & 0x3000L) == 0x2000L && sr == 1);
-                boolean isLL = (ct == CODEC_APTX_ADAPTIVE && ((spec4 & APTX_MODE_LOW_LATENCY) != 0 || sSwitchedAptxForGame));
-                info.put("deviceName", d.getName());
-                info.put("address", d.getAddress());
-                info.put("codecType", ct);
-                info.put("codecName", isLossless ? "aptX Lossless" : (isLL ? "aptX Adaptive LL" : codecTypeName(ct)));
-                info.put("sampleRate", a2dpMaskToSampleRate(sr));
-                info.put("bitDepth", a2dpMaskToBitDepth(bps));
+            if (sA2dpProxy != null) {
+                List<BluetoothDevice> devs = sA2dpProxy.getConnectedDevices();
+                if (devs != null && !devs.isEmpty()) {
+                    BluetoothDevice d = devs.get(0);
+                    Object st = callMethod(sA2dpProxy, "getCodecStatus", new Class<?>[]{BluetoothDevice.class}, new Object[]{d});
+                    Object cfg = st != null ? callNoArg(st, "getCodecConfig") : null;
+                    if (cfg != null) {
+                        int ct = getIntNoArg(cfg, "getCodecType", -1);
+                        int sr = getIntNoArg(cfg, "getSampleRate", 0);
+                        int bps = getIntNoArg(cfg, "getBitsPerSample", 0);
+                        long spec3 = getLongNoArg(cfg, "getCodecSpecific3");
+                        long spec4 = getLongNoArg(cfg, "getCodecSpecific4");
+                        boolean isLossless = (ct == CODEC_APTX_ADAPTIVE && (spec3 & 0x3000L) == 0x2000L && sr == 1);
+                        boolean isLL = (ct == CODEC_APTX_ADAPTIVE && ((spec4 & APTX_MODE_LOW_LATENCY) != 0 || sSwitchedAptxForGame));
+                        info.put("deviceName", d.getName());
+                        info.put("address", d.getAddress());
+                        info.put("codecType", ct);
+                        info.put("codecName", isLossless ? "aptX Lossless" : (isLL ? "aptX Adaptive LL" : codecTypeName(ct)));
+                        info.put("sampleRate", a2dpMaskToSampleRate(sr));
+                        info.put("bitDepth", a2dpMaskToBitDepth(bps));
+                        return info;
+                    }
+                }
             }
         } catch (Throwable ignored) {}
-        return info;
+
+        // Reliable fallback for root app_process: parse live active mCodecConfig from dumpsys bluetooth_manager!
+        return probeBluetoothCodecFromDumpsys();
+    }
+
+    private static JSONObject probeBluetoothCodecFromDumpsys() {
+        long now = System.currentTimeMillis();
+        if ((now - sLastBtDumpProbeMs) < 1800L && sCachedBtDumpCodec.has("codecName")) {
+            return sCachedBtDumpCodec;
+        }
+        sLastBtDumpProbeMs = now;
+        JSONObject res = new JSONObject();
+        try {
+            // Check if any A2DP device is connected first
+            AudioDeviceInfo btDev = findDevice(AudioManager.GET_DEVICES_OUTPUTS, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, "");
+            if (btDev == null) {
+                sCachedBtDumpCodec = res;
+                return res;
+            }
+            Process proc = new ProcessBuilder("dumpsys", "bluetooth_manager").redirectErrorStream(true).start();
+            BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
+            String line;
+            String lastCodecLine = null;
+            int delayTenthMs = 0;
+            Pattern pDelay = Pattern.compile("Delay Reporting:\\s*(\\d+)");
+            while ((line = br.readLine()) != null) {
+                String t = line.trim();
+                if (t.startsWith("mCodecConfig: {") && !t.contains("mCodecType:1000000")) {
+                    lastCodecLine = t;
+                } else if (t.startsWith("Delay Reporting:")) {
+                    Matcher md = pDelay.matcher(t);
+                    if (md.find()) {
+                        int d = Integer.parseInt(md.group(1));
+                        if (d > 0) delayTenthMs = d;
+                    }
+                }
+            }
+            br.close();
+            try { proc.waitFor(); } catch (Throwable ignored) {}
+
+            if (lastCodecLine != null) {
+                int ct = extractIntRegex(lastCodecLine, "mCodecType:(\\d+)", -1);
+                int sr = extractIntRegex(lastCodecLine, "mSampleRate:0x[0-9a-fA-F]+\\((\\d+)\\)", 48000);
+                int bps = extractIntRegex(lastCodecLine, "mBitsPerSample:0x[0-9a-fA-F]+\\((\\d+)\\)", 16);
+                long spec3 = extractLongRegex(lastCodecLine, "mCodecSpecific3:(\\d+)", 0L);
+                long spec4 = extractLongRegex(lastCodecLine, "mCodecSpecific4:(\\d+)", 0L);
+                String rawName = extractStrRegex(lastCodecLine, "codecName:([^,}]+)", codecTypeName(ct));
+
+                boolean isLossless = (ct == CODEC_APTX_ADAPTIVE && (spec3 & 0x3000L) == 0x2000L && sr == 44100);
+                boolean isLL = (ct == CODEC_APTX_ADAPTIVE && ((spec4 & APTX_MODE_LOW_LATENCY) != 0 || sSwitchedAptxForGame));
+                String displayName = isLossless ? "aptX Lossless"
+                        : (isLL ? "aptX Adaptive LL"
+                        : (rawName != null && !rawName.isEmpty() ? rawName : codecTypeName(ct)));
+
+                res.put("deviceName", cleanShortDeviceName(btDev));
+                res.put("address", btDev.getAddress() != null ? btDev.getAddress() : "");
+                res.put("codecType", ct);
+                res.put("codecName", displayName);
+                res.put("sampleRate", sr);
+                res.put("bitDepth", bps);
+                if (delayTenthMs > 0) {
+                    res.put("sinkDelayMs", delayTenthMs / 10);
+                    if (sCachedLatencyMs <= 0) sCachedLatencyMs = delayTenthMs / 10;
+                }
+            }
+        } catch (Throwable ignored) {}
+        sCachedBtDumpCodec = res;
+        return res;
+    }
+
+    private static int extractIntRegex(String text, String pattern, int def) {
+        try {
+            Matcher m = Pattern.compile(pattern).matcher(text);
+            if (m.find()) return Integer.parseInt(m.group(1));
+        } catch (Throwable ignored) {}
+        return def;
+    }
+
+    private static long extractLongRegex(String text, String pattern, long def) {
+        try {
+            Matcher m = Pattern.compile(pattern).matcher(text);
+            if (m.find()) return Long.parseLong(m.group(1));
+        } catch (Throwable ignored) {}
+        return def;
+    }
+
+    private static String extractStrRegex(String text, String pattern, String def) {
+        try {
+            Matcher m = Pattern.compile(pattern).matcher(text);
+            if (m.find()) return m.group(1).trim();
+        } catch (Throwable ignored) {}
+        return def;
     }
 
     // =========================================================================

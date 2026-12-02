@@ -503,6 +503,7 @@ public final class SoundSettingsHook {
         sLatestMixer = mixer;
         final JSONArray outputs = mixer.optJSONArray("outputs");
         final JSONArray apps = mixer.optJSONArray("apps");
+        final JSONArray savedApps = mixer.optJSONArray("savedApps");
 
         ScrollView scroll = new ScrollView(activity);
         LinearLayout root = new LinearLayout(activity);
@@ -545,15 +546,40 @@ public final class SoundSettingsHook {
 
         if (apps == null || apps.length() == 0) {
             TextView empty = new TextView(activity);
-            empty.setText("No active media apps right now.\nStart playing audio in any app or add an app below.");
+            empty.setText("No apps actively playing audio right now.\nLive per-app volume sliders appear automatically while playing.");
             empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            empty.setPadding(0, dp(activity, 10), 0, dp(activity, 10));
+            empty.setPadding(0, dp(activity, 8), 0, dp(activity, 10));
             root.addView(empty);
         } else {
+            TextView hdrPlay = new TextView(activity);
+            hdrPlay.setText("NOW PLAYING");
+            hdrPlay.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            hdrPlay.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            hdrPlay.setPadding(0, dp(activity, 4), 0, dp(activity, 4));
+            root.addView(hdrPlay);
             for (int i = 0; i < apps.length(); i++) {
                 JSONObject a = apps.optJSONObject(i);
                 if (a == null) continue;
                 root.addView(buildAppRow(activity, a, outputs));
+            }
+        }
+
+        if (savedApps != null && savedApps.length() > 0) {
+            boolean hasNonPlayingSaved = false;
+            for (int i = 0; i < savedApps.length(); i++) {
+                JSONObject sa = savedApps.optJSONObject(i);
+                if (sa != null && !sa.optBoolean("playing", false)) {
+                    if (!hasNonPlayingSaved) {
+                        TextView hdrSaved = new TextView(activity);
+                        hdrSaved.setText("SAVED PROFILES (NOT PLAYING)");
+                        hdrSaved.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+                        hdrSaved.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                        hdrSaved.setPadding(0, dp(activity, 12), 0, dp(activity, 4));
+                        root.addView(hdrSaved);
+                        hasNonPlayingSaved = true;
+                    }
+                    root.addView(buildAppRow(activity, sa, outputs));
+                }
             }
         }
 

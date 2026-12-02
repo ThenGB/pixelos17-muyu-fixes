@@ -12,7 +12,7 @@ while [ "$(getprop sys.boot_completed)" != "1" ] && [ "$BOOT_WAIT" -lt 120 ]; do
 done
 sleep 2
 
-# Ensure companion app is installed & has RECORD_AUDIO granted
+# Ensure companion app is installed & permissions granted
 if ! pm list packages 2>/dev/null | grep -q "^package:com.muyu.audiorouter$"; then
   if [ -f "$MODDIR/MuyuAudioRouter.apk" ]; then
     cp "$MODDIR/MuyuAudioRouter.apk" /data/local/tmp/MuyuAudioRouter.apk
@@ -22,8 +22,9 @@ if ! pm list packages 2>/dev/null | grep -q "^package:com.muyu.audiorouter$"; th
 fi
 pm grant com.muyu.audiorouter android.permission.RECORD_AUDIO 2>/dev/null || true
 pm grant com.muyu.audiorouter android.permission.BLUETOOTH_CONNECT 2>/dev/null || true
+pm grant com.muyu.audiorouter android.permission.POST_NOTIFICATIONS 2>/dev/null || true
 
-# Launch persistent privileged Audio Router daemon (root/system AudioPolicyManager access)
+# Launch persistent privileged Audio Router daemon
 (
   while true; do
     echo "Starting MuyuAudioRouterd..."
@@ -35,3 +36,9 @@ pm grant com.muyu.audiorouter android.permission.BLUETOOTH_CONNECT 2>/dev/null |
   done
 ) >/dev/null 2>&1 &
 echo "Launched MuyuAudioRouterd supervisor."
+
+# Start Status Bar Live Sample Rate & Bit-Perfect telemetry service after daemon is up
+(
+  sleep 4
+  am start-foreground-service -n com.muyu.audiorouter/.AudioTelemetryService >/dev/null 2>&1 || true
+) >/dev/null 2>&1 &

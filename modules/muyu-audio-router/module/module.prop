@@ -1,6 +1,6 @@
 id=muyu_audio_router
-name=Audio Device Router, Per-App Volume & Multi-Audio Focus
-version=v2.0.0
-versionCode=200
+name=Audio Device Router, Per-App Volume, Multi-Audio & Low-Latency Sync
+version=v2.1.0
+versionCode=210
 author=ThenGB
-description=Windows-style Output & Microphone selector, Per-App Volume Mixer, Multi Audio Focus (simultaneous multi-app playback with separate per-app output devices via Dynamic AudioPolicy), Android Settings Sound integration, BT Codec/Format control, and Mic Test Studio. Zero Vector/LSPosed required.
+description=Windows-style Output & Mic selector, playing-only Per-App Volume, Multi Audio Focus, simultaneous multi-device output & volume, Low-Latency Game Audio Sync (FastMixer + PAL game_mode + aptX Adaptive LL without quality loss), live Bit-Perfect & Sample Rate status-bar monitor, Android Settings Sound integration, and Mic Test Studio.

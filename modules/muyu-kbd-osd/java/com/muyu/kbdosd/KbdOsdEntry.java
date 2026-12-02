@@ -264,8 +264,59 @@ public final class KbdOsdEntry {
         if (stream == AudioManager.STREAM_RING) return "Ring Volume";
         if (stream == AudioManager.STREAM_ALARM) return "Alarm Volume";
         if (stream == AudioManager.STREAM_NOTIFICATION) return "Notifications";
-        if (isBluetoothAudioActive(am)) return "Bluetooth Audio";
-        return "Volume";
+        // 1. Prefer live primary active playback device name from MuyuAudioRouterd
+        JSONObject mixer = sLastMixerJson;
+        if (mixer != null) {
+            JSONArray actDevs = mixer.optJSONArray("activePlaybackDevices");
+            if (actDevs != null && actDevs.length() > 0) {
+                JSONObject primary = actDevs.optJSONObject(0);
+                if (primary != null) {
+                    String n = primary.optString("name", "");
+                    if (!n.isEmpty()) {
+                        return trimOsdTitle(n);
+                    }
+                }
+            }
+            JSONObject tel = mixer.optJSONObject("telemetry");
+            if (tel != null) {
+                String dn = tel.optString("activeDeviceName", "");
+                if (!dn.isEmpty()) return trimOsdTitle(dn);
+            }
+        }
+        // 2. Instant local fallback from AudioManager connected output devices
+        String localDev = resolveLocalActiveDeviceName(am);
+        return (localDev != null && !localDev.isEmpty()) ? trimOsdTitle(localDev) : "Built-in Speaker";
+    }
+
+    private static String trimOsdTitle(String name) {
+        if (name == null) return "Volume";
+        String s = name.trim();
+        return s.length() > 22 ? (s.substring(0, 21) + "…") : s;
+    }
+
+    private static String resolveLocalActiveDeviceName(AudioManager am) {
+        try {
+            AudioDeviceInfo[] devs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+            AudioDeviceInfo usb = null, bt = null, wired = null, spk = null;
+            if (devs != null) {
+                for (AudioDeviceInfo d : devs) {
+                    int t = d.getType();
+                    if (t == AudioDeviceInfo.TYPE_USB_DEVICE || t == AudioDeviceInfo.TYPE_USB_HEADSET) usb = d;
+                    else if (t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || t == 26 || t == 27) bt = d;
+                    else if (t == AudioDeviceInfo.TYPE_WIRED_HEADSET || t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES) wired = d;
+                    else if (t == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) spk = d;
+                }
+            }
+            AudioDeviceInfo pick = usb != null ? usb : (bt != null ? bt : (wired != null ? wired : spk));
+            if (pick != null) {
+                if (pick.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) return "Built-in Speaker";
+                CharSequence pn = pick.getProductName();
+                if (pn != null && pn.length() > 0) return pn.toString().trim();
+                if (pick.getType() == AudioDeviceInfo.TYPE_USB_DEVICE || pick.getType() == AudioDeviceInfo.TYPE_USB_HEADSET) return "USB DAC";
+                if (pick.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) return "Bluetooth Audio";
+            }
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     private static boolean isBluetoothAudioActive(AudioManager am) {
@@ -612,6 +663,7 @@ public final class KbdOsdEntry {
         private final WindowManager mWm;
         private final LinearLayout mRoot;
         private final LinearLayout mMixerCard;
+        private final LinearLayout mSecondaryDevBar;
         private final LinearLayout mBottomRow;
         private final OsdPillView mPill;
         private final TextView mMixerChip;
@@ -642,16 +694,25 @@ public final class KbdOsdEntry {
             mRoot.setClipChildren(false);
             mRoot.setClipToPadding(false);
 
-            // 1. Expandable Adaptive Monet Per-App Volume & Output Mixer Card
+            // 1. Expandable Adaptive Monet Per-App Volume & Multi-Device Mixer Card
             mMixerCard = new LinearLayout(ctx);
             mMixerCard.setOrientation(LinearLayout.VERTICAL);
             mMixerCard.setVisibility(View.GONE);
             LinearLayout.LayoutParams mcLp = new LinearLayout.LayoutParams(
-                    dp(ctx, 360), ViewGroup.LayoutParams.WRAP_CONTENT);
+                    dp(ctx, 372), ViewGroup.LayoutParams.WRAP_CONTENT);
             mcLp.setMargins(0, 0, 0, dp(ctx, 10));
             mRoot.addView(mMixerCard, mcLp);
 
-            // 2. Bottom Row: Main OSD Pill + Compact Mixer Toggle Chip
+            // 1b. Compact Secondary Active Playback Device Slider (auto-appears when 2+ devices play simultaneously!)
+            mSecondaryDevBar = new LinearLayout(ctx);
+            mSecondaryDevBar.setOrientation(LinearLayout.VERTICAL);
+            mSecondaryDevBar.setVisibility(View.GONE);
+            LinearLayout.LayoutParams sdLp = new LinearLayout.LayoutParams(
+                    dp(ctx, 356), ViewGroup.LayoutParams.WRAP_CONTENT);
+            sdLp.setMargins(0, 0, 0, dp(ctx, 8));
+            mRoot.addView(mSecondaryDevBar, sdLp);
+
+            // 2. Bottom Row: Main Primary OSD Pill (NEVER hidden in Keyboard OSD!) + Compact Mixer Toggle Chip
             mBottomRow = new LinearLayout(ctx);
             mBottomRow.setOrientation(LinearLayout.HORIZONTAL);
             mBottomRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -663,7 +724,7 @@ public final class KbdOsdEntry {
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
             mMixerChip = new TextView(ctx);
-            mMixerChip.setText("Apps");
+            mMixerChip.setText("Mixer");
             mMixerChip.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
             mMixerChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
             mMixerChip.setGravity(Gravity.CENTER);
@@ -718,11 +779,13 @@ public final class KbdOsdEntry {
             mPill.setSliderState(mode, title, fraction, muted, false);
             if (mode == MODE_VOLUME) {
                 styleMixerChip();
+                updateSecondaryDeviceBar(sLastMixerJson);
                 mMixerChip.setVisibility(View.VISIBLE);
                 fetchMixerStateAsync(false);
             } else {
                 mMixerExpanded = false;
                 mMixerCard.setVisibility(View.GONE);
+                mSecondaryDevBar.setVisibility(View.GONE);
                 mMixerChip.setVisibility(View.GONE);
             }
             showInternal();
@@ -732,6 +795,7 @@ public final class KbdOsdEntry {
             mSysDockOnly = false;
             mMixerExpanded = false;
             mMixerCard.setVisibility(View.GONE);
+            mSecondaryDevBar.setVisibility(View.GONE);
             mMixerChip.setVisibility(View.GONE);
             mPill.setVisibility(View.VISIBLE);
             mPill.refreshPalette();
@@ -741,15 +805,14 @@ public final class KbdOsdEntry {
 
         /**
          * Called when the normal SystemUI Volume Dialog opens (physical volume buttons).
-         * Shows a compact Monet "App Volume" dock pill at bottom-center without covering the stock panel.
+         * Keeps the stock volume slider intact and shows our Monet App Volume dock only if
+         * audio is playing (or Multi-Audio is active), so user can expand Per-App & Multi-Device mixer!
          */
         void showSystemVolumeMixerDock() {
-            if (mShowing && !mSysDockOnly && mPill.getMode() == MODE_VOLUME) {
-                // Already showing full keyboard volume OSD
-                return;
-            }
+            if (mShowing && !mSysDockOnly && mPill.getMode() == MODE_VOLUME) return;
             mSysDockOnly = true;
             mPill.setVisibility(View.GONE);
+            mSecondaryDevBar.setVisibility(View.GONE);
             mPill.refreshPalette();
             styleMixerChip();
             mMixerChip.setVisibility(View.VISIBLE);
@@ -765,6 +828,7 @@ public final class KbdOsdEntry {
 
         void openMixerExpanded() {
             mMixerExpanded = true;
+            mSecondaryDevBar.setVisibility(View.GONE);
             mPill.refreshPalette();
             styleMixerChip();
             mMixerCard.setVisibility(View.VISIBLE);
@@ -777,6 +841,9 @@ public final class KbdOsdEntry {
         void collapseMixer() {
             mMixerExpanded = false;
             mMixerCard.setVisibility(View.GONE);
+            if (!mSysDockOnly && mPill.getMode() == MODE_VOLUME) {
+                updateSecondaryDeviceBar(sLastMixerJson);
+            }
             styleMixerChip();
             resetAutoHide(AUTO_HIDE_MS);
         }
@@ -789,6 +856,7 @@ public final class KbdOsdEntry {
             mMixerExpanded = false;
             mSysDockOnly = false;
             mMixerCard.setVisibility(View.GONE);
+            mSecondaryDevBar.setVisibility(View.GONE);
             detachSafe();
         }
 
@@ -810,6 +878,29 @@ public final class KbdOsdEntry {
                             @Override
                             public void run() {
                                 if (!mShowing) return;
+                                // Refresh primary pill title with exact live playback device name!
+                                if (!mSysDockOnly && mPill.getMode() == MODE_VOLUME && !mDragging) {
+                                    AudioManager am = (AudioManager) mCtx.getSystemService(Context.AUDIO_SERVICE);
+                                    if (am != null) {
+                                        int cur = am.getStreamVolume(sActiveStream);
+                                        int max = Math.max(1, am.getStreamMaxVolume(sActiveStream));
+                                        boolean muted = (cur <= 0) || am.isStreamMute(sActiveStream);
+                                        float frac = muted ? 0f : Math.max(0f, Math.min(1f, (float) cur / (float) max));
+                                        mPill.setSliderState(MODE_VOLUME, streamDisplayTitle(am, sActiveStream), frac, muted, true);
+                                    }
+                                    if (!mMixerExpanded) {
+                                        updateSecondaryDeviceBar(json);
+                                    }
+                                }
+                                // In stock Volume Dialog mode, auto-hide dock if 0 playing apps and mixer not open
+                                if (mSysDockOnly && !mMixerExpanded) {
+                                    JSONArray apps = json.optJSONArray("apps");
+                                    int cnt = apps != null ? apps.length() : 0;
+                                    if (cnt == 0 && !json.optBoolean("multiAudioFocus", false)) {
+                                        animateHide();
+                                        return;
+                                    }
+                                }
                                 styleMixerChip();
                                 if (rebuildCard || mMixerExpanded) {
                                     rebuildMixerCardUi(json);
@@ -819,6 +910,127 @@ public final class KbdOsdEntry {
                     }
                 }
             });
+        }
+
+        /**
+         * When 2+ distinct devices are actively playing audio simultaneously,
+         * show a sleek secondary-device touch volume bar right above the primary keyboard-controlled pill!
+         */
+        private void updateSecondaryDeviceBar(JSONObject json) {
+            mSecondaryDevBar.removeAllViews();
+            if (json == null || mMixerExpanded || mSysDockOnly || mPill.getMode() != MODE_VOLUME) {
+                mSecondaryDevBar.setVisibility(View.GONE);
+                return;
+            }
+            JSONArray actDevs = json.optJSONArray("activePlaybackDevices");
+            if (actDevs == null || actDevs.length() < 2) {
+                mSecondaryDevBar.setVisibility(View.GONE);
+                return;
+            }
+            Resources res = mCtx.getResources();
+            boolean dark = (res.getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                    == Configuration.UI_MODE_NIGHT_YES;
+            int accent200 = sysColor(res, "system_accent1_200", 0xFFA8C7FA);
+            int accent600 = sysColor(res, "system_accent1_600", 0xFF1B6EF3);
+            int neutral50 = sysColor(res, "system_neutral1_50", 0xFFF8F9FA);
+            int neutral900 = sysColor(res, "system_neutral1_900", 0xFF1B1C1E);
+            int n2_200 = sysColor(res, "system_neutral2_200", 0xFFC4C7C5);
+            int n2_600 = sysColor(res, "system_neutral2_600", 0xFF5E6368);
+
+            int cSurf = dark ? withAlpha(neutral900, 236) : withAlpha(neutral50, 244);
+            int cBorder = dark ? withAlpha(accent200, 72) : withAlpha(accent600, 56);
+            int cTxt = dark ? neutral50 : neutral900;
+            int cSub = dark ? n2_200 : n2_600;
+            int cAcc = dark ? accent200 : accent600;
+
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(cSurf);
+            bg.setCornerRadius(dp(mCtx, 22));
+            bg.setStroke(dp(mCtx, 1.2f), cBorder);
+            mSecondaryDevBar.setBackground(bg);
+            mSecondaryDevBar.setPadding(dp(mCtx, 14), dp(mCtx, 8), dp(mCtx, 14), dp(mCtx, 8));
+
+            for (int i = 1; i < actDevs.length() && i <= 2; i++) {
+                JSONObject dev = actDevs.optJSONObject(i);
+                if (dev != null) {
+                    mSecondaryDevBar.addView(buildSecondaryDeviceSliderRow(dev, cTxt, cSub, cAcc));
+                }
+            }
+            mSecondaryDevBar.setVisibility(View.VISIBLE);
+        }
+
+        private View buildSecondaryDeviceSliderRow(JSONObject dev, int cTxt, int cSub, int cAcc) {
+            final String devKey = dev.optString("deviceKey", "");
+            String devName = dev.optString("name", "Secondary Output");
+            JSONArray devApps = dev.optJSONArray("apps");
+            String appsTag = "";
+            if (devApps != null && devApps.length() > 0) {
+                appsTag = " • " + devApps.optString(0, "");
+                if (devApps.length() > 1) appsTag += " +" + (devApps.length() - 1);
+            }
+            final int[] vol = new int[]{dev.optInt("volumePct", 100)};
+            final boolean[] muted = new boolean[]{dev.optBoolean("muted", false)};
+
+            LinearLayout box = new LinearLayout(mCtx);
+            box.setOrientation(LinearLayout.VERTICAL);
+
+            LinearLayout top = new LinearLayout(mCtx);
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+
+            TextView tvTitle = new TextView(mCtx);
+            tvTitle.setText(devName + appsTag);
+            tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            tvTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            tvTitle.setTextColor(cAcc);
+            tvTitle.setSingleLine(true);
+            top.addView(tvTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            final TextView tvPct = new TextView(mCtx);
+            tvPct.setText(muted[0] ? "Mute" : (vol[0] + "%"));
+            tvPct.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            tvPct.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            tvPct.setTextColor(cTxt);
+            top.addView(tvPct);
+            box.addView(top);
+
+            SeekBar sb = new SeekBar(mCtx);
+            sb.setMax(100);
+            sb.setProgress(muted[0] ? 0 : vol[0]);
+            sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override
+                public void onProgressChanged(SeekBar seekBar, final int progress, boolean fromUser) {
+                    if (!fromUser) return;
+                    vol[0] = progress;
+                    muted[0] = (progress == 0);
+                    tvPct.setText(muted[0] ? "Mute" : (progress + "%"));
+                    sMixerIo.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                JSONObject req = new JSONObject();
+                                req.put("deviceKey", devKey);
+                                req.put("volumePct", progress);
+                                req.put("muted", progress == 0);
+                                routerHttpRequest("POST", "/set_device_volume", req.toString());
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+                }
+                @Override
+                public void onStartTrackingTouch(SeekBar seekBar) {
+                    mDragging = true;
+                    sMain.removeCallbacks(mHideRunnable);
+                }
+                @Override
+                public void onStopTrackingTouch(SeekBar seekBar) {
+                    mDragging = false;
+                    resetAutoHide(MIXER_AUTO_HIDE_MS);
+                }
+            });
+            box.addView(sb, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            return box;
         }
 
         private void styleMixerChip() {
@@ -847,12 +1059,17 @@ public final class KbdOsdEntry {
             mMixerChip.setTextColor(fg);
 
             int appCnt = 0;
+            int devCnt = 0;
             if (sLastMixerJson != null) {
                 JSONArray arr = sLastMixerJson.optJSONArray("apps");
                 if (arr != null) appCnt = arr.length();
+                JSONArray devs = sLastMixerJson.optJSONArray("activePlaybackDevices");
+                if (devs != null) devCnt = devs.length();
             }
             if (mMixerExpanded) {
                 mMixerChip.setText("Hide ▾");
+            } else if (devCnt >= 2) {
+                mMixerChip.setText(devCnt + " Devices • " + appCnt);
             } else if (mSysDockOnly) {
                 mMixerChip.setText(appCnt > 0 ? ("App Volume (" + appCnt + ")") : "App Volume");
             } else {
@@ -893,14 +1110,14 @@ public final class KbdOsdEntry {
             mMixerCard.setBackground(cardBg);
             mMixerCard.setPadding(dp(mCtx, 16), dp(mCtx, 14), dp(mCtx, 16), dp(mCtx, 14));
 
-            // Header row: Title + Multi-Audio Focus quick toggle chip
+            // Header row: Title + Multi-Audio Focus toggle
             LinearLayout hdr = new LinearLayout(mCtx);
             hdr.setOrientation(LinearLayout.HORIZONTAL);
             hdr.setGravity(Gravity.CENTER_VERTICAL);
 
             TextView tvTitle = new TextView(mCtx);
-            tvTitle.setText("Per-App Volume & Output");
-            tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            tvTitle.setText("Audio Mixer");
+            tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
             tvTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
             tvTitle.setTextColor(cTxt);
             hdr.addView(tvTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -938,8 +1155,22 @@ public final class KbdOsdEntry {
             hdr.addView(mafChip);
             mMixerCard.addView(hdr);
 
-            final JSONArray outputs = json != null ? json.optJSONArray("outputs") : null;
-            JSONArray apps = json != null ? json.optJSONArray("apps") : null;
+            // Live Sample Rate & Bit-Perfect status line when audio is playing
+            JSONObject tel = json != null ? json.optJSONObject("telemetry") : null;
+            if (tel != null && tel.optBoolean("isPlaying", false)) {
+                int sr = tel.optInt("sampleRateHz", 48000);
+                int bits = tel.optInt("bitDepth", 24);
+                boolean bpAct = tel.optBoolean("bitPerfectActive", false);
+                String srStr = (sr % 1000 == 0) ? (sr / 1000) + " kHz" : String.format(java.util.Locale.US, "%.1f kHz", sr / 1000.0);
+                String lineStr = srStr + " • " + bits + "-bit • " + tel.optString("pipelineMode", "Mixer")
+                        + (bpAct ? " • Bit-Perfect ✓" : "");
+                TextView tvTel = new TextView(mCtx);
+                tvTel.setText(lineStr);
+                tvTel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+                tvTel.setTextColor(bpAct ? cAccent : cSub);
+                tvTel.setPadding(0, dp(mCtx, 3), 0, dp(mCtx, 2));
+                mMixerCard.addView(tvTel);
+            }
 
             if (json == null) {
                 TextView tvWait = new TextView(mCtx);
@@ -951,9 +1182,42 @@ public final class KbdOsdEntry {
                 return;
             }
 
+            // A. When launched from System Volume Dock (mSysDockOnly), ALWAYS show Primary Volume slider first
+            //    so expanding multi-volume NEVER hides the main volume slider!
+            JSONArray actDevs = json.optJSONArray("activePlaybackDevices");
+            if (mSysDockOnly) {
+                mMixerCard.addView(buildPrimaryMasterRow(actDevs, cRow, cAccent, cTxt, cSub));
+            }
+
+            // B. Secondary Active Playback Device Slider(s) when 2+ devices are playing simultaneously!
+            if (actDevs != null && actDevs.length() >= 2) {
+                for (int i = 1; i < actDevs.length() && i <= 2; i++) {
+                    JSONObject dev = actDevs.optJSONObject(i);
+                    if (dev != null) {
+                        LinearLayout wrap = new LinearLayout(mCtx);
+                        wrap.setOrientation(LinearLayout.VERTICAL);
+                        GradientDrawable wBg = new GradientDrawable();
+                        wBg.setColor(cRow);
+                        wBg.setCornerRadius(dp(mCtx, 16));
+                        wBg.setStroke(dp(mCtx, 1f), cAccent);
+                        wrap.setBackground(wBg);
+                        wrap.setPadding(dp(mCtx, 12), dp(mCtx, 8), dp(mCtx, 12), dp(mCtx, 8));
+                        LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                        wLp.setMargins(0, dp(mCtx, 8), 0, 0);
+                        wrap.setLayoutParams(wLp);
+                        wrap.addView(buildSecondaryDeviceSliderRow(dev, cTxt, cSub, cAccent));
+                        mMixerCard.addView(wrap);
+                    }
+                }
+            }
+
+            // C. Playing-Only Per-App Volume Sliders!
+            final JSONArray outputs = json.optJSONArray("outputs");
+            JSONArray apps = json.optJSONArray("apps");
             if (apps == null || apps.length() == 0) {
                 TextView tvEmpty = new TextView(mCtx);
-                tvEmpty.setText("No active media apps playing right now.\nPlay audio in any app to control its volume & output device here.");
+                tvEmpty.setText("No apps actively playing audio right now.\nPer-app volume sliders appear automatically when playback starts.");
                 tvEmpty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
                 tvEmpty.setTextColor(cSub);
                 tvEmpty.setPadding(0, dp(mCtx, 10), 0, dp(mCtx, 4));
@@ -967,6 +1231,69 @@ public final class KbdOsdEntry {
                 if (app == null) continue;
                 mMixerCard.addView(buildOsdAppRow(app, outputs, cRow, cAccent, cAccentSoft, cTxt, cSub));
             }
+        }
+
+        private View buildPrimaryMasterRow(JSONArray actDevs, int cRow, int cAccent, int cTxt, int cSub) {
+            final AudioManager am = (AudioManager) mCtx.getSystemService(Context.AUDIO_SERVICE);
+            int cur = am != null ? am.getStreamVolume(AudioManager.STREAM_MUSIC) : 0;
+            final int max = am != null ? Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)) : 25;
+            String devName = (actDevs != null && actDevs.length() > 0 && actDevs.optJSONObject(0) != null)
+                    ? actDevs.optJSONObject(0).optString("name", "Main Output")
+                    : (am != null ? streamDisplayTitle(am, AudioManager.STREAM_MUSIC) : "Main Output");
+
+            LinearLayout box = new LinearLayout(mCtx);
+            box.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable rBg = new GradientDrawable();
+            rBg.setColor(cRow);
+            rBg.setCornerRadius(dp(mCtx, 16));
+            box.setBackground(rBg);
+            box.setPadding(dp(mCtx, 12), dp(mCtx, 8), dp(mCtx, 12), dp(mCtx, 8));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(0, dp(mCtx, 8), 0, 0);
+            box.setLayoutParams(lp);
+
+            LinearLayout top = new LinearLayout(mCtx);
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            TextView tvTitle = new TextView(mCtx);
+            tvTitle.setText("Main • " + devName);
+            tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            tvTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            tvTitle.setTextColor(cTxt);
+            top.addView(tvTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            final TextView tvPct = new TextView(mCtx);
+            tvPct.setText(Math.round(cur * 100f / max) + "%");
+            tvPct.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            tvPct.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            tvPct.setTextColor(cAccent);
+            top.addView(tvPct);
+            box.addView(top);
+
+            SeekBar sb = new SeekBar(mCtx);
+            sb.setMax(max);
+            sb.setProgress(cur);
+            sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override
+                public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                    if (!fromUser || am == null) return;
+                    tvPct.setText(Math.round(progress * 100f / max) + "%");
+                    try { am.setStreamVolume(AudioManager.STREAM_MUSIC, progress, 0); } catch (Throwable ignored) {}
+                }
+                @Override
+                public void onStartTrackingTouch(SeekBar seekBar) {
+                    mDragging = true;
+                    sMain.removeCallbacks(mHideRunnable);
+                }
+                @Override
+                public void onStopTrackingTouch(SeekBar seekBar) {
+                    mDragging = false;
+                    resetAutoHide(MIXER_AUTO_HIDE_MS);
+                }
+            });
+            box.addView(sb);
+            return box;
         }
 
         private View buildOsdAppRow(JSONObject app, final JSONArray outputs,

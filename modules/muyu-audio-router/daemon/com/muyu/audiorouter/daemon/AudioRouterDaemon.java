@@ -48,18 +48,13 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Privileged root/system Audio Routing, Per-App Volume & Multi-Audio-Focus Daemon (v2.0).
+ * Privileged root/system Audio Routing, Per-App Volume, Multi-Audio Focus,
+ * Multi-Device Volume, Live Sample-Rate Telemetry & Low-Latency Game Sync Daemon (v2.1).
  * Runs via app_process (zero Vector/LSPosed, zero metamodule).
- *
- * Capabilities:
- *  - Global Default Output & Mic Routing (setPreferredDeviceForStrategy / setPreferredDeviceForCapturePreset)
- *  - Multi Audio Focus (AudioManager.setMultiAudioFocusEnabled) — simultaneous multi-app playback
- *  - True Simultaneous Per-App Output Device Routing (Dynamic AudioPolicy + ROUTE_FLAG_RENDER + RULE_MATCH_UID)
- *  - Real-time Per-App Volume & Mute (AudioPlaybackCallback + PlayerProxy VolumeShaper/setVolume)
- *  - Bluetooth A2DP Codec / Sample Rate / Bit Depth / Channel control
- *  - Fast Loopback HTTP JSON API on 127.0.0.1:47621 shared by Audio Router, Android Settings & SystemUI OSD
  */
 public final class AudioRouterDaemon {
     private static final String TAG = "MuyuAudioRouterd";
@@ -77,7 +72,9 @@ public final class AudioRouterDaemon {
     private static final int CODEC_APTX_ADAPTIVE = 8;
     private static final long CODEC_ID_APTX_ADAPTIVE = 0x00ad00d7ffL;
 
-    // Custom VolumeShaper ID (avoids Android system duck=1, fade=2)
+    // aptX Adaptive QTI mode flags (codecSpecific4)
+    private static final long APTX_MODE_LOW_LATENCY = 0x2000L;
+
     private static final int SHAPER_ID_PER_APP = 77;
     private static final int RULE_MATCH_UID = 4;
     private static final int MIX_ROLE_PLAYERS = 0;
@@ -98,18 +95,33 @@ public final class AudioRouterDaemon {
     private static volatile BluetoothProfile sA2dpProxy;
     private static volatile JSONObject sConfig = new JSONObject();
 
-    // Dynamic AudioPolicy for true simultaneous Per-App Output Routing
+    // Dynamic AudioPolicy for simultaneous Per-App Output Routing
     private static final Object sPolicyLock = new Object();
     private static volatile Object sDynamicPolicy = null;
     private static volatile String sPolicySignature = "";
     private static volatile String sDynamicPolicyStatus = "Idle";
 
-    // Per-App Volume runtime state
+    // Strict Playing-Only runtime tracking & Per-App / Per-Device Volumes
     private static final Map<Integer, Float> sPiidAppliedGain = new ConcurrentHashMap<>();
     private static final Set<Integer> sPiidHasShaper = Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
-    private static final Map<String, RecentAppInfo> sRecentApps = new ConcurrentHashMap<>();
+    private static final Map<String, PlayingAppInfo> sPlayingApps = new ConcurrentHashMap<>();
+    private static final Map<String, Integer> sDeviceVolumes = new ConcurrentHashMap<>();
+    private static final Map<String, Boolean> sDeviceMutes = new ConcurrentHashMap<>();
 
-    // Runtime effective tracking
+    // Low-Latency Game Sync state
+    private static volatile boolean sGameModeEngaged = false;
+    private static volatile String sActiveGamePkg = "";
+    private static volatile boolean sSwitchedAptxForGame = false;
+
+    // Live AudioFlinger telemetry cache (updated when audio is playing)
+    private static volatile long sLastTelemetryProbeMs = 0L;
+    private static volatile int sCachedHalSampleRate = 0;
+    private static volatile int sCachedHalBitDepth = 0;
+    private static volatile String sCachedPipelineMode = "Idle";
+    private static volatile boolean sCachedBitPerfectActive = false;
+    private static volatile int sCachedLatencyMs = 0;
+
+    // Runtime tracking
     private static volatile String sLastAppliedAppOut = "";
     private static volatile String sLastAppliedAppIn = "";
     private static volatile String sActiveProfileStatus = "Default Profile";
@@ -117,20 +129,26 @@ public final class AudioRouterDaemon {
 
     private static final ExecutorService sHttpPool = Executors.newFixedThreadPool(6);
 
-    private static final class RecentAppInfo {
+    private static final class PlayingAppInfo {
         final String pkg;
         final int uid;
         final String label;
-        volatile boolean playing;
+        volatile boolean isGame;
+        volatile int sampleRate;
+        volatile int channelMask;
         volatile int routedDeviceId;
+        volatile int routedDeviceType;
+        volatile String routedDeviceAddr;
         volatile String routedDeviceName;
-        volatile long lastSeenMs;
+        volatile String routedDeviceKey;
 
-        RecentAppInfo(String pkg, int uid, String label) {
+        PlayingAppInfo(String pkg, int uid, String label) {
             this.pkg = pkg;
             this.uid = uid;
             this.label = label;
+            this.routedDeviceAddr = "";
             this.routedDeviceName = "";
+            this.routedDeviceKey = "";
         }
     }
 
@@ -147,13 +165,9 @@ public final class AudioRouterDaemon {
             connectBluetoothA2dp();
             loadConfig();
 
-            // Register live AudioPlaybackCallback for zero-lag Per-App Volume enforcement
             registerPlaybackCallbackSafe();
-
-            // Register AudioDeviceCallback so hot-plug BT/USB immediately refreshes simultaneous UID routing
             registerDeviceCallbackSafe();
 
-            // Apply saved global defaults, Multi Audio Focus, Per-App Policy & Volumes on startup
             sMainHandler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
@@ -161,7 +175,6 @@ public final class AudioRouterDaemon {
                 }
             }, 1500);
 
-            // Start loopback HTTP control server on 127.0.0.1:47621
             Thread serverThread = new Thread(new Runnable() {
                 @Override
                 public void run() {
@@ -171,7 +184,6 @@ public final class AudioRouterDaemon {
             serverThread.setDaemon(true);
             serverThread.start();
 
-            // Start lightweight Per-App Profile & Volume reconciliation watcher
             Thread watcherThread = new Thread(new Runnable() {
                 @Override
                 public void run() {
@@ -181,7 +193,7 @@ public final class AudioRouterDaemon {
             watcherThread.setDaemon(true);
             watcherThread.start();
 
-            Log.i(TAG, "MuyuAudioRouterd v2.0 started on 127.0.0.1:" + PORT);
+            Log.i(TAG, "MuyuAudioRouterd v2.1 started on 127.0.0.1:" + PORT);
             Looper.loop();
         } catch (Throwable t) {
             Log.e(TAG, "Fatal error in AudioRouterDaemon", t);
@@ -208,6 +220,7 @@ public final class AudioRouterDaemon {
                     if (profile == BluetoothProfile.A2DP) {
                         sA2dpProxy = proxy;
                         Log.i(TAG, "Connected to BluetoothA2dp proxy");
+                        applyLowLatencyState(sGameModeEngaged || "always".equals(getLowLatencyMode()));
                     }
                 }
                 @Override
@@ -229,7 +242,7 @@ public final class AudioRouterDaemon {
                     enforceAllPerAppVolumes(configs);
                 }
             }, sMainHandler);
-            Log.i(TAG, "Registered live AudioPlaybackCallback for Per-App Volume");
+            Log.i(TAG, "Registered live AudioPlaybackCallback");
         } catch (Throwable t) {
             Log.w(TAG, "registerPlaybackCallbackSafe warning", t);
         }
@@ -247,8 +260,11 @@ public final class AudioRouterDaemon {
                             rebuildDynamicPerAppPolicy(true);
                             JSONObject defOut = sConfig.optJSONObject("defaultOutput");
                             if (defOut != null) applyOutputProfile(defOut);
+                            if ("always".equals(getLowLatencyMode()) || sGameModeEngaged) {
+                                applyLowLatencyState(true);
+                            }
                         }
-                    }, 400);
+                    }, 450);
                 }
 
                 @Override
@@ -261,7 +277,7 @@ public final class AudioRouterDaemon {
                     }, 300);
                 }
             }, sMainHandler);
-            Log.i(TAG, "Registered live AudioDeviceCallback for hot-plug routing");
+            Log.i(TAG, "Registered live AudioDeviceCallback");
         } catch (Throwable t) {
             Log.w(TAG, "registerDeviceCallbackSafe warning", t);
         }
@@ -288,8 +304,9 @@ public final class AudioRouterDaemon {
                     sConfig = createDefaultConfig();
                 }
             }
-            // Migrate v1 config cleanly
             if (!sConfig.has("multiAudioFocus")) sConfig.put("multiAudioFocus", false);
+            if (!sConfig.has("lowLatencyMode")) sConfig.put("lowLatencyMode", "auto_game");
+            if (!sConfig.has("statusBarRateNotif")) sConfig.put("statusBarRateNotif", true);
             if (!sConfig.has("appVolumes")) sConfig.put("appVolumes", new JSONObject());
             if (!sConfig.has("perApp")) sConfig.put("perApp", new JSONObject());
         } catch (Throwable t) {
@@ -302,14 +319,14 @@ public final class AudioRouterDaemon {
         JSONObject root = new JSONObject();
         try {
             JSONObject out = new JSONObject();
-            out.put("type", 0); // 0 = Auto
+            out.put("type", 0);
             out.put("address", "");
             out.put("name", "System Default (Auto)");
-            out.put("sampleRate", 0); // 0 = Auto
-            out.put("bitDepth", 0);   // 0 = Auto
-            out.put("channelMode", 0); // 0 = Auto/Stereo
-            out.put("mixerBehavior", 0); // 0 = Default, 1 = Bit-Perfect
-            out.put("btCodec", -1);   // -1 = Auto
+            out.put("sampleRate", 0);
+            out.put("bitDepth", 0);
+            out.put("channelMode", 0);
+            out.put("mixerBehavior", 0);
+            out.put("btCodec", -1);
 
             JSONObject in = new JSONObject();
             in.put("type", 0);
@@ -326,6 +343,8 @@ public final class AudioRouterDaemon {
             root.put("defaultOutput", out);
             root.put("defaultInput", in);
             root.put("multiAudioFocus", false);
+            root.put("lowLatencyMode", "auto_game"); // "auto_game", "always", "off"
+            root.put("statusBarRateNotif", true);
             root.put("appVolumes", new JSONObject());
             root.put("perApp", new JSONObject());
         } catch (Throwable ignored) {}
@@ -344,8 +363,188 @@ public final class AudioRouterDaemon {
         }
     }
 
+    private static String getLowLatencyMode() {
+        return sConfig.optString("lowLatencyMode", "auto_game");
+    }
+
     // =========================================================================
-    // MULTI AUDIO FOCUS ENGINE (NATIVE ANDROID 17 MediaFocusControl)
+    // LOW-LATENCY GAME & AUDIO SYNC ENGINE (ZERO QUALITY LOSS)
+    // =========================================================================
+
+    private static void evaluateLowLatencyGameSync(PackageManager pm) {
+        String mode = getLowLatencyMode();
+        if ("off".equals(mode)) {
+            if (sGameModeEngaged) {
+                sGameModeEngaged = false;
+                sActiveGamePkg = "";
+                applyLowLatencyState(false);
+            }
+            return;
+        }
+        if ("always".equals(mode)) {
+            if (!sGameModeEngaged) {
+                sGameModeEngaged = true;
+                sActiveGamePkg = "Always-On Low Latency";
+                applyLowLatencyState(true);
+            }
+            return;
+        }
+
+        // "auto_game": engage low-latency when any playing app is USAGE_GAME or foreground app is CATEGORY_GAME!
+        String detectedGame = "";
+        for (PlayingAppInfo info : sPlayingApps.values()) {
+            if (info.isGame) {
+                detectedGame = info.pkg;
+                break;
+            }
+        }
+        if (detectedGame.isEmpty()) {
+            detectedGame = findForegroundGamePkg(pm);
+        }
+
+        boolean wantLowLat = !detectedGame.isEmpty();
+        if (wantLowLat != sGameModeEngaged) {
+            sGameModeEngaged = wantLowLat;
+            sActiveGamePkg = detectedGame;
+            applyLowLatencyState(wantLowLat);
+        }
+    }
+
+    private static String findForegroundGamePkg(PackageManager pm) {
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager) sCtx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return "";
+            List<android.app.ActivityManager.RunningAppProcessInfo> procs = am.getRunningAppProcesses();
+            if (procs == null) return "";
+            for (android.app.ActivityManager.RunningAppProcessInfo p : procs) {
+                if (p.importance == android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+                        && p.pkgList != null) {
+                    for (String pkg : p.pkgList) {
+                        if (isPackageGame(pm, pkg)) return pkg;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    private static boolean isPackageGame(PackageManager pm, String pkg) {
+        try {
+            ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+            if (ai == null) return false;
+            if (ai.category == ApplicationInfo.CATEGORY_GAME) return true;
+            if ((ai.flags & ApplicationInfo.FLAG_IS_GAME) != 0) return true;
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static void applyLowLatencyState(boolean enable) {
+        try {
+            // 1. Qualcomm audio.primary.pineapple.so PAL Game Low-Latency parameter
+            if (sAudio != null) {
+                sAudio.setParameters(enable ? "game_mode=true" : "game_mode=false");
+            }
+
+            // 2. Android 17 BluetoothDevice.setLowLatencyAudioAllowed + BluetoothA2dp dynamic buffer + aptX Adaptive LL
+            if (sA2dpProxy != null) {
+                List<BluetoothDevice> devs = sA2dpProxy.getConnectedDevices();
+                if (devs != null) {
+                    for (BluetoothDevice d : devs) {
+                        try {
+                            callMethod(d, "setLowLatencyAudioAllowed",
+                                    new Class<?>[]{boolean.class}, new Object[]{enable});
+                        } catch (Throwable ignored) {}
+
+                        try {
+                            Object dynSup = callNoArg(sA2dpProxy, "getDynamicBufferSupport");
+                            if (dynSup instanceof Integer && ((Integer) dynSup) > 0) {
+                                Object st = callMethod(sA2dpProxy, "getCodecStatus",
+                                        new Class<?>[]{BluetoothDevice.class}, new Object[]{d});
+                                Object cfg = st != null ? callNoArg(st, "getCodecConfig") : null;
+                                int ct = cfg != null ? getIntNoArg(cfg, "getCodecType", -1) : -1;
+                                Object constraints = callNoArg(sA2dpProxy, "getBufferConstraints");
+                                if (constraints != null && ct >= 0) {
+                                    Object bc = callMethod(constraints, "forCodec",
+                                            new Class<?>[]{int.class}, new Object[]{ct});
+                                    if (bc != null) {
+                                        int targetMs = enable
+                                                ? getIntNoArg(bc, "getMinimumMillis", 0)
+                                                : getIntNoArg(bc, "getDefaultMillis", 0);
+                                        if (targetMs > 0) {
+                                            callMethod(sA2dpProxy, "setBufferLengthMillis",
+                                                    new Class<?>[]{int.class, int.class},
+                                                    new Object[]{ct, targetMs});
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+
+                        // Smart aptX Adaptive switch: during active game, drop 362ms Lossless buffer to
+                        // 24-bit / 48 kHz Low-Latency (~60-85ms), then restore Lossless when game exits!
+                        try {
+                            Object st = callMethod(sA2dpProxy, "getCodecStatus",
+                                    new Class<?>[]{BluetoothDevice.class}, new Object[]{d});
+                            Object cfg = st != null ? callNoArg(st, "getCodecConfig") : null;
+                            if (cfg != null) {
+                                int ct = getIntNoArg(cfg, "getCodecType", -1);
+                                if (ct == CODEC_APTX_ADAPTIVE) {
+                                    if (enable && "auto_game".equals(getLowLatencyMode())) {
+                                        // Switch to 48kHz / 24-bit Low Latency (preserves full 24-bit studio quality!)
+                                        applyAptxAdaptiveLowLatency(d, true);
+                                        sSwitchedAptxForGame = true;
+                                    } else if (!enable && sSwitchedAptxForGame) {
+                                        // Restore aptX Lossless (44.1kHz / 24-bit) or user's saved default!
+                                        sSwitchedAptxForGame = false;
+                                        JSONObject defOut = sConfig.optJSONObject("defaultOutput");
+                                        int savedCodec = defOut != null ? defOut.optInt("btCodec", -1) : -1;
+                                        if (savedCodec >= 0) {
+                                            applyBluetoothCodecConfig(d.getAddress(), savedCodec,
+                                                    defOut.optInt("sampleRate", 0),
+                                                    defOut.optInt("bitDepth", 0),
+                                                    defOut.optInt("channelMode", 0));
+                                        } else {
+                                            applyAptxAdaptiveLowLatency(d, false);
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            }
+            Log.i(TAG, "Low-Latency Game Sync -> " + (enable ? "ENGAGED (" + sActiveGamePkg + ")" : "NORMAL"));
+        } catch (Throwable t) {
+            Log.w(TAG, "applyLowLatencyState warning", t);
+        }
+    }
+
+    private static void applyAptxAdaptiveLowLatency(BluetoothDevice dev, boolean lowLatency) {
+        try {
+            Class<?> typeClass = Class.forName("android.bluetooth.BluetoothCodecType");
+            Class<?> cfgClass = Class.forName("android.bluetooth.BluetoothCodecConfig");
+            Constructor<?> tc = typeClass.getDeclaredConstructor(int.class, long.class, String.class);
+            tc.setAccessible(true);
+            Object typeObj = tc.newInstance(CODEC_APTX_ADAPTIVE, CODEC_ID_APTX_ADAPTIVE, "aptX Adaptive");
+            Constructor<?> cfgCtor = cfgClass.getDeclaredConstructor(
+                    typeClass, int.class, int.class, int.class, int.class,
+                    long.class, long.class, long.class, long.class);
+            cfgCtor.setAccessible(true);
+            int srMask = lowLatency ? 2 /* 48000 Hz */ : 1 /* 44100 Hz Lossless */;
+            int bpsMask = 2; // 24-bit
+            int chMask = 2;  // Stereo
+            long spec4 = lowLatency ? APTX_MODE_LOW_LATENCY : 0L;
+            Object cfg = cfgCtor.newInstance(typeObj, 1_000_000, srMask, bpsMask, chMask, 0L, 0L, 0L, spec4);
+            callMethod(sA2dpProxy, "setCodecConfigPreference",
+                    new Class<?>[]{BluetoothDevice.class, cfgClass}, new Object[]{dev, cfg});
+            Log.i(TAG, "aptX Adaptive mode -> " + (lowLatency ? "48kHz/24-bit Low-Latency" : "44.1kHz/24-bit Lossless"));
+        } catch (Throwable t) {
+            Log.w(TAG, "applyAptxAdaptiveLowLatency warning", t);
+        }
+    }
+
+    // =========================================================================
+    // MULTI AUDIO FOCUS ENGINE
     // =========================================================================
 
     private static boolean isMultiAudioFocusLive() {
@@ -373,15 +572,13 @@ public final class AudioRouterDaemon {
     }
 
     // =========================================================================
-    // REAL-TIME PER-APP VOLUME ENGINE (AudioPlaybackConfiguration + PlayerProxy)
+    // REAL-TIME PLAYING-ONLY PER-APP & PER-DEVICE VOLUME ENGINE
     // =========================================================================
 
     private static float volumePctToGain(int pct, boolean muted) {
         if (muted || pct <= 0) return 0.0f;
         if (pct >= 100) return 1.0f;
-        // Perceptual curve (power 1.5): 50% -> ~-9dB, 20% -> ~-21dB, 100% -> 0dB
-        double norm = pct / 100.0;
-        return (float) Math.max(0.001, Math.min(1.0, Math.pow(norm, 1.5)));
+        return (float) Math.max(0.001, Math.min(1.0, Math.pow(pct / 100.0, 1.5)));
     }
 
     private static int getSavedAppVolumePct(String pkg) {
@@ -402,6 +599,20 @@ public final class AudioRouterDaemon {
         return false;
     }
 
+    private static int getDeviceVolumePct(String devKey) {
+        Integer v = sDeviceVolumes.get(devKey);
+        return v != null ? Math.max(0, Math.min(100, v)) : 100;
+    }
+
+    private static boolean getDeviceMuted(String devKey) {
+        Boolean m = sDeviceMutes.get(devKey);
+        return m != null && m;
+    }
+
+    private static String deviceKeyOf(int type, String addr) {
+        return type + "|" + (addr != null ? addr : "");
+    }
+
     private static void enforceAllPerAppVolumes(List<AudioPlaybackConfiguration> configs) {
         if (sAudio == null || sCtx == null) return;
         try {
@@ -411,9 +622,8 @@ public final class AudioRouterDaemon {
             if (configs == null) return;
 
             PackageManager pm = sCtx.getPackageManager();
-            long now = System.currentTimeMillis();
             Set<Integer> livePiids = new HashSet<>();
-            Set<String> currentlyPlayingPkgs = new HashSet<>();
+            Map<String, PlayingAppInfo> activeNow = new LinkedHashMap<>();
 
             for (AudioPlaybackConfiguration cfg : configs) {
                 if (cfg == null) continue;
@@ -426,54 +636,68 @@ public final class AudioRouterDaemon {
                 int state = stateObj != null ? stateObj : 0;
                 livePiids.add(piid);
 
-                // Ignore system UI / sound effects uid 1000 / 10167 unless explicitly configured
                 if (uid <= 1000) continue;
-
                 String[] pkgs = pm.getPackagesForUid(uid);
                 if (pkgs == null || pkgs.length == 0) continue;
                 String pkg = pkgs[0];
                 if ("com.android.systemui".equals(pkg) || "android".equals(pkg)) continue;
 
-                // Track active / recent playback apps for live Mixer UI
+                // STRICT: ONLY include apps that are ACTUALLY PLAYING RIGHT NOW (PLAYER_STATE_STARTED == 2)!
                 boolean isStarted = (state == 2 /* PLAYER_STATE_STARTED */);
-                boolean isPaused = (state == 3 /* PLAYER_STATE_PAUSED */);
-                boolean isRelevant = isStarted || isPaused;
 
                 AudioAttributes aa = cfg.getAudioAttributes();
                 int usage = aa != null ? aa.getUsage() : AudioAttributes.USAGE_UNKNOWN;
-                boolean isMediaLike = (usage == AudioAttributes.USAGE_MEDIA
+                boolean isMediaOrGame = (usage == AudioAttributes.USAGE_MEDIA
                         || usage == AudioAttributes.USAGE_GAME
                         || usage == AudioAttributes.USAGE_UNKNOWN
                         || usage == AudioAttributes.USAGE_VOICE_COMMUNICATION
                         || usage == AudioAttributes.USAGE_ASSISTANT
                         || usage == AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE);
 
-                if (isRelevant && isMediaLike) {
-                    RecentAppInfo info = sRecentApps.get(pkg);
+                AudioDeviceInfo routedDev = getPlaybackDeviceSafe(cfg);
+                if (routedDev == null) {
+                    routedDev = resolveExpectedOutputDeviceForPkg(pkg);
+                }
+                String devKey = routedDev != null ? deviceKeyOf(routedDev.getType(), routedDev.getAddress()) : "0|";
+
+                if (isStarted && isMediaOrGame) {
+                    PlayingAppInfo info = activeNow.get(pkg);
                     if (info == null) {
-                        info = new RecentAppInfo(pkg, uid, resolveAppLabel(pm, pkg));
-                        sRecentApps.put(pkg, info);
+                        info = new PlayingAppInfo(pkg, uid, resolveAppLabel(pm, pkg));
+                        activeNow.put(pkg, info);
                     }
-                    info.lastSeenMs = now;
-                    if (isStarted) {
-                        currentlyPlayingPkgs.add(pkg);
-                        info.playing = true;
+                    info.isGame = (usage == AudioAttributes.USAGE_GAME) || isPackageGame(pm, pkg);
+                    if (routedDev != null) {
+                        info.routedDeviceId = routedDev.getId();
+                        info.routedDeviceType = routedDev.getType();
+                        info.routedDeviceAddr = routedDev.getAddress() != null ? routedDev.getAddress() : "";
+                        info.routedDeviceName = cleanShortDeviceName(routedDev);
+                        info.routedDeviceKey = devKey;
                     }
-                    // Capture routed device name from configuration if available
-                    AudioDeviceInfo dev = getPlaybackDeviceSafe(cfg);
-                    if (dev != null) {
-                        info.routedDeviceId = dev.getId();
-                        info.routedDeviceName = friendlyDeviceName(dev);
-                    }
+                    // Extract format info (sampleRate / channelMask) if available
+                    try {
+                        Object fmtInfo = callNoArg(cfg, "getFormatInfo");
+                        if (fmtInfo != null) {
+                            int sr = getIntNoArg(fmtInfo, "getSampleRate", 0);
+                            int cm = getIntNoArg(fmtInfo, "getChannelMask", 0);
+                            if (sr > 0) info.sampleRate = sr;
+                            if (cm > 0) info.channelMask = cm;
+                        }
+                    } catch (Throwable ignored) {}
                 }
 
-                // Apply per-app volume/mute to this player!
-                int pct = getSavedAppVolumePct(pkg);
-                boolean muted = getSavedAppMuted(pkg);
-                float targetGain = volumePctToGain(pct, muted);
+                // Compute effective multiplicative gain = App Gain * Secondary Device Gain
+                int appPct = getSavedAppVolumePct(pkg);
+                boolean appMuted = getSavedAppMuted(pkg);
+                float appGain = volumePctToGain(appPct, appMuted);
 
+                int devPct = getDeviceVolumePct(devKey);
+                boolean devMuted = getDeviceMuted(devKey);
+                float devGain = volumePctToGain(devPct, devMuted);
+
+                float targetGain = appGain * devGain;
                 Float prevApplied = sPiidAppliedGain.get(piid);
-                boolean needsApply = (prevApplied == null && (pct < 100 || muted))
+                boolean needsApply = (prevApplied == null && targetGain < 0.999f)
                         || (prevApplied != null && Math.abs(prevApplied - targetGain) > 0.002f);
 
                 if (needsApply) {
@@ -482,24 +706,60 @@ public final class AudioRouterDaemon {
                 }
             }
 
-            // Update playing status & prune stale apps older than 5 minutes
-            Iterator<Map.Entry<String, RecentAppInfo>> it = sRecentApps.entrySet().iterator();
-            while (it.hasNext()) {
-                Map.Entry<String, RecentAppInfo> e = it.next();
-                if (!currentlyPlayingPkgs.contains(e.getKey())) {
-                    e.getValue().playing = false;
-                }
-                if (now - e.getValue().lastSeenMs > 300_000L && !e.getValue().playing) {
-                    it.remove();
-                }
-            }
+            // Replace sPlayingApps atomically so paused/stopped apps vanish immediately!
+            sPlayingApps.keySet().retainAll(activeNow.keySet());
+            sPlayingApps.putAll(activeNow);
 
-            // Clean up released piids
             sPiidAppliedGain.keySet().retainAll(livePiids);
             sPiidHasShaper.retainAll(livePiids);
         } catch (Throwable t) {
             Log.w(TAG, "enforceAllPerAppVolumes warning", t);
         }
+    }
+
+    private static AudioDeviceInfo resolveExpectedOutputDeviceForPkg(String pkg) {
+        try {
+            JSONObject perApp = sConfig.optJSONObject("perApp");
+            if (perApp != null && perApp.has(pkg)) {
+                JSONObject p = perApp.optJSONObject(pkg);
+                if (p != null && p.optInt("outType", 0) > 0) {
+                    AudioDeviceInfo d = findDevice(AudioManager.GET_DEVICES_OUTPUTS,
+                            p.optInt("outType", 0), p.optString("outAddr", ""));
+                    if (d != null) return d;
+                }
+            }
+            return resolvePrimarySystemOutputDevice();
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static AudioDeviceInfo resolvePrimarySystemOutputDevice() {
+        if (sAudio == null) return null;
+        try {
+            JSONObject defOut = sConfig.optJSONObject("defaultOutput");
+            if (defOut != null && defOut.optInt("type", 0) > 0) {
+                AudioDeviceInfo d = findDevice(AudioManager.GET_DEVICES_OUTPUTS,
+                        defOut.optInt("type", 0), defOut.optString("address", ""));
+                if (d != null) return d;
+            }
+            // Fallback priority: USB DAC -> Bluetooth A2DP / LE -> Wired -> Built-in Speaker
+            AudioDeviceInfo[] devs = sAudio.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+            AudioDeviceInfo usb = null, bt = null, wired = null, spk = null;
+            if (devs != null) {
+                for (AudioDeviceInfo d : devs) {
+                    int t = d.getType();
+                    if (t == AudioDeviceInfo.TYPE_USB_DEVICE || t == AudioDeviceInfo.TYPE_USB_HEADSET) usb = d;
+                    else if (t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || t == 26 || t == 27) bt = d;
+                    else if (t == AudioDeviceInfo.TYPE_WIRED_HEADSET || t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES) wired = d;
+                    else if (t == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) spk = d;
+                }
+            }
+            if (usb != null) return usb;
+            if (bt != null) return bt;
+            if (wired != null) return wired;
+            return spk;
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     private static void applyGainToPlayer(AudioPlaybackConfiguration cfg, int piid, float fromGain, float targetGain) {
@@ -509,8 +769,6 @@ public final class AudioRouterDaemon {
 
             boolean appliedViaShaper = false;
             try {
-                // Use dedicated VolumeShaper ID (77) — multiplicative inside AudioFlinger,
-                // survives apps calling AudioTrack.setVolume(1.0f)!
                 Constructor<VolumeShaper.Configuration> ctor = VolumeShaper.Configuration.class.getDeclaredConstructor(
                         int.class, int.class, int.class, double.class, int.class, float[].class, float[].class);
                 ctor.setAccessible(true);
@@ -519,7 +777,6 @@ public final class AudioRouterDaemon {
                         Math.max(0.0f, Math.min(1.0f, fromGain)),
                         Math.max(0.0f, Math.min(1.0f, targetGain))
                 };
-                // TYPE_SCALE = 1, OPTION_FLAG_CLOCK_TIME = 2, INTERPOLATOR_TYPE_LINEAR = 1
                 VolumeShaper.Configuration shaperCfg = ctor.newInstance(
                         1, SHAPER_ID_PER_APP, 2, 15.0, 1, times, vols);
 
@@ -542,7 +799,7 @@ public final class AudioRouterDaemon {
                 sPiidHasShaper.add(piid);
                 appliedViaShaper = true;
             } catch (Throwable shaperErr) {
-                Log.w(TAG, "VolumeShaper failed for piid=" + piid + ", falling back to setVolume: " + shaperErr.getMessage());
+                Log.w(TAG, "VolumeShaper failed for piid=" + piid + ", fallback setVolume");
             }
 
             if (!appliedViaShaper) {
@@ -556,33 +813,267 @@ public final class AudioRouterDaemon {
         }
     }
 
-    private static void applyPerAppVolumeImmediate(String targetPkg, int pct, boolean muted) {
-        if (sAudio == null || sCtx == null || targetPkg == null) return;
-        try {
-            PackageManager pm = sCtx.getPackageManager();
-            List<AudioPlaybackConfiguration> configs = sAudio.getActivePlaybackConfigurations();
-            if (configs == null) return;
-            float targetGain = volumePctToGain(pct, muted);
+    // =========================================================================
+    // LIVE AUDIOFLINGER TELEMETRY (SAMPLE RATE, BIT DEPTH, BIT-PERFECT, LATENCY)
+    // =========================================================================
 
-            for (AudioPlaybackConfiguration cfg : configs) {
-                if (cfg == null) continue;
-                Integer piidObj = (Integer) callNoArg(cfg, "getPlayerInterfaceId");
-                Integer uidObj = (Integer) callNoArg(cfg, "getClientUid");
-                if (piidObj == null || uidObj == null) continue;
-                String[] pkgs = pm.getPackagesForUid(uidObj);
-                if (pkgs == null) continue;
-                for (String p : pkgs) {
-                    if (targetPkg.equals(p)) {
-                        Float prev = sPiidAppliedGain.get(piidObj);
-                        float fromGain = prev != null ? prev : 1.0f;
-                        applyGainToPlayer(cfg, piidObj, fromGain, targetGain);
-                        break;
+    private static void probeAudioFlingerTelemetryIfNeeded(boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && (now - sLastTelemetryProbeMs) < 1500L) return;
+        sLastTelemetryProbeMs = now;
+        try {
+            Process proc = new ProcessBuilder("dumpsys", "media.audio_flinger").redirectErrorStream(true).start();
+            BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
+            String line;
+            boolean inActiveThread = false;
+            String curType = "";
+            String curFlags = "";
+            int curSr = 0;
+            int curBits = 0;
+            int curLat = 0;
+            boolean curStandbyNo = false;
+            boolean curBitPerfect = false;
+
+            int bestSr = 0, bestBits = 0, bestLat = 0;
+            String bestMode = "Idle";
+            boolean bestBp = false;
+            int bestPriority = -1;
+
+            Pattern pLat = Pattern.compile("latency=([0-9]+(?:\\.[0-9]+)?)\\s*ms");
+            Pattern pSr = Pattern.compile("Sample rate:\\s*(\\d+)\\s*Hz");
+
+            while ((line = br.readLine()) != null) {
+                if (line.startsWith("Output thread ")) {
+                    if (inActiveThread && curStandbyNo) {
+                        int prio = curBitPerfect ? 5 : (curType.contains("OFFLOAD") ? 4 : (curType.contains("DIRECT") ? 3 : 2));
+                        if (prio > bestPriority) {
+                            bestPriority = prio;
+                            bestSr = curSr;
+                            bestBits = curBits;
+                            bestLat = curLat;
+                            bestBp = curBitPerfect;
+                            bestMode = describePipelineMode(curType, curFlags, curBitPerfect);
+                        }
+                    }
+                    inActiveThread = true;
+                    curType = line;
+                    curFlags = "";
+                    curSr = 0;
+                    curBits = 0;
+                    curLat = 0;
+                    curStandbyNo = false;
+                    curBitPerfect = line.contains("BIT_PERFECT");
+                } else if (inActiveThread) {
+                    String t = line.trim();
+                    if (t.equals("Standby: no")) {
+                        curStandbyNo = true;
+                    } else if (t.startsWith("Sample rate:")) {
+                        Matcher m = pSr.matcher(t);
+                        if (m.find()) curSr = Integer.parseInt(m.group(1));
+                    } else if (t.startsWith("HAL format:")) {
+                        if (t.contains("PCM_32") || t.contains("FLOAT")) curBits = 32;
+                        else if (t.contains("PCM_24") || t.contains("PCM_8_24")) curBits = 24;
+                        else if (t.contains("PCM_16")) curBits = 16;
+                    } else if (t.contains("AudioStreamOut:") && t.contains("flags")) {
+                        curFlags = t;
+                        if (t.contains("BIT_PERFECT")) curBitPerfect = true;
+                    } else if (t.contains("latency=")) {
+                        Matcher m = pLat.matcher(t);
+                        if (m.find()) curLat = Math.round(Float.parseFloat(m.group(1)));
                     }
                 }
             }
-        } catch (Throwable t) {
-            Log.w(TAG, "applyPerAppVolumeImmediate warning", t);
+            if (inActiveThread && curStandbyNo) {
+                int prio = curBitPerfect ? 5 : (curType.contains("OFFLOAD") ? 4 : (curType.contains("DIRECT") ? 3 : 2));
+                if (prio > bestPriority) {
+                    bestSr = curSr;
+                    bestBits = curBits;
+                    bestLat = curLat;
+                    bestBp = curBitPerfect;
+                    bestMode = describePipelineMode(curType, curFlags, curBitPerfect);
+                }
+            }
+            br.close();
+            try { proc.waitFor(); } catch (Throwable ignored) {}
+
+            sCachedHalSampleRate = bestSr;
+            sCachedHalBitDepth = bestBits;
+            sCachedPipelineMode = bestMode;
+            sCachedBitPerfectActive = bestBp;
+            if (bestLat > 0) sCachedLatencyMs = bestLat;
+        } catch (Throwable ignored) {}
+    }
+
+    private static String describePipelineMode(String threadHeader, String flagsLine, boolean bp) {
+        if (bp) return "Bit-Perfect (Bypass Mixer)";
+        if (threadHeader.contains("OFFLOAD") || flagsLine.contains("COMPRESS_OFFLOAD")) return "HW Offload";
+        if (threadHeader.contains("DIRECT") || flagsLine.contains("FLAG_DIRECT")) return "Direct PCM";
+        if (flagsLine.contains("FLAG_FAST") || flagsLine.contains("FLAG_PRIMARY")) return "FastMixer (Low-Latency)";
+        if (flagsLine.contains("DEEP_BUFFER")) return "Deep Buffer Mixer";
+        return "AudioFlinger Mixer";
+    }
+
+    private static JSONObject buildAudioTelemetryJson() {
+        JSONObject t = new JSONObject();
+        try {
+            boolean isPlaying = !sPlayingApps.isEmpty();
+            if (isPlaying) probeAudioFlingerTelemetryIfNeeded(false);
+
+            AudioDeviceInfo primaryDev = resolveActivePrimaryDevice();
+            String devName = primaryDev != null ? cleanShortDeviceName(primaryDev) : "Built-in Speaker";
+            int devType = primaryDev != null ? primaryDev.getType() : AudioDeviceInfo.TYPE_BUILTIN_SPEAKER;
+
+            // Determine best live sample rate & bit depth
+            int liveSr = 0;
+            int liveBits = sCachedHalBitDepth > 0 ? sCachedHalBitDepth : 24;
+            String codecName = "PCM";
+
+            // 1. If primary playback is Bluetooth A2DP, read exact active BT codec sample rate & bit depth!
+            JSONObject btInfo = getLiveBluetoothCodecInfoJson();
+            boolean isBt = (devType == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP);
+            if (isBt && btInfo.has("codecName")) {
+                codecName = btInfo.optString("codecName", "Bluetooth");
+                int btSr = btInfo.optInt("sampleRate", 0);
+                int btBits = btInfo.optInt("bitDepth", 0);
+                if (btSr > 0) liveSr = btSr;
+                if (btBits > 0) liveBits = btBits;
+            }
+
+            // 2. Track sample rate from playing AudioPlaybackConfiguration if available
+            int trackSr = 0;
+            for (PlayingAppInfo app : sPlayingApps.values()) {
+                if (app.sampleRate > 0) { trackSr = app.sampleRate; break; }
+            }
+            if (liveSr <= 0) {
+                liveSr = sCachedHalSampleRate > 0 ? sCachedHalSampleRate : (trackSr > 0 ? trackSr : 48000);
+            }
+
+            // 3. Bit-Perfect capability & reason for current device
+            boolean bpSupported = primaryDev != null && supportsBitPerfectMixer(primaryDev);
+            boolean bpRequested = sConfig.optJSONObject("defaultOutput") != null
+                    && sConfig.optJSONObject("defaultOutput").optInt("mixerBehavior", 0) == 1;
+            boolean bpActive = bpSupported && bpRequested && sCachedBitPerfectActive && isPlaying;
+
+            String bpReason;
+            if (bpSupported) {
+                bpReason = bpActive ? "Bit-Perfect USB path active" : "Supported on this USB DAC";
+            } else if (devType == AudioDeviceInfo.TYPE_USB_DEVICE || devType == AudioDeviceInfo.TYPE_USB_HEADSET) {
+                bpReason = "Not exposed by vendor USB HAL (HIDL 7.1 lacks BIT_PERFECT enum)";
+            } else if (isBt) {
+                bpReason = "Bluetooth uses A2DP Offload (" + codecName + "), not USB Bit-Perfect";
+            } else {
+                bpReason = "Built-in Speaker uses fixed 48 kHz / 24-bit DSP pipeline";
+            }
+
+            String pipeline = isPlaying ? sCachedPipelineMode : "Idle";
+            if (isPlaying && isBt && btInfo.has("codecName")) {
+                pipeline = codecName + " • " + pipeline;
+            }
+
+            t.put("isPlaying", isPlaying);
+            t.put("sampleRateHz", liveSr);
+            t.put("trackSampleRateHz", trackSr);
+            t.put("bitDepth", liveBits);
+            t.put("codecName", codecName);
+            t.put("pipelineMode", pipeline);
+            t.put("activeDeviceName", devName);
+            t.put("activeDeviceType", devType);
+            t.put("bitPerfectSupported", bpSupported);
+            t.put("bitPerfectRequested", bpRequested);
+            t.put("bitPerfectActive", bpActive);
+            t.put("bitPerfectReason", bpReason);
+            t.put("latencyMs", sCachedLatencyMs);
+            t.put("lowLatencyMode", getLowLatencyMode());
+            t.put("gameModeEngaged", sGameModeEngaged);
+            t.put("activeGamePkg", sActiveGamePkg);
+            t.put("statusBarRateNotif", sConfig.optBoolean("statusBarRateNotif", true));
+        } catch (Throwable ignored) {}
+        return t;
+    }
+
+    private static AudioDeviceInfo resolveActivePrimaryDevice() {
+        // Prefer the device currently playing audio that belongs to the global default / primary stream!
+        AudioDeviceInfo sysPrimary = resolvePrimarySystemOutputDevice();
+        if (!sPlayingApps.isEmpty()) {
+            // If any playing app is on sysPrimary, return sysPrimary first
+            String sysKey = sysPrimary != null ? deviceKeyOf(sysPrimary.getType(), sysPrimary.getAddress()) : "";
+            for (PlayingAppInfo app : sPlayingApps.values()) {
+                if (!sysKey.isEmpty() && sysKey.equals(app.routedDeviceKey)) {
+                    return sysPrimary;
+                }
+            }
+            // Otherwise return the routed device of the first playing app
+            PlayingAppInfo first = sPlayingApps.values().iterator().next();
+            AudioDeviceInfo found = findDevice(AudioManager.GET_DEVICES_OUTPUTS,
+                    first.routedDeviceType, first.routedDeviceAddr);
+            if (found != null) return found;
         }
+        return sysPrimary;
+    }
+
+    private static JSONArray buildActivePlaybackDevicesJson() {
+        JSONArray arr = new JSONArray();
+        try {
+            AudioDeviceInfo primaryDev = resolveActivePrimaryDevice();
+            String primaryKey = primaryDev != null ? deviceKeyOf(primaryDev.getType(), primaryDev.getAddress()) : "";
+            int curVol = sAudio != null ? sAudio.getStreamVolume(AudioManager.STREAM_MUSIC) : 0;
+            int maxVol = sAudio != null ? Math.max(1, sAudio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)) : 25;
+            boolean masterMuted = curVol <= 0 || (sAudio != null && sAudio.isStreamMute(AudioManager.STREAM_MUSIC));
+            int masterPct = masterMuted ? 0 : Math.round(curVol * 100f / maxVol);
+
+            Map<String, JSONObject> byKey = new LinkedHashMap<>();
+
+            // Always put primary device first if any app is playing on it (or as sole active device)
+            if (primaryDev != null) {
+                JSONObject po = new JSONObject();
+                po.put("deviceKey", primaryKey);
+                po.put("type", primaryDev.getType());
+                po.put("address", primaryDev.getAddress() != null ? primaryDev.getAddress() : "");
+                po.put("name", cleanShortDeviceName(primaryDev));
+                po.put("isPrimary", true);
+                po.put("volumePct", masterPct);
+                po.put("muted", masterMuted);
+                po.put("apps", new JSONArray());
+                byKey.put(primaryKey, po);
+            }
+
+            // Collect all distinct devices currently playing audio!
+            for (PlayingAppInfo app : sPlayingApps.values()) {
+                String k = app.routedDeviceKey;
+                if (k == null || k.isEmpty() || "0|".equals(k)) k = primaryKey;
+                JSONObject devObj = byKey.get(k);
+                if (devObj == null) {
+                    devObj = new JSONObject();
+                    devObj.put("deviceKey", k);
+                    devObj.put("type", app.routedDeviceType);
+                    devObj.put("address", app.routedDeviceAddr);
+                    devObj.put("name", app.routedDeviceName.isEmpty() ? deviceTypeLabel(app.routedDeviceType) : app.routedDeviceName);
+                    devObj.put("isPrimary", false);
+                    devObj.put("volumePct", getDeviceVolumePct(k));
+                    devObj.put("muted", getDeviceMuted(k));
+                    devObj.put("apps", new JSONArray());
+                    byKey.put(k, devObj);
+                }
+                devObj.getJSONArray("apps").put(app.label);
+            }
+
+            // If multiple devices exist in map, remove primary only if it has 0 apps AND there's another playing device?
+            // Keep primary if it has apps OR if it's the only device!
+            for (JSONObject o : byKey.values()) {
+                if (byKey.size() > 1 && o.optBoolean("isPrimary", false) && o.getJSONArray("apps").length() == 0) {
+                    // Promote the other device or keep only devices with actual active audio
+                    continue;
+                }
+                arr.put(o);
+            }
+            // Ensure first element is marked isPrimary=true (keyboard controls it!)
+            if (arr.length() > 0) {
+                arr.getJSONObject(0).put("isPrimary", true);
+                arr.getJSONObject(0).put("volumePct", masterPct);
+                arr.getJSONObject(0).put("muted", masterMuted);
+            }
+        } catch (Throwable ignored) {}
+        return arr;
     }
 
     // =========================================================================
@@ -596,7 +1087,6 @@ public final class AudioRouterDaemon {
                 JSONObject perApp = sConfig.optJSONObject("perApp");
                 PackageManager pm = sCtx.getPackageManager();
 
-                // Group UIDs by target connected AudioDeviceInfo (key = type + "|" + address)
                 Map<String, AudioDeviceInfo> targetDevices = new LinkedHashMap<>();
                 Map<String, List<Integer>> deviceToUids = new LinkedHashMap<>();
                 StringBuilder sigBuilder = new StringBuilder();
@@ -620,7 +1110,7 @@ public final class AudioRouterDaemon {
                         int uid = resolveUid(pm, pkg);
                         if (uid <= 1000) continue;
 
-                        String devKey = targetDev.getType() + "|" + (targetDev.getAddress() != null ? targetDev.getAddress() : "");
+                        String devKey = deviceKeyOf(targetDev.getType(), targetDev.getAddress());
                         targetDevices.put(devKey, targetDev);
                         List<Integer> uidList = deviceToUids.get(devKey);
                         if (uidList == null) {
@@ -635,11 +1125,8 @@ public final class AudioRouterDaemon {
                 }
 
                 String newSig = sigBuilder.toString();
-                if (!force && newSig.equals(sPolicySignature)) {
-                    return;
-                }
+                if (!force && newSig.equals(sPolicySignature)) return;
 
-                // Unregister existing dynamic policy first
                 if (sDynamicPolicy != null) {
                     try {
                         callMethod(sAudio, "unregisterAudioPolicy",
@@ -651,7 +1138,6 @@ public final class AudioRouterDaemon {
                 sPolicySignature = newSig;
                 if (targetDevices.isEmpty()) {
                     sDynamicPolicyStatus = "Idle";
-                    Log.i(TAG, "Dynamic per-app AudioPolicy cleared (no per-app output routes)");
                     return;
                 }
 
@@ -708,7 +1194,6 @@ public final class AudioRouterDaemon {
                         Log.i(TAG, "Registered simultaneous per-app AudioPolicy: " + newSig + " (rc=0)");
                     } else {
                         sDynamicPolicyStatus = "Fallback (rc=" + rc + ")";
-                        Log.w(TAG, "registerAudioPolicy returned rc=" + rc + " for " + newSig);
                     }
                 }
             } catch (Throwable t) {
@@ -731,6 +1216,7 @@ public final class AudioRouterDaemon {
             if (defIn != null) applyInputProfile(defIn);
             rebuildDynamicPerAppPolicy(true);
             enforceAllPerAppVolumes(null);
+            evaluateLowLatencyGameSync(sCtx.getPackageManager());
             sLastAppliedAppOut = "";
             sLastAppliedAppIn = "";
             sActiveProfileStatus = buildActiveStatusSummary();
@@ -742,10 +1228,11 @@ public final class AudioRouterDaemon {
 
     private static String buildActiveStatusSummary() {
         boolean maf = isMultiAudioFocusLive();
-        if (sDynamicPolicy != null) {
-            return (maf ? "Multi-Audio + " : "") + "Per-App Routing (" + sDynamicPolicyStatus + ")";
-        }
-        return maf ? "Multi-Audio Focus Active" : "Default Profile";
+        String base = sDynamicPolicy != null
+                ? ((maf ? "Multi-Audio + " : "") + sDynamicPolicyStatus)
+                : (maf ? "Multi-Audio Active" : "Default Profile");
+        if (sGameModeEngaged) base += " • Game LL";
+        return base;
     }
 
     private static void applyOutputProfile(JSONObject prof) {
@@ -768,15 +1255,11 @@ public final class AudioRouterDaemon {
                     }
                 }
                 clearCommunicationDeviceSafe();
-                // Even in Auto mode, apply mixer attributes to any connected USB DAC if configured!
                 AudioDeviceInfo usb = findFirstConnectedUsbOut();
-                if (usb != null) {
-                    applyMixerAttributes(usb, sampleRate, bitDepth, mixerBehavior);
-                }
+                if (usb != null) applyMixerAttributes(usb, sampleRate, bitDepth, mixerBehavior);
                 if (btCodec >= 0 || sampleRate > 0 || bitDepth > 0 || channelMode > 0) {
                     applyBluetoothCodecConfig("", btCodec, sampleRate, bitDepth, channelMode);
                 }
-                Log.i(TAG, "Output routing reset to Auto (System Default)");
             } else {
                 AudioDeviceInfo target = findDevice(AudioManager.GET_DEVICES_OUTPUTS, wantedType, wantedAddr);
                 if (target != null) {
@@ -794,18 +1277,14 @@ public final class AudioRouterDaemon {
                             || target.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
                             || target.getType() == AudioDeviceInfo.TYPE_USB_HEADSET
                             || target.getType() == AudioDeviceInfo.TYPE_WIRED_HEADSET
-                            || target.getType() == 26 /* BLE_HEADSET */) {
+                            || target.getType() == 26) {
                         setCommunicationDeviceSafe(target);
                     }
-                    Log.i(TAG, "Applied preferred output: " + target.getProductName() + " (type=" + target.getType() + ")");
-
                     if (target.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) {
                         applyBluetoothCodecConfig(target.getAddress(), btCodec, sampleRate, bitDepth, channelMode);
                     } else {
                         applyMixerAttributes(target, sampleRate, bitDepth, mixerBehavior);
                     }
-                } else {
-                    Log.w(TAG, "Target output device not currently connected: type=" + wantedType + " addr=" + wantedAddr);
                 }
             }
         } catch (Throwable t) {
@@ -825,7 +1304,6 @@ public final class AudioRouterDaemon {
                     callMethod(sAudio, "clearPreferredDevicesForCapturePreset",
                             new Class<?>[]{int.class}, new Object[]{preset});
                 }
-                Log.i(TAG, "Input (Mic) routing reset to Auto (System Default)");
             } else {
                 AudioDeviceInfo target = findDevice(AudioManager.GET_DEVICES_INPUTS, wantedType, wantedAddr);
                 if (target != null) {
@@ -836,16 +1314,11 @@ public final class AudioRouterDaemon {
                                     new Class<?>[]{int.class, devAttr.getClass()},
                                     new Object[]{preset, devAttr});
                         }
-                        Log.i(TAG, "Applied preferred mic: " + target.getProductName()
-                                + " (type=" + target.getType() + " addr=" + target.getAddress() + ")");
                     }
-                } else {
-                    Log.w(TAG, "Target input device not connected: type=" + wantedType + " addr=" + wantedAddr);
                 }
             }
         } catch (Throwable t) {
             sLastError = "applyInput: " + t.getMessage();
-            Log.e(TAG, "applyInputProfile error", t);
         }
     }
 
@@ -866,9 +1339,7 @@ public final class AudioRouterDaemon {
 
             Object supportedObj = callMethod(sAudio, "getSupportedMixerAttributes",
                     new Class<?>[]{AudioDeviceInfo.class}, new Object[]{device});
-            if (!(supportedObj instanceof List) || ((List<?>) supportedObj).isEmpty()) {
-                return;
-            }
+            if (!(supportedObj instanceof List) || ((List<?>) supportedObj).isEmpty()) return;
 
             int wantedEnc = bitDepthToEncoding(bitDepth);
             Object bestMatch = null;
@@ -882,29 +1353,23 @@ public final class AudioRouterDaemon {
                 if (sampleRate > 0 && fmt.getSampleRate() == sampleRate) score += 10;
                 if (wantedEnc > 0 && fmt.getEncoding() == wantedEnc) score += 6;
                 if (beh != null && beh == mixerBehavior) score += 8;
-                // Tie-break: prefer higher sample rate when Auto
                 if (sampleRate <= 0) score += (fmt.getSampleRate() / 44100);
                 if (score > bestScore) {
                     bestScore = score;
                     bestMatch = cand;
                 }
             }
-
             if (bestMatch != null) {
-                Object ok = callMethod(sAudio, "setPreferredMixerAttributes",
+                callMethod(sAudio, "setPreferredMixerAttributes",
                         new Class<?>[]{AudioAttributes.class, AudioDeviceInfo.class, bestMatch.getClass()},
                         new Object[]{mediaAttrs, device, bestMatch});
-                Log.i(TAG, "setPreferredMixerAttributes(" + bestMatch + ") -> " + ok);
             }
-        } catch (Throwable t) {
-            Log.w(TAG, "applyMixerAttributes warning", t);
-        }
+        } catch (Throwable ignored) {}
     }
 
     private static void applyBluetoothCodecConfig(String addr, int btCodec, int sampleRate, int bitDepth, int channelMode) {
         if (sA2dpProxy == null) return;
         if (btCodec < 0 && sampleRate <= 0 && bitDepth <= 0 && channelMode <= 0) return;
-
         try {
             BluetoothDevice targetDev = null;
             List<BluetoothDevice> connected = sA2dpProxy.getConnectedDevices();
@@ -929,8 +1394,7 @@ public final class AudioRouterDaemon {
             Object typeObj = null;
             if (caps != null) {
                 for (Object cap : caps) {
-                    int ct = getIntNoArg(cap, "getCodecType", -1);
-                    if (ct == resolvedType) {
+                    if (getIntNoArg(cap, "getCodecType", -1) == resolvedType) {
                         typeObj = callNoArg(cap, "getExtendedCodecType");
                         break;
                     }
@@ -954,35 +1418,41 @@ public final class AudioRouterDaemon {
             int srMask = sampleRateToA2dpMask(sampleRate);
             int bpsMask = bitDepthToA2dpMask(bitDepth);
             int chMask = (channelMode == 1) ? 1 : (channelMode == 2 ? 2 : 0);
+            long spec4 = 0L;
 
             if (btCodec == 100) {
                 resolvedType = CODEC_APTX_ADAPTIVE;
-                if (srMask == 0) srMask = 1; // 44100
-                if (bpsMask == 0) bpsMask = 2; // 24-bit
-                if (chMask == 0) chMask = 2; // Stereo
+                if (srMask == 0) srMask = 1;
+                if (bpsMask == 0) bpsMask = 2;
+                if (chMask == 0) chMask = 2;
             } else if (btCodec == 101) {
                 resolvedType = CODEC_APTX_ADAPTIVE;
-                if (srMask == 0) srMask = 8; // 96000
-                if (bpsMask == 0) bpsMask = 2; // 24-bit
-                if (chMask == 0) chMask = 2; // Stereo
+                if (srMask == 0) srMask = 8;
+                if (bpsMask == 0) bpsMask = 2;
+                if (chMask == 0) chMask = 2;
+            } else if (btCodec == 102) { // aptX Adaptive Low Latency (48 kHz / 24-bit)
+                resolvedType = CODEC_APTX_ADAPTIVE;
+                if (srMask == 0) srMask = 2;
+                if (bpsMask == 0) bpsMask = 2;
+                if (chMask == 0) chMask = 2;
+                spec4 = APTX_MODE_LOW_LATENCY;
             }
 
             Constructor<?> cfgCtor = cfgClass.getDeclaredConstructor(
                     typeClass, int.class, int.class, int.class, int.class,
                     long.class, long.class, long.class, long.class);
             cfgCtor.setAccessible(true);
-            Object cfg = cfgCtor.newInstance(typeObj, 1_000_000, srMask, bpsMask, chMask, 0L, 0L, 0L, 0L);
+            Object cfg = cfgCtor.newInstance(typeObj, 1_000_000, srMask, bpsMask, chMask, 0L, 0L, 0L, spec4);
 
             callMethod(sA2dpProxy, "setCodecConfigPreference",
                     new Class<?>[]{BluetoothDevice.class, cfgClass}, new Object[]{targetDev, cfg});
-            Log.i(TAG, "Applied BT A2DP codec=" + resolvedType + " srMask=" + srMask + " bpsMask=" + bpsMask);
         } catch (Throwable t) {
             Log.w(TAG, "applyBluetoothCodecConfig error", t);
         }
     }
 
     // =========================================================================
-    // PER-APP WATCHER (MIC ROUTING + CODEC + VOLUME RECONCILIATION)
+    // PER-APP WATCHER (PLAYING-ONLY VOLUME + GAME LOW-LATENCY + MIC ROUTING)
     // =========================================================================
 
     private static void runPerAppWatcher() {
@@ -990,11 +1460,8 @@ public final class AudioRouterDaemon {
         while (true) {
             try {
                 Thread.sleep(600);
-
-                // 1. Always reconcile active playback apps & per-app volumes
                 enforceAllPerAppVolumes(null);
-
-                // 2. Ensure simultaneous per-app AudioPolicy stays active when devices connect
+                evaluateLowLatencyGameSync(pm);
                 rebuildDynamicPerAppPolicy(false);
 
                 JSONObject perApp = sConfig.optJSONObject("perApp");
@@ -1009,7 +1476,6 @@ public final class AudioRouterDaemon {
                     continue;
                 }
 
-                // 3. Per-App Mic routing (active recording app or foreground app)
                 String activeRecPkg = findActiveProfiledRecordingPkg(pm, perApp);
                 if (activeRecPkg != null) {
                     if (!activeRecPkg.equals(sLastAppliedAppIn)) {
@@ -1020,7 +1486,6 @@ public final class AudioRouterDaemon {
                             inObj.put("address", appProf.optString("inAddr", ""));
                             applyInputProfile(inObj);
                             sLastAppliedAppIn = activeRecPkg;
-                            Log.i(TAG, "Activated Per-App Mic profile for " + activeRecPkg);
                         }
                     }
                 } else if (!sLastAppliedAppIn.isEmpty()) {
@@ -1031,8 +1496,6 @@ public final class AudioRouterDaemon {
                     }
                 }
 
-                // 4. Per-App BT Codec / Sample Rate (Output device itself is already handled
-                //    simultaneously by sDynamicPolicy; only fall back to strategy routing if sDynamicPolicy failed!)
                 String activeOutPkg = findActiveProfiledPlaybackPkg(pm, perApp);
                 if (activeOutPkg == null) activeOutPkg = findForegroundProfiledPkg(pm, perApp);
                 if (activeOutPkg != null) {
@@ -1046,7 +1509,6 @@ public final class AudioRouterDaemon {
                                 applyBluetoothCodecConfig(appProf.optString("outAddr", ""), appBtCodec, appSr, appBd, 0);
                             }
                             if (sDynamicPolicy == null && appProf.optInt("outType", 0) > 0) {
-                                // Fallback only if dynamic UID AudioPolicy could not register
                                 JSONObject outObj = new JSONObject();
                                 outObj.put("type", appProf.optInt("outType", 0));
                                 outObj.put("address", appProf.optString("outAddr", ""));
@@ -1066,12 +1528,9 @@ public final class AudioRouterDaemon {
                         }
                     }
                 } else if (!sLastAppliedAppOut.isEmpty()) {
-                    if (sDynamicPolicy == null) {
-                        applyOutputProfile(sConfig.optJSONObject("defaultOutput"));
-                    }
+                    if (sDynamicPolicy == null) applyOutputProfile(sConfig.optJSONObject("defaultOutput"));
                     sLastAppliedAppOut = "";
                 }
-
                 sActiveProfileStatus = buildActiveStatusSummary();
             } catch (Throwable ignored) {}
         }
@@ -1086,30 +1545,16 @@ public final class AudioRouterDaemon {
                 if (uid == null || uid <= 1000) continue;
                 String[] pkgs = pm.getPackagesForUid(uid);
                 if (pkgs == null) continue;
-                for (String pkg : pkgs) {
-                    if (perApp.has(pkg)) return pkg;
-                }
+                for (String pkg : pkgs) if (perApp.has(pkg)) return pkg;
             }
         } catch (Throwable ignored) {}
         return null;
     }
 
     private static String findActiveProfiledPlaybackPkg(PackageManager pm, JSONObject perApp) {
-        try {
-            List<AudioPlaybackConfiguration> pbs = sAudio.getActivePlaybackConfigurations();
-            if (pbs == null) return null;
-            for (AudioPlaybackConfiguration c : pbs) {
-                Integer state = (Integer) callNoArg(c, "getPlayerState");
-                if (state == null || state != 2 /* PLAYER_STATE_STARTED */) continue;
-                Integer uid = (Integer) callNoArg(c, "getClientUid");
-                if (uid == null || uid <= 1000) continue;
-                String[] pkgs = pm.getPackagesForUid(uid);
-                if (pkgs == null) continue;
-                for (String pkg : pkgs) {
-                    if (perApp.has(pkg)) return pkg;
-                }
-            }
-        } catch (Throwable ignored) {}
+        for (String pkg : sPlayingApps.keySet()) {
+            if (perApp.has(pkg)) return pkg;
+        }
         return null;
     }
 
@@ -1121,9 +1566,7 @@ public final class AudioRouterDaemon {
             if (procs == null) return null;
             for (android.app.ActivityManager.RunningAppProcessInfo p : procs) {
                 if (p.importance == android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND && p.pkgList != null) {
-                    for (String pkg : p.pkgList) {
-                        if (perApp.has(pkg)) return pkg;
-                    }
+                    for (String pkg : p.pkgList) if (perApp.has(pkg)) return pkg;
                 }
             }
         } catch (Throwable ignored) {}
@@ -1147,7 +1590,6 @@ public final class AudioRouterDaemon {
                     });
                 }
             } catch (Throwable t) {
-                Log.w(TAG, "HTTP server retry", t);
                 try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
             }
         }
@@ -1190,8 +1632,7 @@ public final class AudioRouterDaemon {
             os.write(hdr.getBytes(StandardCharsets.UTF_8));
             os.write(respBytes);
             os.flush();
-        } catch (Throwable t) {
-            Log.w(TAG, "handleClient error", t);
+        } catch (Throwable ignored) {
         } finally {
             try { sock.close(); } catch (Throwable ignored) {}
         }
@@ -1206,20 +1647,31 @@ public final class AudioRouterDaemon {
                 out.put("multiAudioFocus", isMultiAudioFocusLive());
                 out.put("dynamicPolicyStatus", sDynamicPolicyStatus);
                 fillMasterVolume(out);
+                out.put("activePlaybackDevices", buildActivePlaybackDevicesJson());
                 out.put("outputs", listDevicesJson(AudioManager.GET_DEVICES_OUTPUTS));
-                out.put("apps", buildMixerAppsJson());
+                // STRICT: /mixer ONLY returns apps that are ACTUALLY PLAYING RIGHT NOW!
+                out.put("apps", buildPlayingAppsJson());
+                out.put("savedApps", buildSavedAppsJson());
+                out.put("telemetry", buildAudioTelemetryJson());
             } else if ("/status".equals(path)) {
                 enforceAllPerAppVolumes(null);
+                probeAudioFlingerTelemetryIfNeeded(true);
                 out.put("ok", true);
                 out.put("activeStatus", sActiveProfileStatus);
                 out.put("dynamicPolicyStatus", sDynamicPolicyStatus);
                 out.put("multiAudioFocus", isMultiAudioFocusLive());
+                out.put("lowLatencyMode", getLowLatencyMode());
+                out.put("gameModeEngaged", sGameModeEngaged);
+                out.put("statusBarRateNotif", sConfig.optBoolean("statusBarRateNotif", true));
                 out.put("lastError", sLastError);
                 fillMasterVolume(out);
                 out.put("config", sConfig);
+                out.put("activePlaybackDevices", buildActivePlaybackDevicesJson());
                 out.put("outputs", listDevicesJson(AudioManager.GET_DEVICES_OUTPUTS));
                 out.put("inputs", listDevicesJson(AudioManager.GET_DEVICES_INPUTS));
-                out.put("apps", buildMixerAppsJson());
+                out.put("apps", buildPlayingAppsJson());
+                out.put("savedApps", buildSavedAppsJson());
+                out.put("telemetry", buildAudioTelemetryJson());
                 out.put("btCodecInfo", getLiveBluetoothCodecInfoJson());
             } else if ("/set_multi_audio_focus".equals(path) && "POST".equals(method)) {
                 JSONObject req = new JSONObject(body);
@@ -1232,6 +1684,38 @@ public final class AudioRouterDaemon {
                 sActiveProfileStatus = buildActiveStatusSummary();
                 out.put("ok", true);
                 out.put("multiAudioFocus", isMultiAudioFocusLive());
+            } else if ("/set_low_latency_mode".equals(path) && "POST".equals(method)) {
+                JSONObject req = new JSONObject(body);
+                String mode = req.optString("mode", "auto_game");
+                synchronized (AudioRouterDaemon.class) {
+                    sConfig.put("lowLatencyMode", mode);
+                    saveConfigLocked();
+                }
+                evaluateLowLatencyGameSync(sCtx.getPackageManager());
+                sActiveProfileStatus = buildActiveStatusSummary();
+                out.put("ok", true);
+                out.put("lowLatencyMode", mode);
+                out.put("gameModeEngaged", sGameModeEngaged);
+            } else if ("/set_statusbar_notif".equals(path) && "POST".equals(method)) {
+                JSONObject req = new JSONObject(body);
+                boolean enabled = req.optBoolean("enabled", true);
+                synchronized (AudioRouterDaemon.class) {
+                    sConfig.put("statusBarRateNotif", enabled);
+                    saveConfigLocked();
+                }
+                out.put("ok", true);
+                out.put("statusBarRateNotif", enabled);
+            } else if ("/set_device_volume".equals(path) && "POST".equals(method)) {
+                JSONObject req = new JSONObject(body);
+                String devKey = req.optString("deviceKey", "");
+                int pct = Math.max(0, Math.min(100, req.optInt("volumePct", 100)));
+                boolean muted = req.optBoolean("muted", false);
+                if (!devKey.isEmpty()) {
+                    sDeviceVolumes.put(devKey, pct);
+                    sDeviceMutes.put(devKey, muted);
+                    enforceAllPerAppVolumes(null);
+                }
+                out.put("ok", true);
             } else if ("/set_app_volume".equals(path) && "POST".equals(method)) {
                 JSONObject req = new JSONObject(body);
                 String pkg = req.optString("pkg", "");
@@ -1252,7 +1736,7 @@ public final class AudioRouterDaemon {
                         }
                         saveConfigLocked();
                     }
-                    applyPerAppVolumeImmediate(pkg, remove ? 100 : pct, !remove && muted);
+                    enforceAllPerAppVolumes(null);
                 }
                 out.put("ok", true);
             } else if ("/set_app_output".equals(path) && "POST".equals(method)) {
@@ -1260,7 +1744,7 @@ public final class AudioRouterDaemon {
                 String pkg = req.optString("pkg", "");
                 int outType = req.optInt("outType", 0);
                 String outAddr = req.optString("outAddr", "");
-                String outName = req.optString("outName", "Follow Global Default");
+                String outName = req.optString("outName", "Default");
                 if (!pkg.isEmpty()) {
                     synchronized (AudioRouterDaemon.class) {
                         JSONObject perApp = sConfig.optJSONObject("perApp");
@@ -1316,34 +1800,33 @@ public final class AudioRouterDaemon {
                     } else if (!pkg.isEmpty()) {
                         perApp.put(pkg, req);
                     }
-                    // Also sync volume if provided inside profile
                     if (!remove && !pkg.isEmpty() && req.has("volumePct")) {
                         int v = Math.max(0, Math.min(100, req.optInt("volumePct", 100)));
                         boolean m = req.optBoolean("muted", false);
                         JSONObject vols = sConfig.optJSONObject("appVolumes");
                         if (vols == null) { vols = new JSONObject(); sConfig.put("appVolumes", vols); }
-                        if (v == 100 && !m) {
-                            vols.remove(pkg);
-                        } else {
+                        if (v == 100 && !m) vols.remove(pkg);
+                        else {
                             JSONObject vo = new JSONObject();
                             vo.put("volumePct", v);
                             vo.put("muted", m);
                             vols.put(pkg, vo);
                         }
-                        applyPerAppVolumeImmediate(pkg, v, m);
                     } else if (remove && !pkg.isEmpty()) {
                         JSONObject vols = sConfig.optJSONObject("appVolumes");
                         if (vols != null) vols.remove(pkg);
-                        applyPerAppVolumeImmediate(pkg, 100, false);
                     }
                     saveConfigLocked();
                 }
                 rebuildDynamicPerAppPolicy(true);
+                enforceAllPerAppVolumes(null);
                 sActiveProfileStatus = buildActiveStatusSummary();
                 out.put("ok", true);
             } else if ("/reset_all".equals(path) && "POST".equals(method)) {
                 synchronized (AudioRouterDaemon.class) {
                     sConfig = createDefaultConfig();
+                    sDeviceVolumes.clear();
+                    sDeviceMutes.clear();
                     saveConfigLocked();
                 }
                 applyAllConfigSafe();
@@ -1373,30 +1856,18 @@ public final class AudioRouterDaemon {
         } catch (Throwable ignored) {}
     }
 
-    private static JSONArray buildMixerAppsJson() {
+    private static JSONArray buildPlayingAppsJson() {
         JSONArray arr = new JSONArray();
         try {
-            PackageManager pm = sCtx.getPackageManager();
-            Map<String, JSONObject> map = new LinkedHashMap<>();
-
-            // 1. Active / recently playing apps first
-            List<RecentAppInfo> recents = new ArrayList<>(sRecentApps.values());
-            Collections.sort(recents, new Comparator<RecentAppInfo>() {
-                @Override
-                public int compare(RecentAppInfo a, RecentAppInfo b) {
-                    if (a.playing != b.playing) return a.playing ? -1 : 1;
-                    return Long.compare(b.lastSeenMs, a.lastSeenMs);
-                }
-            });
-
             JSONObject perApp = sConfig.optJSONObject("perApp");
-            for (RecentAppInfo info : recents) {
+            for (PlayingAppInfo info : sPlayingApps.values()) {
                 JSONObject o = new JSONObject();
                 o.put("pkg", info.pkg);
                 o.put("uid", info.uid);
                 o.put("label", info.label);
-                o.put("playing", info.playing);
-                o.put("active", true);
+                o.put("playing", true);
+                o.put("isGame", info.isGame);
+                o.put("sampleRate", info.sampleRate);
                 o.put("volumePct", getSavedAppVolumePct(info.pkg));
                 o.put("muted", getSavedAppMuted(info.pkg));
                 JSONObject prof = perApp != null ? perApp.optJSONObject(info.pkg) : null;
@@ -1405,30 +1876,35 @@ public final class AudioRouterDaemon {
                 o.put("outName", prof != null && prof.optInt("outType", 0) > 0
                         ? prof.optString("outName", "Custom") : "Default");
                 o.put("routedDeviceName", info.routedDeviceName != null ? info.routedDeviceName : "");
-                map.put(info.pkg, o);
+                o.put("routedDeviceKey", info.routedDeviceKey != null ? info.routedDeviceKey : "");
+                arr.put(o);
             }
+        } catch (Throwable ignored) {}
+        return arr;
+    }
 
-            // 2. Also include any apps that have saved custom volume or custom output device
+    private static JSONArray buildSavedAppsJson() {
+        JSONArray arr = new JSONArray();
+        try {
+            PackageManager pm = sCtx.getPackageManager();
+            JSONObject perApp = sConfig.optJSONObject("perApp");
             JSONObject vols = sConfig.optJSONObject("appVolumes");
-            Set<String> extraPkgs = new HashSet<>();
-            if (vols != null) {
-                Iterator<String> it = vols.keys();
-                while (it.hasNext()) extraPkgs.add(it.next());
-            }
+            Set<String> pkgs = new HashSet<>();
             if (perApp != null) {
                 Iterator<String> it = perApp.keys();
-                while (it.hasNext()) extraPkgs.add(it.next());
+                while (it.hasNext()) pkgs.add(it.next());
             }
-            List<String> sortedExtra = new ArrayList<>(extraPkgs);
-            Collections.sort(sortedExtra);
-            for (String pkg : sortedExtra) {
-                if (map.containsKey(pkg)) continue;
+            if (vols != null) {
+                Iterator<String> it = vols.keys();
+                while (it.hasNext()) pkgs.add(it.next());
+            }
+            List<String> sorted = new ArrayList<>(pkgs);
+            Collections.sort(sorted);
+            for (String pkg : sorted) {
                 JSONObject o = new JSONObject();
                 o.put("pkg", pkg);
-                o.put("uid", resolveUid(pm, pkg));
                 o.put("label", resolveAppLabel(pm, pkg));
-                o.put("playing", false);
-                o.put("active", false);
+                o.put("playing", sPlayingApps.containsKey(pkg));
                 o.put("volumePct", getSavedAppVolumePct(pkg));
                 o.put("muted", getSavedAppMuted(pkg));
                 JSONObject prof = perApp != null ? perApp.optJSONObject(pkg) : null;
@@ -1436,14 +1912,9 @@ public final class AudioRouterDaemon {
                 o.put("outAddr", prof != null ? prof.optString("outAddr", "") : "");
                 o.put("outName", prof != null && prof.optInt("outType", 0) > 0
                         ? prof.optString("outName", "Custom") : "Default");
-                o.put("routedDeviceName", "");
-                map.put(pkg, o);
+                arr.put(o);
             }
-
-            for (JSONObject o : map.values()) arr.put(o);
-        } catch (Throwable t) {
-            Log.w(TAG, "buildMixerAppsJson warning", t);
-        }
+        } catch (Throwable ignored) {}
         return arr;
     }
 
@@ -1456,7 +1927,7 @@ public final class AudioRouterDaemon {
             int t = d.getType();
             if (t == AudioDeviceInfo.TYPE_TELEPHONY || t == AudioDeviceInfo.TYPE_FM
                     || t == AudioDeviceInfo.TYPE_FM_TUNER || t == AudioDeviceInfo.TYPE_BUS
-                    || t == 25 /* TYPE_REMOTE_SUBMIX */ || t == AudioDeviceInfo.TYPE_IP) {
+                    || t == 25 || t == AudioDeviceInfo.TYPE_IP) {
                 continue;
             }
             try {
@@ -1465,6 +1936,7 @@ public final class AudioRouterDaemon {
                 o.put("type", t);
                 o.put("typeLabel", deviceTypeLabel(t));
                 o.put("name", friendlyDeviceName(d));
+                o.put("shortName", cleanShortDeviceName(d));
                 o.put("address", d.getAddress() != null ? d.getAddress() : "");
                 JSONArray srs = new JSONArray();
                 int[] rates = d.getSampleRates();
@@ -1487,7 +1959,7 @@ public final class AudioRouterDaemon {
             if (supportedObj instanceof List) {
                 for (Object cand : (List<?>) supportedObj) {
                     Integer beh = (Integer) callNoArg(cand, "getMixerBehavior");
-                    if (beh != null && beh == 1 /* MIXER_BEHAVIOR_BIT_PERFECT */) return true;
+                    if (beh != null && beh == 1) return true;
                 }
             }
         } catch (Throwable ignored) {}
@@ -1508,11 +1980,13 @@ public final class AudioRouterDaemon {
                 int sr = getIntNoArg(cfg, "getSampleRate", 0);
                 int bps = getIntNoArg(cfg, "getBitsPerSample", 0);
                 long spec3 = getLongNoArg(cfg, "getCodecSpecific3");
+                long spec4 = getLongNoArg(cfg, "getCodecSpecific4");
                 boolean isLossless = (ct == CODEC_APTX_ADAPTIVE && (spec3 & 0x3000L) == 0x2000L && sr == 1);
+                boolean isLL = (ct == CODEC_APTX_ADAPTIVE && ((spec4 & APTX_MODE_LOW_LATENCY) != 0 || sSwitchedAptxForGame));
                 info.put("deviceName", d.getName());
                 info.put("address", d.getAddress());
                 info.put("codecType", ct);
-                info.put("codecName", isLossless ? "aptX Lossless" : codecTypeName(ct));
+                info.put("codecName", isLossless ? "aptX Lossless" : (isLL ? "aptX Adaptive LL" : codecTypeName(ct)));
                 info.put("sampleRate", a2dpMaskToSampleRate(sr));
                 info.put("bitDepth", a2dpMaskToBitDepth(bps));
             }
@@ -1530,9 +2004,7 @@ public final class AudioRouterDaemon {
         if (devs == null) return null;
         for (AudioDeviceInfo d : devs) {
             int t = d.getType();
-            if (t == AudioDeviceInfo.TYPE_USB_DEVICE || t == AudioDeviceInfo.TYPE_USB_HEADSET) {
-                return d;
-            }
+            if (t == AudioDeviceInfo.TYPE_USB_DEVICE || t == AudioDeviceInfo.TYPE_USB_HEADSET) return d;
         }
         return null;
     }
@@ -1554,9 +2026,7 @@ public final class AudioRouterDaemon {
         try {
             ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
             return ai != null ? ai.uid : -1;
-        } catch (Throwable ignored) {
-            return -1;
-        }
+        } catch (Throwable ignored) { return -1; }
     }
 
     private static String resolveAppLabel(PackageManager pm, String pkg) {
@@ -1576,9 +2046,7 @@ public final class AudioRouterDaemon {
         AudioDeviceInfo fallback = null;
         for (AudioDeviceInfo d : devs) {
             if (d.getType() == type) {
-                if (addr != null && !addr.isEmpty() && addr.equalsIgnoreCase(d.getAddress())) {
-                    return d;
-                }
+                if (addr != null && !addr.isEmpty() && addr.equalsIgnoreCase(d.getAddress())) return d;
                 if (fallback == null) fallback = d;
             }
         }
@@ -1588,12 +2056,8 @@ public final class AudioRouterDaemon {
     private static Object buildAudioDeviceAttributes(AudioDeviceInfo info) {
         try {
             Class<?> cls = Class.forName("android.media.AudioDeviceAttributes");
-            Constructor<?> c = cls.getConstructor(AudioDeviceInfo.class);
-            return c.newInstance(info);
-        } catch (Throwable t) {
-            Log.w(TAG, "buildAudioDeviceAttributes failed", t);
-            return null;
-        }
+            return cls.getConstructor(AudioDeviceInfo.class).newInstance(info);
+        } catch (Throwable ignored) { return null; }
     }
 
     @SuppressWarnings("unchecked")
@@ -1614,15 +2078,35 @@ public final class AudioRouterDaemon {
     }
 
     private static void setCommunicationDeviceSafe(AudioDeviceInfo dev) {
-        try {
-            callMethod(sAudio, "setCommunicationDevice", new Class<?>[]{AudioDeviceInfo.class}, new Object[]{dev});
-        } catch (Throwable ignored) {}
+        try { callMethod(sAudio, "setCommunicationDevice", new Class<?>[]{AudioDeviceInfo.class}, new Object[]{dev}); }
+        catch (Throwable ignored) {}
     }
 
     private static void clearCommunicationDeviceSafe() {
-        try {
-            callNoArg(sAudio, "clearCommunicationDevice");
-        } catch (Throwable ignored) {}
+        try { callNoArg(sAudio, "clearCommunicationDevice"); }
+        catch (Throwable ignored) {}
+    }
+
+    private static String cleanShortDeviceName(AudioDeviceInfo d) {
+        CharSequence pn = d.getProductName();
+        String base = (pn != null && pn.length() > 0) ? pn.toString().trim() : "";
+        switch (d.getType()) {
+            case AudioDeviceInfo.TYPE_BUILTIN_SPEAKER: return "Built-in Speaker";
+            case AudioDeviceInfo.TYPE_BUILTIN_EARPIECE: return "Earpiece";
+            case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP:
+            case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
+            case 26:
+            case 27:
+                return base.isEmpty() ? "Bluetooth Audio" : base;
+            case AudioDeviceInfo.TYPE_USB_DEVICE:
+            case AudioDeviceInfo.TYPE_USB_HEADSET:
+                return base.isEmpty() ? "USB DAC" : base;
+            case AudioDeviceInfo.TYPE_WIRED_HEADSET:
+            case AudioDeviceInfo.TYPE_WIRED_HEADPHONES:
+                return base.isEmpty() ? "Wired Headphones" : base;
+            case AudioDeviceInfo.TYPE_HDMI: return "HDMI Audio";
+            default: return base.isEmpty() ? deviceTypeLabel(d.getType()) : base;
+        }
     }
 
     private static String friendlyDeviceName(AudioDeviceInfo d) {
@@ -1648,10 +2132,8 @@ public final class AudioRouterDaemon {
             case AudioDeviceInfo.TYPE_WIRED_HEADSET:
             case AudioDeviceInfo.TYPE_WIRED_HEADPHONES:
                 return base.isEmpty() ? "Wired Audio" : base;
-            case AudioDeviceInfo.TYPE_HDMI:
-                return "HDMI / DisplayPort Audio";
-            default:
-                return base.isEmpty() ? deviceTypeLabel(d.getType()) : base;
+            case AudioDeviceInfo.TYPE_HDMI: return "HDMI / DisplayPort Audio";
+            default: return base.isEmpty() ? deviceTypeLabel(d.getType()) : base;
         }
     }
 

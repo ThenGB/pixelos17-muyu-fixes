@@ -91,10 +91,15 @@ public final class MainActivity extends Activity {
     // Daemon & live state
     private boolean mDaemonOk = false;
     private boolean mMultiAudioFocus = false;
+    private String mLowLatencyMode = "auto_game";
+    private boolean mGameModeEngaged = false;
+    private boolean mStatusBarRateNotif = true;
     private String mDynamicPolicyStatus = "Idle";
     private String mActiveStatus = "Connecting...";
     private JSONObject mConfig = new JSONObject();
+    private JSONObject mTelemetry = new JSONObject();
     private JSONArray mMixerApps = new JSONArray();
+    private JSONArray mActivePlaybackDevices = new JSONArray();
     private final List<DeviceItem> mOutputs = new ArrayList<DeviceItem>();
     private final List<DeviceItem> mInputs = new ArrayList<DeviceItem>();
     private JSONObject mBtCodecInfo = new JSONObject();
@@ -410,10 +415,109 @@ public final class MainActivity extends Activity {
         final int selType = defOut.optInt("type", 0);
         final String selAddr = defOut.optString("address", "");
 
+        // Section -1: Live Sample Rate, Bit-Perfect Status & Low-Latency Game Sync Card
+        LinearLayout telCard = makeCard(cCard);
+        telCard.addView(makeSectionHeader("Live Audio Pipeline, Bit-Perfect & Low-Latency",
+                "Real-time sample rate, Bit-Perfect capability status, and zero-quality-loss game latency optimization"));
+
+        boolean isPlaying = mTelemetry.optBoolean("isPlaying", false);
+        int srHz = mTelemetry.optInt("sampleRateHz", 48000);
+        int bits = mTelemetry.optInt("bitDepth", 24);
+        String srText = (srHz % 1000 == 0) ? (srHz / 1000) + " kHz"
+                : String.format(Locale.US, "%.1f kHz", srHz / 1000.0);
+        String pipeMode = mTelemetry.optString("pipelineMode", "Idle");
+        String actDevName = mTelemetry.optString("activeDeviceName", "Built-in Speaker");
+        int latMs = mTelemetry.optInt("latencyMs", 0);
+        boolean bpSup = mTelemetry.optBoolean("bitPerfectSupported", false);
+        boolean bpAct = mTelemetry.optBoolean("bitPerfectActive", false);
+        String bpReason = mTelemetry.optString("bitPerfectReason", "Querying hardware capability...");
+
+        // Telemetry readout banner
+        LinearLayout telBanner = new LinearLayout(this);
+        telBanner.setOrientation(LinearLayout.VERTICAL);
+        telBanner.setBackground(makeRoundedBg(cCardAlt, dp(14), bpAct ? cGood : cBorder, dp(1)));
+        telBanner.setPadding(dp(14), dp(10), dp(14), dp(10));
+
+        LinearLayout telTop = new LinearLayout(this);
+        telTop.setOrientation(LinearLayout.HORIZONTAL);
+        telTop.setGravity(Gravity.CENTER_VERTICAL);
+        String rateHeadline = isPlaying
+                ? (srText + "  •  " + bits + "-bit  •  " + actDevName)
+                : ("Idle  •  Ready on " + actDevName);
+        TextView tvRate = makeText(rateHeadline, 14f, true, isPlaying ? cAccent : cText);
+        tvRate.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        telTop.addView(tvRate);
+
+        String bpBadgeText = bpAct ? "Bit-Perfect Active ✓" : (bpSup ? "Bit-Perfect Ready" : "Bit-Perfect N/A");
+        int bpBadgeBg = bpAct ? cGood : (bpSup ? cAccentSoft : cCard);
+        int bpBadgeFg = bpAct ? Color.BLACK : (bpSup ? cText : cWarn);
+        telTop.addView(makeChip(bpBadgeText, bpBadgeBg, bpBadgeFg));
+        telBanner.addView(telTop);
+
+        String detailStr = "Pipeline: " + pipeMode
+                + (latMs > 0 ? ("  •  Latency: ~" + latMs + " ms") : "")
+                + (mGameModeEngaged ? "  •  Game LL Active ✓" : "");
+        TextView tvPipe = makeText(detailStr, 12f, false, cText);
+        tvPipe.setPadding(0, dp(4), 0, dp(2));
+        telBanner.addView(tvPipe);
+        telBanner.addView(makeText("Bit-Perfect Status: " + bpReason, 11.5f, false, cTextSub));
+        telCard.addView(telBanner);
+
+        // Status Bar Sample Rate Notification switch
+        final Switch swRateNotif = new Switch(this);
+        swRateNotif.setChecked(mStatusBarRateNotif);
+        swRateNotif.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton b, boolean checked) {
+                mStatusBarRateNotif = checked;
+                syncTelemetryService(checked);
+                try {
+                    JSONObject req = new JSONObject();
+                    req.put("enabled", checked);
+                    postDaemon("/set_statusbar_notif", req,
+                            checked ? "Status bar sample-rate monitor enabled" : "Status bar monitor disabled");
+                } catch (Throwable ignored) {}
+            }
+        });
+        telCard.addView(makeSwitchRow("Status Bar Sample Rate & Bit-Perfect Indicator",
+                "Shows live kHz badge (44.1 / 48 / 96 / 192) & Bit-Perfect status in status bar while playing",
+                swRateNotif));
+
+        // Low-Latency Game & Audio Sync Mode Selector
+        final String[] llLabels = new String[]{
+                "Auto Game Sync (Recommended — Zero Quality Loss)",
+                "Always Low-Latency (Media & Games)",
+                "Off (Stock Buffering)"
+        };
+        final String[] llVals = new String[]{"auto_game", "always", "off"};
+        int llIdx = 0;
+        for (int i = 0; i < llVals.length; i++) if (llVals[i].equals(mLowLatencyMode)) llIdx = i;
+        final Spinner spLowLat = makeStyledSpinner(llLabels, llIdx);
+        spLowLat.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            private boolean initDone = false;
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (!initDone) { initDone = true; return; }
+                String picked = llVals[position];
+                if (!picked.equals(mLowLatencyMode)) {
+                    mLowLatencyMode = picked;
+                    try {
+                        JSONObject req = new JSONObject();
+                        req.put("mode", picked);
+                        postDaemon("/set_low_latency_mode", req, "Low-Latency Sync: " + llLabels[position]);
+                    } catch (Throwable ignored) {}
+                }
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent) {}
+        });
+        telCard.addView(makeLabeledRow("Low-Latency Sync", spLowLat));
+        mContentHost.addView(telCard);
+
         // Section 0: Multi Audio Focus & Live Windows-Style Volume Mixer
         LinearLayout mixerCard = makeCard(cCard);
-        mixerCard.addView(makeSectionHeader("Multi-Audio & Live App Volume Mixer",
-                "Play multiple apps simultaneously, control each app's volume, and route each app to its own speaker/Bluetooth/USB device"));
+        addMarginTop(mixerCard, dp(12));
+        mixerCard.addView(makeSectionHeader("Multi-Audio & Live Now-Playing Mixer",
+                "Play multiple apps simultaneously, control each playing app's volume, and route apps to separate devices"));
 
         final Switch swMultiFocus = new Switch(this);
         swMultiFocus.setChecked(mMultiAudioFocus);
@@ -433,9 +537,20 @@ public final class MainActivity extends Activity {
                 "Synced with Android Settings → Sound • Allows 2+ apps to play together without pausing",
                 swMultiFocus));
 
-        // Live Per-App Volume & Quick Output Device rows
+        // If 2+ devices are actively playing simultaneously, show separate per-device volume controls!
+        if (mActivePlaybackDevices != null && mActivePlaybackDevices.length() >= 2) {
+            TextView tvDevHdr = makeText("SIMULTANEOUS ACTIVE OUTPUT DEVICES (" + mActivePlaybackDevices.length() + ")", 10.5f, true, cGood);
+            tvDevHdr.setPadding(0, dp(10), 0, dp(4));
+            mixerCard.addView(tvDevHdr);
+            for (int i = 0; i < mActivePlaybackDevices.length(); i++) {
+                JSONObject devObj = mActivePlaybackDevices.optJSONObject(i);
+                if (devObj != null) mixerCard.addView(buildActiveDeviceVolRow(devObj));
+            }
+        }
+
+        // Live Per-App Volume & Quick Output Device rows (STRICT: playing apps ONLY!)
         if (mMixerApps != null && mMixerApps.length() > 0) {
-            TextView tvActiveHdr = makeText("ACTIVE & CONFIGURED APPS  •  " + mDynamicPolicyStatus, 10.5f, true, cAccent);
+            TextView tvActiveHdr = makeText("NOW PLAYING APPS (" + mMixerApps.length() + ")  •  " + mDynamicPolicyStatus, 10.5f, true, cAccent);
             tvActiveHdr.setPadding(0, dp(10), 0, dp(4));
             mixerCard.addView(tvActiveHdr);
 
@@ -446,7 +561,7 @@ public final class MainActivity extends Activity {
                 }
             }
         } else {
-            TextView tvEmpty = makeText("No apps currently playing audio. Start playing music/video or configure apps in Per-App Profiles.",
+            TextView tvEmpty = makeText("No apps actively playing audio right now.\nLive per-app volume sliders appear automatically as soon as playback starts.",
                     12f, false, cTextSub);
             tvEmpty.setPadding(0, dp(8), 0, dp(2));
             mixerCard.addView(tvEmpty);
@@ -490,6 +605,7 @@ public final class MainActivity extends Activity {
         final String[] codecLabels = new String[]{
                 "Auto (Device Default)",
                 "aptX Lossless (44.1 kHz / 24-bit)",
+                "aptX Adaptive Low-Latency (48 kHz / 24-bit)",
                 "aptX Adaptive (96 kHz / 24-bit)",
                 "aptX Adaptive (48 kHz / 24-bit)",
                 "LDAC",
@@ -499,7 +615,7 @@ public final class MainActivity extends Activity {
                 "AAC",
                 "SBC"
         };
-        final int[] codecVals = new int[]{-1, 100, 101, 8, 4, 7, 3, 2, 1, 0};
+        final int[] codecVals = new int[]{-1, 100, 102, 101, 8, 4, 7, 3, 2, 1, 0};
 
         final String[] srLabels = new String[]{"Auto", "44.1 kHz", "48 kHz", "88.2 kHz", "96 kHz", "192 kHz"};
         final int[] srVals = new int[]{0, 44100, 48000, 88200, 96000, 192000};
@@ -560,6 +676,77 @@ public final class MainActivity extends Activity {
         btnRow.addView(btnTestSpk);
         fmtCard.addView(btnRow);
         mContentHost.addView(fmtCard);
+    }
+
+    private View buildActiveDeviceVolRow(JSONObject devObj) {
+        final String devKey = devObj.optString("deviceKey", "");
+        final boolean isPrimary = devObj.optBoolean("isPrimary", false);
+        String name = devObj.optString("name", "Audio Device");
+        final int[] vol = new int[]{devObj.optInt("volumePct", 100)};
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(makeRoundedBg(cCardAlt, dp(14), isPrimary ? cAccent : cGood, dp(1)));
+        box.setPadding(dp(12), dp(8), dp(12), dp(8));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(6), 0, 0);
+        box.setLayoutParams(lp);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView tvN = makeText(name + (isPrimary ? "  (Primary • Keyboard)" : "  (Secondary • Touch)"),
+                13f, true, isPrimary ? cAccent : cGood);
+        tvN.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final TextView tvPct = makeText(vol[0] + "%", 12.5f, true, cText);
+        top.addView(tvN);
+        top.addView(tvPct);
+        box.addView(top);
+
+        SeekBar sb = new SeekBar(this);
+        sb.setMax(100);
+        sb.setProgress(vol[0]);
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, final int progress, boolean fromUser) {
+                if (!fromUser) return;
+                vol[0] = progress;
+                tvPct.setText(progress + "%");
+                if (isPrimary && mAudio != null) {
+                    int max = Math.max(1, mAudio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+                    mAudio.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(progress * max / 100f), 0);
+                } else {
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                JSONObject req = new JSONObject();
+                                req.put("deviceKey", devKey);
+                                req.put("volumePct", progress);
+                                req.put("muted", progress == 0);
+                                httpJson("POST", "/set_device_volume", req);
+                            } catch (Throwable ignored) {}
+                        }
+                    }).start();
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+        });
+        box.addView(sb);
+        return box;
+    }
+
+    private void syncTelemetryService(boolean enabled) {
+        try {
+            Intent svc = new Intent(this, AudioTelemetryService.class);
+            if (enabled) {
+                startForegroundService(svc);
+            } else {
+                svc.setAction("STOP");
+                startService(svc);
+            }
+        } catch (Throwable ignored) {}
     }
 
     private View buildLiveMixerAppRow(JSONObject appObj) {
@@ -1569,12 +1756,23 @@ public final class MainActivity extends Activity {
                         mDaemonOk = true;
                         mActiveStatus = res.optString("activeStatus", "Default Profile");
                         mMultiAudioFocus = res.optBoolean("multiAudioFocus", false);
+                        mLowLatencyMode = res.optString("lowLatencyMode", "auto_game");
+                        mGameModeEngaged = res.optBoolean("gameModeEngaged", false);
+                        mStatusBarRateNotif = res.optBoolean("statusBarRateNotif", true);
                         mDynamicPolicyStatus = res.optString("dynamicPolicyStatus", "Idle");
                         mConfig = res.optJSONObject("config") != null ? res.optJSONObject("config") : new JSONObject();
+                        mTelemetry = res.optJSONObject("telemetry") != null ? res.optJSONObject("telemetry") : new JSONObject();
                         mMixerApps = res.optJSONArray("apps") != null ? res.optJSONArray("apps") : new JSONArray();
+                        mActivePlaybackDevices = res.optJSONArray("activePlaybackDevices") != null
+                                ? res.optJSONArray("activePlaybackDevices") : new JSONArray();
                         mBtCodecInfo = res.optJSONObject("btCodecInfo") != null ? res.optJSONObject("btCodecInfo") : new JSONObject();
                         parseDevices(res.optJSONArray("outputs"), mOutputs);
                         parseDevices(res.optJSONArray("inputs"), mInputs);
+                        if (mStatusBarRateNotif) {
+                            mMain.post(new Runnable() {
+                                @Override public void run() { syncTelemetryService(true); }
+                            });
+                        }
                     } else {
                         mDaemonOk = false;
                         populateLocalDevicesFallback();

@@ -480,9 +480,27 @@ public final class MainActivity extends Activity {
                 } catch (Throwable ignored) {}
             }
         });
-        telCard.addView(makeSwitchRow("Status Bar Sample Rate & Bit-Perfect Indicator",
-                "Shows live kHz badge (44.1 / 48 / 96 / 192) & Bit-Perfect status in status bar while playing",
+        telCard.addView(makeSwitchRow("Status Bar Sample Rate Icon",
+                "Shows live monochrome kHz notification badge (44.1 / 48 / 96 / 192) while playing",
                 swRateNotif));
+
+        boolean sbOn = mTelemetry.optBoolean("sidebarEnabled", true);
+        final Switch swSidebar = new Switch(this);
+        swSidebar.setChecked(sbOn);
+        swSidebar.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton b, boolean checked) {
+                try {
+                    JSONObject req = new JSONObject();
+                    req.put("enabled", checked);
+                    postDaemon("/set_sidebar_enabled", req,
+                            checked ? "Side Audio Monitor handle shown" : "Side Audio Monitor handle hidden");
+                } catch (Throwable ignored) {}
+            }
+        });
+        telCard.addView(makeSwitchRow("Side Audio Monitor Sidebar",
+                "Shows collapsible edge button & full-detail side telemetry panel (Codec, Rate, Bit-Perfect, Game LL)",
+                swSidebar));
 
         // Low-Latency Game & Audio Sync Mode Selector
         final String[] llLabels = new String[]{

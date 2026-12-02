@@ -1,7 +1,7 @@
 #!/system/bin/sh
 ui_print "============================================================"
-ui_print " Audio Router, Per-App Volume & Low-Latency Sync v2.1.1"
-ui_print " Multi-Audio • Live Sample Rate/Codec • Game LL • Settings"
+ui_print " Audio Router, Per-App Volume & BT Game LL Sync v2.2.0"
+ui_print " Multi-Audio • BT Game LL • Live Codec/BP • Settings Sound"
 ui_print "============================================================"
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644

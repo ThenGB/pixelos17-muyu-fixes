@@ -43,11 +43,13 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -112,6 +114,12 @@ public final class AudioRouterDaemon {
     private static volatile boolean sGameModeEngaged = false;
     private static volatile String sActiveGamePkg = "";
     private static volatile boolean sSwitchedAptxForGame = false;
+    private static volatile long sLastGameMgrProbeMs = 0L;
+    private static final Set<String> sGameManagerPkgs = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private static volatile long sLastFocusProbeMs = 0L;
+    private static volatile String sCachedFocusPkg = "";
+    private static final AtomicBoolean sFastKeeperRun = new AtomicBoolean(false);
+    private static volatile Thread sFastKeeperThread = null;
 
     // Live AudioFlinger & Bluetooth codec telemetry cache
     private static volatile long sLastTelemetryProbeMs = 0L;
@@ -415,6 +423,13 @@ public final class AudioRouterDaemon {
     }
 
     private static String findForegroundGamePkg(PackageManager pm) {
+        refreshGameManagerListIfNeeded();
+        // 1. Check current focused window package (catches Unity/rhythm games like BanG Dream! Our Notes immediately!)
+        String focusPkg = probeCurrentFocusedPkg();
+        if (!focusPkg.isEmpty() && isPackageGame(pm, focusPkg)) {
+            return focusPkg;
+        }
+        // 2. Fallback: ActivityManager foreground processes
         try {
             android.app.ActivityManager am = (android.app.ActivityManager) sCtx.getSystemService(Context.ACTIVITY_SERVICE);
             if (am == null) return "";
@@ -432,7 +447,66 @@ public final class AudioRouterDaemon {
         return "";
     }
 
+    private static void refreshGameManagerListIfNeeded() {
+        long now = System.currentTimeMillis();
+        if ((now - sLastGameMgrProbeMs) < 15000L && !sGameManagerPkgs.isEmpty()) return;
+        sLastGameMgrProbeMs = now;
+        try {
+            Process proc = new ProcessBuilder("dumpsys", "game").redirectErrorStream(true).start();
+            BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
+            Pattern p1 = Pattern.compile("package\\s+([a-zA-Z0-9_.]+)");
+            Pattern p2 = Pattern.compile("\\[Name:([a-zA-Z0-9_.]+)");
+            String line;
+            while ((line = br.readLine()) != null) {
+                Matcher m1 = p1.matcher(line);
+                if (m1.find()) sGameManagerPkgs.add(m1.group(1));
+                Matcher m2 = p2.matcher(line);
+                if (m2.find()) sGameManagerPkgs.add(m2.group(1));
+            }
+            br.close();
+            try { proc.waitFor(); } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
+    }
+
+    private static String probeCurrentFocusedPkg() {
+        long now = System.currentTimeMillis();
+        if ((now - sLastFocusProbeMs) < 1500L) return sCachedFocusPkg;
+        sLastFocusProbeMs = now;
+        try {
+            Process proc = new ProcessBuilder("sh", "-c", "dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4")
+                    .redirectErrorStream(true).start();
+            BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
+            Pattern p = Pattern.compile("([a-zA-Z0-9_]+\\.[a-zA-Z0-9_.]+)/");
+            String line;
+            String found = "";
+            while ((line = br.readLine()) != null) {
+                Matcher m = p.matcher(line);
+                if (m.find()) {
+                    String cand = m.group(1);
+                    if (!"com.android.systemui".equals(cand) && !"android".equals(cand)) {
+                        found = cand;
+                        break;
+                    }
+                }
+            }
+            br.close();
+            try { proc.waitFor(); } catch (Throwable ignored) {}
+            sCachedFocusPkg = found;
+        } catch (Throwable ignored) {}
+        return sCachedFocusPkg;
+    }
+
     private static boolean isPackageGame(PackageManager pm, String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        if (sGameManagerPkgs.contains(pkg)) return true;
+        String low = pkg.toLowerCase(Locale.US);
+        if (low.contains("sirius") || low.contains("bangdream") || low.contains("sekai")
+                || low.contains("arcaea") || low.contains("phigros") || low.contains("sonolus")
+                || low.contains("cytus") || low.contains("deemo") || low.contains("rotaeno")
+                || low.contains("kalpa") || low.contains("hololive.dreams") || low.contains("rhythm")
+                || low.contains("perfectpiano") || low.startsWith("game.")) {
+            return true;
+        }
         try {
             ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
             if (ai == null) return false;
@@ -446,10 +520,16 @@ public final class AudioRouterDaemon {
         try {
             // 1. Qualcomm audio.primary.pineapple.so PAL Game Low-Latency parameter
             if (sAudio != null) {
-                sAudio.setParameters(enable ? "game_mode=true" : "game_mode=false");
+                sAudio.setParameters(enable
+                        ? "game_mode=true;bt_a2dp_low_latency=true"
+                        : "game_mode=false;bt_a2dp_low_latency=false");
             }
 
-            // 2. Android 17 BluetoothDevice.setLowLatencyAudioAllowed + BluetoothA2dp dynamic buffer + aptX Adaptive LL
+            // 2. Keep a silent 0-gain PERFORMANCE_MODE_LOW_LATENCY USAGE_GAME AudioTrack alive ONLY during
+            //    active game / Always-LL so AudioFlinger keeps AudioOut_D (FAST) + astream_set_latency_mode(LOW_LATENCY) engaged!
+            setFastLowLatencyKeeper(enable);
+
+            // 3. Bluetooth proxy (fallback if available; primary BLUETOOTH_PRIVILEGED A2DP switch also runs in SystemUI bridge!)
             if (sA2dpProxy != null) {
                 List<BluetoothDevice> devs = sA2dpProxy.getConnectedDevices();
                 if (devs != null) {
@@ -520,6 +600,66 @@ public final class AudioRouterDaemon {
             Log.i(TAG, "Low-Latency Game Sync -> " + (enable ? "ENGAGED (" + sActiveGamePkg + ")" : "NORMAL"));
         } catch (Throwable t) {
             Log.w(TAG, "applyLowLatencyState warning", t);
+        }
+    }
+
+    private static synchronized void setFastLowLatencyKeeper(boolean enable) {
+        if (enable) {
+            if (sFastKeeperRun.compareAndSet(false, true)) {
+                Thread t = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        android.media.AudioTrack track = null;
+                        try {
+                            int sr = 48000;
+                            int minBuf = android.media.AudioTrack.getMinBufferSize(
+                                    sr, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+                            if (minBuf <= 0) minBuf = 3840;
+                            track = new android.media.AudioTrack.Builder()
+                                    .setAudioAttributes(new android.media.AudioAttributes.Builder()
+                                            .setUsage(android.media.AudioAttributes.USAGE_GAME)
+                                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                            .build())
+                                    .setAudioFormat(new AudioFormat.Builder()
+                                            .setSampleRate(sr)
+                                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                                            .build())
+                                    .setPerformanceMode(android.media.AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                                    .setBufferSizeInBytes(minBuf)
+                                    .setTransferMode(android.media.AudioTrack.MODE_STREAM)
+                                    .build();
+                            track.setVolume(0.0f);
+                            track.play();
+                            short[] silent = new short[960 * 2]; // 20ms zero PCM
+                            Log.i(TAG, "FastMixer + BT LOW_LATENCY keeper started (minBuf=" + minBuf + ")");
+                            while (sFastKeeperRun.get()) {
+                                int w = track.write(silent, 0, silent.length);
+                                if (w < 0) Thread.sleep(50);
+                            }
+                        } catch (Throwable ex) {
+                            Log.w(TAG, "FastLowLatencyKeeper stopped: " + ex.getMessage());
+                        } finally {
+                            if (track != null) {
+                                try { track.stop(); } catch (Throwable ignored) {}
+                                try { track.release(); } catch (Throwable ignored) {}
+                            }
+                            sFastKeeperRun.set(false);
+                            Log.i(TAG, "FastMixer + BT LOW_LATENCY keeper released");
+                        }
+                    }
+                }, "MuyuFastLLKeeper");
+                t.setDaemon(true);
+                t.start();
+                sFastKeeperThread = t;
+            }
+        } else {
+            sFastKeeperRun.set(false);
+            Thread t = sFastKeeperThread;
+            if (t != null) {
+                t.interrupt();
+                sFastKeeperThread = null;
+            }
         }
     }
 
@@ -1031,8 +1171,10 @@ public final class AudioRouterDaemon {
             t.put("latencyMs", sCachedLatencyMs);
             t.put("lowLatencyMode", getLowLatencyMode());
             t.put("gameModeEngaged", sGameModeEngaged);
+            t.put("requestBtLowLatency", sGameModeEngaged);
             t.put("activeGamePkg", sActiveGamePkg);
             t.put("statusBarRateNotif", sConfig.optBoolean("statusBarRateNotif", true));
+            t.put("sidebarEnabled", sConfig.optBoolean("sidebarEnabled", true));
         } catch (Throwable ignored) {}
         return t;
     }
@@ -1751,6 +1893,15 @@ public final class AudioRouterDaemon {
                 }
                 out.put("ok", true);
                 out.put("statusBarRateNotif", enabled);
+            } else if ("/set_sidebar_enabled".equals(path) && "POST".equals(method)) {
+                JSONObject req = new JSONObject(body);
+                boolean enabled = req.optBoolean("enabled", true);
+                synchronized (AudioRouterDaemon.class) {
+                    sConfig.put("sidebarEnabled", enabled);
+                    saveConfigLocked();
+                }
+                out.put("ok", true);
+                out.put("sidebarEnabled", enabled);
             } else if ("/set_device_volume".equals(path) && "POST".equals(method)) {
                 JSONObject req = new JSONObject(body);
                 String devKey = req.optString("deviceKey", "");
@@ -2084,12 +2235,13 @@ public final class AudioRouterDaemon {
                 int ct = extractIntRegex(lastCodecLine, "mCodecType:(\\d+)", -1);
                 int sr = extractIntRegex(lastCodecLine, "mSampleRate:0x[0-9a-fA-F]+\\((\\d+)\\)", 48000);
                 int bps = extractIntRegex(lastCodecLine, "mBitsPerSample:0x[0-9a-fA-F]+\\((\\d+)\\)", 16);
+                long spec1 = extractLongRegex(lastCodecLine, "mCodecSpecific1:(\\d+)", 0L);
                 long spec3 = extractLongRegex(lastCodecLine, "mCodecSpecific3:(\\d+)", 0L);
                 long spec4 = extractLongRegex(lastCodecLine, "mCodecSpecific4:(\\d+)", 0L);
                 String rawName = extractStrRegex(lastCodecLine, "codecName:([^,}]+)", codecTypeName(ct));
 
-                boolean isLossless = (ct == CODEC_APTX_ADAPTIVE && (spec3 & 0x3000L) == 0x2000L && sr == 44100);
-                boolean isLL = (ct == CODEC_APTX_ADAPTIVE && ((spec4 & APTX_MODE_LOW_LATENCY) != 0 || sSwitchedAptxForGame));
+                boolean isLossless = (ct == CODEC_APTX_ADAPTIVE && (spec3 & 0x3000L) == 0x2000L && sr == 44100 && spec1 != APTX_MODE_LOW_LATENCY);
+                boolean isLL = (ct == CODEC_APTX_ADAPTIVE && (spec1 == APTX_MODE_LOW_LATENCY || (spec4 & APTX_MODE_LOW_LATENCY) != 0 || sGameModeEngaged));
                 String displayName = isLossless ? "aptX Lossless"
                         : (isLL ? "aptX Adaptive LL"
                         : (rawName != null && !rawName.isEmpty() ? rawName : codecTypeName(ct)));
@@ -2102,7 +2254,7 @@ public final class AudioRouterDaemon {
                 res.put("bitDepth", bps);
                 if (delayTenthMs > 0) {
                     res.put("sinkDelayMs", delayTenthMs / 10);
-                    if (sCachedLatencyMs <= 0) sCachedLatencyMs = delayTenthMs / 10;
+                    sCachedLatencyMs = delayTenthMs / 10;
                 }
             }
         } catch (Throwable ignored) {}

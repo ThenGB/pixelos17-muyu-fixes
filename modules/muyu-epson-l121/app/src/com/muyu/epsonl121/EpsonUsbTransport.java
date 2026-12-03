@@ -1,8 +1,10 @@
 package com.muyu.epsonl121;
 
 import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.hardware.usb.UsbConstants;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbDeviceConnection;
@@ -15,11 +17,14 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Direct USB OTG Printer Class (0x07) & Seiko Epson (VID 0x04B8) Bulk Transport.
- * Handles IEEE-1284 Device ID, Port Status, Soft Reset, and chunked ESC/P2 + D4 streaming.
+ * Handles IEEE-1284 Device ID, Port Status, Soft Reset, permission handoff, and chunked ESC/P2 streaming.
  */
 public final class EpsonUsbTransport {
     private static final String TAG = "MuyuEpsonUSB";
@@ -27,6 +32,13 @@ public final class EpsonUsbTransport {
     public static final int VID_EPSON = 0x04B8;
     public static final int PID_L120_L121 = 0x005E;
     public static final String ACTION_USB_PERMISSION = "com.muyu.epsonl121.USB_PERMISSION";
+
+    // Guards against discovery probes stealing the USB interface from an active print/maintenance session
+    private static final AtomicInteger sActiveSessions = new AtomicInteger(0);
+
+    public static boolean isSessionActive() {
+        return sActiveSessions.get() > 0;
+    }
 
     public static final class PrinterUsbInfo {
         public UsbDevice device;
@@ -43,6 +55,18 @@ public final class EpsonUsbTransport {
         public boolean noError;
         public String remoteStatusRaw;
         public String statusSummary;
+    }
+
+    public static void registerUsbReceiverCompat(Context ctx, BroadcastReceiver receiver, IntentFilter filter) {
+        if (ctx == null || receiver == null || filter == null) return;
+        try {
+            // RECEIVER_EXPORTED (2) ensures PendingIntent broadcasts from UsbManager (system_server) are delivered on Android 14+
+            java.lang.reflect.Method m = Context.class.getMethod("registerReceiver",
+                    BroadcastReceiver.class, IntentFilter.class, int.class);
+            m.invoke(ctx, receiver, filter, 2 /* Context.RECEIVER_EXPORTED */);
+        } catch (Throwable ignored) {
+            ctx.registerReceiver(receiver, filter);
+        }
     }
 
     public static UsbDevice findEpsonPrinter(Context ctx) {
@@ -133,6 +157,14 @@ public final class EpsonUsbTransport {
             return info;
         }
 
+        // CRITICAL: Never claimInterface(force=true) while an active print/maintenance session owns the printer!
+        if (isSessionActive()) {
+            info.selectedOnline = true;
+            info.noError = true;
+            info.statusSummary = "Printing / Active USB Session...";
+            return info;
+        }
+
         UsbDeviceConnection conn = null;
         UsbInterface iface = findPrinterInterface(dev);
         try {
@@ -142,7 +174,9 @@ public final class EpsonUsbTransport {
                 return info;
             }
             if (!conn.claimInterface(iface, true)) {
-                info.statusSummary = "USB Connected — Interface busy";
+                info.selectedOnline = true;
+                info.noError = true;
+                info.statusSummary = "USB Connected — Printer Busy";
                 return info;
             }
 
@@ -224,6 +258,7 @@ public final class EpsonUsbTransport {
         private final UsbInterface mIface;
         private final UsbEndpoint mEpOut;
         private final UsbEndpoint mEpIn;
+        private final AtomicBoolean mClosed = new AtomicBoolean(false);
         private long mBytesSent = 0L;
 
         private Session(UsbDeviceConnection conn, UsbInterface iface, UsbEndpoint epOut, UsbEndpoint epIn) {
@@ -231,6 +266,7 @@ public final class EpsonUsbTransport {
             mIface = iface;
             mEpOut = epOut;
             mEpIn = epIn;
+            sActiveSessions.incrementAndGet();
         }
 
         public void write(byte[] data, int offset, int len, AtomicBoolean cancelled) throws IOException {
@@ -249,11 +285,16 @@ public final class EpsonUsbTransport {
                     slice = new byte[chunk];
                     System.arraycopy(data, pos, slice, 0, chunk);
                 }
-                int written = mConn.bulkTransfer(mEpOut, slice, chunk, 12000);
+                int written = mConn.bulkTransfer(mEpOut, slice, chunk, 15000);
                 if (written < 0) {
-                    // One retry after brief pause (printer buffer momentarily full)
-                    try { Thread.sleep(150); } catch (InterruptedException ignored) {}
-                    written = mConn.bulkTransfer(mEpOut, slice, chunk, 20000);
+                    // Retry after brief pause (printer head/buffer momentarily full during slow high-DPI pass)
+                    for (int retry = 0; retry < 3 && written < 0; retry++) {
+                        if (cancelled != null && cancelled.get()) {
+                            throw new IOException("Print job cancelled by user");
+                        }
+                        try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+                        written = mConn.bulkTransfer(mEpOut, slice, chunk, 20000);
+                    }
                 }
                 if (written <= 0) {
                     throw new IOException("USB bulk write failed/timed out at byte " + mBytesSent);
@@ -290,20 +331,70 @@ public final class EpsonUsbTransport {
 
         @Override
         public void close() {
-            try { mConn.releaseInterface(mIface); } catch (Throwable ignored) {}
-            try { mConn.close(); } catch (Throwable ignored) {}
+            if (mClosed.compareAndSet(false, true)) {
+                try { mConn.releaseInterface(mIface); } catch (Throwable ignored) {}
+                try { mConn.close(); } catch (Throwable ignored) {}
+                sActiveSessions.decrementAndGet();
+            }
         }
     }
 
     public static Session openSession(Context ctx) throws IOException {
+        return openSessionWaitingForPermission(ctx, null, null, 0);
+    }
+
+    public static Session openSessionWaitingForPermission(Context ctx, AtomicBoolean cancelled,
+                                                          Runnable onWaitingPermission,
+                                                          int maxWaitSeconds) throws IOException {
         UsbManager um = (UsbManager) ctx.getSystemService(Context.USB_SERVICE);
         UsbDevice dev = findEpsonPrinter(ctx);
         if (um == null || dev == null) {
             throw new IOException("Epson L120/L121 USB printer not connected");
         }
         if (!um.hasPermission(dev)) {
-            requestPermission(ctx, dev);
-            throw new IOException("USB permission required — tap Allow on the USB prompt");
+            if (maxWaitSeconds <= 0) {
+                requestPermission(ctx, dev);
+                throw new IOException("USB permission required — tap Allow on the USB prompt");
+            }
+            if (onWaitingPermission != null) {
+                try { onWaitingPermission.run(); } catch (Throwable ignored) {}
+            }
+            final CountDownLatch latch = new CountDownLatch(1);
+            final AtomicBoolean grantedFlag = new AtomicBoolean(false);
+            BroadcastReceiver permReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, Intent intent) {
+                    if (intent != null && ACTION_USB_PERMISSION.equals(intent.getAction())) {
+                        grantedFlag.set(intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false));
+                        latch.countDown();
+                    }
+                }
+            };
+            IntentFilter f = new IntentFilter(ACTION_USB_PERMISSION);
+            registerUsbReceiverCompat(ctx, permReceiver, f);
+            try {
+                requestPermission(ctx, dev);
+                long deadline = System.currentTimeMillis() + (maxWaitSeconds * 1000L);
+                while (System.currentTimeMillis() < deadline) {
+                    if (cancelled != null && cancelled.get()) {
+                        throw new IOException("Cancelled while waiting for USB permission");
+                    }
+                    if (um.hasPermission(dev)) {
+                        grantedFlag.set(true);
+                        break;
+                    }
+                    try {
+                        if (latch.await(400, TimeUnit.MILLISECONDS)) {
+                            break;
+                        }
+                    } catch (InterruptedException ignored) {}
+                }
+            } finally {
+                try { ctx.unregisterReceiver(permReceiver); } catch (Throwable ignored) {}
+            }
+            if (!um.hasPermission(dev)) {
+                throw new IOException("USB permission required — tap Allow on the USB prompt");
+            }
         }
         UsbInterface iface = findPrinterInterface(dev);
         if (iface == null) {

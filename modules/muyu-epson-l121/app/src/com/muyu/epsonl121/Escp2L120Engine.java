@@ -1,13 +1,18 @@
 package com.muyu.epsonl121;
 
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Rect;
+import android.graphics.pdf.PdfRenderer;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Hardware-exact Epson L120 / L121 ESC/P2 Raster Engine.
+ * Hardware-exact, Streaming Ring-Buffer Epson L120 / L121 ESC/P2 Raster Engine.
  * Ported directly from upstream Gutenprint model_80.xml + inks/c82.xml + media/c82.xml + escp2-driver.c.
  *
  * Key verified L120/L121 hardware parameters:
@@ -15,8 +20,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *  - Physical channels: Black (0x00, offset 0), Cyan (0x02, offset 0),
  *                       Magenta (0x01, offset 120 @ 360dpi), Yellow (0x04, offset 240 @ 360dpi)
  *  - Nozzles: 59 color (CMY), 180 black (K), NozzleSeparation=2 (180 dpi physical pitch)
+ *  - Initial vertical offset: -240 @ 360dpi (exact model_80.xml)
  *  - Resolutions: 360x180 (Draft), 360x360 (Std), 720x360 (High), 720x720 (Photo), 1440x720 (Best)
  *  - Variable drop size codes: 16 (360/720x360), 17 (720x720), 18 (1440x720)
+ *  - Streaming ring buffer keeps raster RAM under ~9 MB even at 1440x720 Best Photo!
  */
 public final class Escp2L120Engine {
 
@@ -38,6 +45,7 @@ public final class Escp2L120Engine {
     private static final int NOZZLES_COLOR = 59;
     private static final int NOZZLES_BLACK_MONO = 180;
     private static final int EXTRA_BOTTOM_PTS = 24;
+    private static final int INITIAL_VERTICAL_OFFSET_360 = -240; // exact model_80.xml
 
     // Exact model_80.xml verticalBorderlessSequence
     private static final byte[] BORDERLESS_SEQ = new byte[]{
@@ -91,45 +99,136 @@ public final class Escp2L120Engine {
     }
 
     /**
-     * Encodes and streams a single ARGB Bitmap page into hardware-exact Epson L120/L121 ESC/P2 raster.
+     * Renders a PdfRenderer.Page at crisp, OOM-safe square DPI preserving its native aspect ratio.
+     * Landscape PDF pages are kept landscape in the returned Bitmap (and auto-rotated 90° CW during
+     * streaming scanline halftoning by printPage) so ZERO extra rotation bitmap memory is allocated!
+     */
+    public static Bitmap renderPdfPageSafe(PdfRenderer.Page page, int physWMils, int physHMils,
+                                           DriverPrefs prefs) throws IOException {
+        int pdfW = Math.max(1, page.getWidth());
+        int pdfH = Math.max(1, page.getHeight());
+        boolean pdfLandscape = (pdfW > pdfH);
+
+        int pwMils = Math.min(physWMils, physHMils);
+        int phMils = Math.max(physWMils, physHMils);
+        int marginPts = prefs.borderless ? 0 : 9;
+        float printWIn = Math.max(1f, ((pwMils * 72f / 1000f) - 2f * marginPts) / 72f);
+        float printHIn = Math.max(1f, ((phMils * 72f / 1000f) - 2f * marginPts) / 72f);
+
+        // Target physical dimensions in inches for the rendered PDF page (landscape fits onto rotated sheet)
+        float boxWIn = pdfLandscape ? printHIn : printWIn;
+        float boxHIn = pdfLandscape ? printWIn : printHIn;
+        float pdfAspect = (float) pdfW / (float) pdfH;
+        float boxAspect = boxWIn / boxHIn;
+        float outWIn, outHIn;
+        if (pdfAspect >= boxAspect) {
+            outWIn = boxWIn;
+            outHIn = boxWIn / pdfAspect;
+        } else {
+            outHIn = boxHIn;
+            outWIn = boxHIn * pdfAspect;
+        }
+
+        // Crisp square render DPI: 360 DPI for Draft/Std/High (~47 MB A4), 540 DPI for Photo/Best (~105 MB)
+        // with automatic fallback to 360 -> 240 DPI if memory is tight
+        int desiredDpi = (prefs.quality >= DriverPrefs.QUAL_PHOTO) ? 540 : 360;
+        int[] tryDpis = (desiredDpi > 360) ? new int[]{540, 360, 240} : new int[]{360, 240};
+
+        OutOfMemoryError lastOom = null;
+        for (int dpi : tryDpis) {
+            int bw = Math.max(8, Math.round(outWIn * dpi));
+            int bh = Math.max(8, Math.round(outHIn * dpi));
+            try {
+                Bitmap bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+                Canvas cv = new Canvas(bmp);
+                cv.drawColor(Color.WHITE);
+                page.render(bmp, new Rect(0, 0, bw, bh), null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT);
+                return bmp;
+            } catch (OutOfMemoryError oom) {
+                lastOom = oom;
+                System.gc();
+            }
+        }
+        throw new IOException("Out of memory rendering PDF page", lastOom);
+    }
+
+    /**
+     * Backward-compatible overload (auto-rotates landscape bitmaps onto portrait-fed Epson L120/L121).
      */
     public static void printPage(Bitmap srcBitmap, int pageWidthMils, int pageHeightMils,
                                  DriverPrefs prefs, OutputSink sink,
                                  AtomicBoolean cancelled, ProgressListener progress) throws IOException {
+        boolean autoRotate = (srcBitmap != null && srcBitmap.getWidth() > srcBitmap.getHeight());
+        printPage(srcBitmap, pageWidthMils, pageHeightMils, autoRotate, prefs, sink, cancelled, progress);
+    }
+
+    /**
+     * Encodes and streams a single ARGB Bitmap page into hardware-exact Epson L120/L121 ESC/P2 raster
+     * using a compact rolling ring buffer and on-the-fly scanline sampling (supports any resolution
+     * up to 1440x720 Best Photo + automatic 90° CW rotation for landscape sheets with < 9 MB RAM).
+     */
+    public static void printPage(Bitmap srcBitmap, int pageWidthMils, int pageHeightMils,
+                                 boolean rotate90CW, DriverPrefs prefs, OutputSink sink,
+                                 AtomicBoolean cancelled, ProgressListener progress) throws IOException {
         if (srcBitmap == null) throw new IOException("Null bitmap");
+
+        // Epson L120/L121 ALWAYS feeds paper portrait (narrow edge first, max 8.5 inches)
+        final int physWMils = Math.min(pageWidthMils, pageHeightMils);
+        final int physHMils = Math.max(pageWidthMils, pageHeightMils);
+
         final int hdpi = prefs.getHdpi();
         final int vdpi = prefs.getVdpi();
         final boolean mono = prefs.grayscale;
         final int numCh = mono ? 1 : 4;
         final int nozzles = mono ? NOZZLES_BLACK_MONO : NOZZLES_COLOR;
 
-        // Printable area dimensions
-        int pageWidthPts = Math.max(144, (pageWidthMils * 72) / 1000);
-        int pageHeightPts = Math.max(144, (pageHeightMils * 72) / 1000);
-        int marginPts = prefs.borderless ? 0 : 9; // exact model_80.xml margins: 9pt (~3.17mm)
-        int printableWidthPx = Math.max(8, ((pageWidthPts - 2 * marginPts) * hdpi) / 72);
-        int printableHeightPx = Math.max(8, ((pageHeightPts - 2 * marginPts) * vdpi) / 72);
+        // Printable area dimensions in points (1/72 in) and printer pixels (accounting for non-square hdpi/vdpi)
+        final int pageWidthPts = Math.max(144, (physWMils * 72) / 1000);
+        final int pageHeightPts = Math.max(144, (physHMils * 72) / 1000);
+        final int marginPts = prefs.borderless ? 0 : 9; // exact model_80.xml margins: 9pt (~3.17mm)
+        final float printWIn = Math.max(1f, (pageWidthPts - 2 * marginPts) / 72f);
+        final float printHIn = Math.max(1f, (pageHeightPts - 2 * marginPts) / 72f);
+        final int printableWidthPx = Math.max(8, Math.round(printWIn * hdpi));
+        final int printableHeightPx = Math.max(8, Math.round(printHIn * vdpi));
 
-        // Scale/prepare source bitmap into exact printable grid (keeping aspect ratio if fitToPage)
-        Bitmap work = preparePageBitmap(srcBitmap, printableWidthPx, printableHeightPx, prefs.fitToPage, prefs.mirrorImage);
-        final int imgW = work.getWidth();
-        final int imgH = work.getHeight();
-        // Pad to multiple of 8 pixels as required by ESC i (escp2-driver.c: bitwidth * ((w + 7) / 8))
-        final int paddedPixels = ((imgW + 7) / 8) * 8;
-        final int bytesPerRow = (paddedPixels / 8) * 2; // 2 bits per pixel
+        final int srcW = Math.max(1, srcBitmap.getWidth());
+        final int srcH = Math.max(1, srcBitmap.getHeight());
+        final int effSrcW = rotate90CW ? srcH : srcW;
+        final int effSrcH = rotate90CW ? srcW : srcH;
 
-        // 1. Emit Page Setup Commands (exact order from escp2-driver.c)
-        emitPageHeader(sink, pageWidthPts, pageHeightPts, marginPts, hdpi, vdpi, prefs);
-
-        // 2. Halftone entire page into compact 2-bit packed planes per channel
-        //    Memory at 360x360 A4 CMYK: ~4 * (2904/4) * 4110 = ~11.9 MB (very fast & safe on Android!)
-        //    At 720x720 A4 CMYK: ~47 MB (also comfortable on 8–12GB RAM tablet)
-        byte[][] planes = halftoneToPackedPlanes(work, imgW, imgH, bytesPerRow, numCh, prefs, cancelled);
-        if (work != srcBitmap) {
-            work.recycle();
+        // Compute undistorted physical output size in printer pixels
+        final int dstW;
+        final int dstH;
+        if (prefs.fitToPage) {
+            float srcAspect = (float) effSrcW / (float) effSrcH;
+            float paperAspect = printWIn / printHIn;
+            float outWIn, outHIn;
+            if (srcAspect >= paperAspect) {
+                outWIn = printWIn;
+                outHIn = printWIn / srcAspect;
+            } else {
+                outHIn = printHIn;
+                outWIn = printHIn * srcAspect;
+            }
+            dstW = Math.max(8, Math.min(printableWidthPx, Math.round(outWIn * hdpi)));
+            dstH = Math.max(8, Math.min(printableHeightPx, Math.round(outHIn * vdpi)));
+        } else {
+            dstW = printableWidthPx;
+            dstH = printableHeightPx;
         }
 
-        // 3. Emit Interlaced MicroWeave ESC i Bands matching L120/L121 physical nozzle pitch (180 dpi)
+        // Center content cleanly inside printable area
+        final int padLeftPx = Math.max(0, (printableWidthPx - dstW) / 2);
+        final int padTopPx = Math.max(0, (printableHeightPx - dstH) / 2);
+
+        // Pad active horizontal width to multiple of 8 pixels as required by ESC i (2bpp = 2 bytes per 8 pixels)
+        final int paddedPixels = ((dstW + 7) / 8) * 8;
+        final int bytesPerRow = (paddedPixels / 8) * 2;
+
+        // 1. Emit Page Setup Commands (exact order from escp2-driver.c + model_80.xml)
+        emitPageHeader(sink, pageWidthPts, pageHeightPts, marginPts, hdpi, vdpi, prefs);
+
+        // 2. Setup Compact Rolling Ring Buffer (keeps memory < 9 MB even at 1440x720 Best Photo!)
         //    NozzleSeparation=2 @ 360dpi => physical nozzle pitch = 1/180 inch.
         //    At vdpi=180: rowStep=1; at vdpi=360: rowStep=2; at vdpi=720: rowStep=4.
         final int rowStep = Math.max(1, vdpi / 180);
@@ -140,15 +239,40 @@ public final class Escp2L120Engine {
             if (chOffsetRows[c] > maxChOffset) maxChOffset = chOffsetRows[c];
         }
 
-        final int totalLogicalRows = imgH + maxChOffset;
         final int blockSpan = nozzles * rowStep;
-        final int leftPosUnits = (marginPts * hdpi) / 72; // horizontal units = hdpi
+        final int ringSize = maxChOffset + blockSpan + 32;
+        final byte[][] ringPlanes = new byte[numCh][ringSize * bytesPerRow];
+
+        // Floyd-Steinberg error diffusion buffers (width dstW only — ~100 KB total)
+        float[][] errCur = new float[numCh][dstW + 2];
+        float[][] errNxt = new float[numCh][dstW + 2];
+
+        // Reusable scanline pixel buffer (for direct row or rotated column read from srcBitmap)
+        final int[] srcLineBuf = new int[rotate90CW ? srcH : srcW];
+        int cachedSrcLineIdx = -1;
+
+        // Precompute color correction parameters & drop mode matching model_80.xml
+        final float brightOff = prefs.brightness / 100f;
+        final float contrastMul = 1f + (prefs.contrast / 50f);
+        final float satMul = 1f + (prefs.saturation / 50f);
+        final float cAdj = prefs.cyanAdj / 100f;
+        final float mAdj = prefs.magentaAdj / 100f;
+        final float yAdj = prefs.yellowAdj / 100f;
+        final boolean draftSingleDrop = (prefs.quality == DriverPrefs.QUAL_DRAFT);
+        final boolean threeDrops = (prefs.quality >= DriverPrefs.QUAL_BEST_PHOTO);
+        final boolean mirror = prefs.mirrorImage;
+
+        final int totalLogicalRows = dstH + maxChOffset;
+        final int leftPosUnits = ((marginPts * hdpi) / 72) + padLeftPx; // horizontal units = hdpi
 
         ByteArrayOutputStream bandOut = new ByteArrayOutputStream(65536);
         byte[] rleScratch = new byte[bytesPerRow * 2 + 64];
         byte[] zeroRow = new byte[bytesPerRow];
 
-        int lastHeadY = 0;
+        int halftonedUpTo = 0; // next image row [0..dstH) to halftone into ringPlanes
+        int lastHeadY = -padTopPx; // shifts first vertical advance down by padTopPx for vertical centering
+
+        // 3. Stream Interlaced MicroWeave ESC i Bands directly to USB!
         for (int blockBase = 0; blockBase < totalLogicalRows; blockBase += blockSpan) {
             for (int sub = 0; sub < rowStep; sub++) {
                 if (cancelled != null && cancelled.get()) {
@@ -156,6 +280,122 @@ public final class Escp2L120Engine {
                 }
                 int headY = blockBase + sub;
                 if (headY >= totalLogicalRows) break;
+
+                // Halftone any rows needed by this carriage pass on-the-fly
+                int neededRow = Math.min(dstH, headY + (nozzles - 1) * rowStep + 1);
+                while (halftonedUpTo < neededRow) {
+                    if (cancelled != null && (halftonedUpTo & 31) == 0 && cancelled.get()) {
+                        throw new IOException("Print job cancelled");
+                    }
+                    int y = halftonedUpTo;
+                    int slot = y % ringSize;
+                    int rowBase = slot * bytesPerRow;
+                    for (int c = 0; c < numCh; c++) {
+                        Arrays.fill(ringPlanes[c], rowBase, rowBase + bytesPerRow, (byte) 0);
+                        Arrays.fill(errNxt[c], 0f);
+                    }
+
+                    // Fetch corresponding scanline from srcBitmap (cached if repeated at high VDPI)
+                    int srcLineIdx = (int) (((long) y * effSrcH) / dstH);
+                    if (srcLineIdx >= effSrcH) srcLineIdx = effSrcH - 1;
+                    if (srcLineIdx != cachedSrcLineIdx) {
+                        if (rotate90CW) {
+                            // 90° CW: portrait Y maps to landscape X (column srcLineIdx)
+                            srcBitmap.getPixels(srcLineBuf, 0, 1, srcLineIdx, 0, 1, srcH);
+                        } else {
+                            srcBitmap.getPixels(srcLineBuf, 0, srcW, 0, srcLineIdx, srcW, 1);
+                        }
+                        cachedSrcLineIdx = srcLineIdx;
+                    }
+
+                    for (int x = 0; x < dstW; x++) {
+                        int effX = mirror ? (dstW - 1 - x) : x;
+                        int sx = (int) (((long) effX * effSrcW) / dstW);
+                        if (sx >= effSrcW) sx = effSrcW - 1;
+                        // For 90° CW, portrait X (0..effSrcW-1) maps to bottom..top of landscape column (srcH-1..0)
+                        int argb = rotate90CW ? srcLineBuf[srcH - 1 - sx] : srcLineBuf[sx];
+
+                        int a = (argb >>> 24) & 0xFF;
+                        float r = ((argb >>> 16) & 0xFF) / 255f;
+                        float g = ((argb >>> 8) & 0xFF) / 255f;
+                        float b = (argb & 0xFF) / 255f;
+
+                        if (a < 255) {
+                            float af = a / 255f;
+                            r = r * af + (1f - af);
+                            g = g * af + (1f - af);
+                            b = b * af + (1f - af);
+                        }
+
+                        if (prefs.brightness != 0 || prefs.contrast != 0) {
+                            r = clamp01((r - 0.5f) * contrastMul + 0.5f + brightOff);
+                            g = clamp01((g - 0.5f) * contrastMul + 0.5f + brightOff);
+                            b = clamp01((b - 0.5f) * contrastMul + 0.5f + brightOff);
+                        }
+                        if (prefs.saturation != 0 && numCh == 4) {
+                            float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+                            r = clamp01(luma + (r - luma) * satMul);
+                            g = clamp01(luma + (g - luma) * satMul);
+                            b = clamp01(luma + (b - luma) * satMul);
+                        }
+
+                        float kVal, cVal = 0f, mVal = 0f, yVal = 0f;
+                        if (numCh == 1) {
+                            float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+                            kVal = clamp01(1f - luma);
+                        } else {
+                            float rawC = 1f - r;
+                            float rawM = 1f - g;
+                            float rawY = 1f - b;
+                            float minCmy = Math.min(rawC, Math.min(rawM, rawY));
+                            kVal = minCmy * 0.85f;
+                            float rem = kVal * 0.80f;
+                            cVal = clamp01(rawC - rem + cAdj);
+                            mVal = clamp01(rawM - rem + mAdj);
+                            yVal = clamp01(rawY - rem + yAdj);
+                        }
+
+                        int byteIdx = rowBase + (x >> 2);
+                        int shift = 6 - ((x & 3) << 1);
+
+                        for (int c = 0; c < numCh; c++) {
+                            float val = (c == 0 ? kVal : (c == 1 ? cVal : (c == 2 ? mVal : yVal))) + errCur[c][x + 1];
+                            int dropCode;
+                            float outLevel;
+                            if (draftSingleDrop) {
+                                // model_80.xml 360x180sw: DropSize3 = 1.0 only
+                                if (val < 0.50f) { dropCode = 0; outLevel = 0f; }
+                                else { dropCode = 3; outLevel = 1.0f; }
+                            } else if (threeDrops) {
+                                // model_80.xml 1440x720sw: DropSize1=0.25, DropSize2=0.50, DropSize3=1.0
+                                if (val < 0.125f) { dropCode = 0; outLevel = 0f; }
+                                else if (val < 0.375f) { dropCode = 1; outLevel = 0.25f; }
+                                else if (val < 0.75f) { dropCode = 2; outLevel = 0.50f; }
+                                else { dropCode = 3; outLevel = 1.0f; }
+                            } else {
+                                // model_80.xml 360/720sw: DropSize1=0.28, DropSize3=1.0
+                                if (val < 0.14f) { dropCode = 0; outLevel = 0f; }
+                                else if (val < 0.64f) { dropCode = 1; outLevel = 0.28f; }
+                                else { dropCode = 3; outLevel = 1.0f; }
+                            }
+
+                            if (dropCode != 0) {
+                                ringPlanes[c][byteIdx] |= (byte) (dropCode << shift);
+                            }
+                            float err = val - outLevel;
+                            errCur[c][x + 2] += err * (7f / 16f);
+                            errNxt[c][x]     += err * (3f / 16f);
+                            errNxt[c][x + 1] += err * (5f / 16f);
+                            errNxt[c][x + 2] += err * (1f / 16f);
+                        }
+                    }
+
+                    // Swap error diffusion rows
+                    float[][] tmp = errCur;
+                    errCur = errNxt;
+                    errNxt = tmp;
+                    halftonedUpTo++;
+                }
 
                 // Determine active channels in this carriage pass
                 boolean anyChannelActive = false;
@@ -165,25 +405,27 @@ public final class Escp2L120Engine {
                     int firstActiveNozzle = -1;
                     int lastActiveNozzle = -1;
                     int off = chOffsetRows[c];
-                    byte[] plane = planes[c];
+                    byte[] plane = ringPlanes[c];
 
                     for (int n = 0; n < nozzles; n++) {
                         int r = headY - off + n * rowStep;
-                        if (r >= 0 && r < imgH && !isRowBlank(plane, r * bytesPerRow, bytesPerRow)) {
-                            if (firstActiveNozzle < 0) firstActiveNozzle = n;
-                            lastActiveNozzle = n;
+                        if (r >= 0 && r < dstH) {
+                            int rSlot = r % ringSize;
+                            if (!isRowBlank(plane, rSlot * bytesPerRow, bytesPerRow)) {
+                                if (firstActiveNozzle < 0) firstActiveNozzle = n;
+                                lastActiveNozzle = n;
+                            }
                         }
                     }
                     if (firstActiveNozzle < 0) continue;
 
                     if (!anyChannelActive) {
-                        // Advance vertically to headY
                         int delta = headY - lastHeadY;
                         if (delta > 0 || headY == 0) {
                             // ESC ( v 04 00 <delta32> (units = vdpi)
                             bandOut.write(0x1B); bandOut.write('('); bandOut.write('v');
                             writeLe16(bandOut, 4);
-                            writeLe32(bandOut, delta);
+                            writeLe32(bandOut, Math.max(0, delta));
                             lastHeadY = headY;
                         }
                         anyChannelActive = true;
@@ -207,8 +449,9 @@ public final class Escp2L120Engine {
 
                     for (int n = 0; n < lineCount; n++) {
                         int r = headY - off + n * rowStep;
-                        if (r >= 0 && r < imgH) {
-                            int rleLen = packBitsEncode(plane, r * bytesPerRow, bytesPerRow, rleScratch);
+                        if (r >= 0 && r < dstH) {
+                            int rSlot = r % ringSize;
+                            int rleLen = packBitsEncode(plane, rSlot * bytesPerRow, bytesPerRow, rleScratch);
                             bandOut.write(rleScratch, 0, rleLen);
                         } else {
                             int rleLen = packBitsEncode(zeroRow, 0, bytesPerRow, rleScratch);
@@ -287,7 +530,8 @@ public final class Escp2L120Engine {
         writeLe32(out, pageLenUnits);
 
         // ESC ( c 08 00 <top32> <bottom32> — Vertical Margins in PAGE_UNITS (360 dpi)
-        int topUnits = (marginPts * PAGE_UNITS) / 72;
+        // Matches escp2-driver.c escp2_set_margins + model_80.xml initialVerticalOffset (-240)
+        int topUnits = ((marginPts * PAGE_UNITS) / 72) + INITIAL_VERTICAL_OFFSET_360;
         int botUnits = ((pageHpts - marginPts) * PAGE_UNITS) / 72;
         out.write(0x1B); out.write('('); out.write('c'); writeLe16(out, 8);
         writeLe32(out, topUnits);
@@ -301,145 +545,6 @@ public final class Escp2L120Engine {
 
         byte[] buf = out.toByteArray();
         sink.write(buf, 0, buf.length);
-    }
-
-    private static Bitmap preparePageBitmap(Bitmap src, int targetW, int targetH,
-                                            boolean fitToPage, boolean mirror) {
-        if (!mirror && src.getWidth() == targetW && src.getHeight() == targetH) {
-            return src;
-        }
-        int dstW = targetW;
-        int dstH = targetH;
-        if (fitToPage) {
-            float sx = (float) targetW / (float) Math.max(1, src.getWidth());
-            float sy = (float) targetH / (float) Math.max(1, src.getHeight());
-            float sc = Math.min(sx, sy);
-            dstW = Math.max(8, Math.round(src.getWidth() * sc));
-            dstH = Math.max(8, Math.round(src.getHeight() * sc));
-        }
-        Bitmap scaled = Bitmap.createScaledBitmap(src, dstW, dstH, true);
-        if (!mirror) return scaled;
-        android.graphics.Matrix mx = new android.graphics.Matrix();
-        mx.preScale(-1f, 1f);
-        Bitmap flipped = Bitmap.createBitmap(scaled, 0, 0, scaled.getWidth(), scaled.getHeight(), mx, false);
-        if (scaled != src) scaled.recycle();
-        return flipped;
-    }
-
-    /**
-     * Converts sRGB ARGB Bitmap to calibrated 2-bit Variable-Drop CMYK (or K) planes
-     * using Floyd-Steinberg error diffusion + user color correction.
-     */
-    private static byte[][] halftoneToPackedPlanes(Bitmap bmp, int w, int h, int bytesPerRow,
-                                                   int numCh, DriverPrefs prefs,
-                                                   AtomicBoolean cancelled) throws IOException {
-        byte[][] planes = new byte[numCh][h * bytesPerRow];
-        int[] rowPixels = new int[w];
-        float[][] errCur = new float[numCh][w + 2];
-        float[][] errNxt = new float[numCh][w + 2];
-
-        final float brightOff = prefs.brightness / 100f;
-        final float contrastMul = 1f + (prefs.contrast / 50f);
-        final float satMul = 1f + (prefs.saturation / 50f);
-        final float cAdj = prefs.cyanAdj / 100f;
-        final float mAdj = prefs.magentaAdj / 100f;
-        final float yAdj = prefs.yellowAdj / 100f;
-
-        // Multi-drop quantization levels matching model_80.xml (small=0.28, med=0.58, large=1.0)
-        final boolean threeDrops = (prefs.quality >= DriverPrefs.QUAL_BEST_PHOTO);
-
-        for (int y = 0; y < h; y++) {
-            if (cancelled != null && (y & 31) == 0 && cancelled.get()) {
-                throw new IOException("Print job cancelled");
-            }
-            bmp.getPixels(rowPixels, 0, w, 0, y, w, 1);
-            int rowBase = y * bytesPerRow;
-
-            for (int c = 0; c < numCh; c++) {
-                java.util.Arrays.fill(errNxt[c], 0f);
-            }
-
-            for (int x = 0; x < w; x++) {
-                int argb = rowPixels[x];
-                int a = (argb >>> 24) & 0xFF;
-                float r = ((argb >>> 16) & 0xFF) / 255f;
-                float g = ((argb >>> 8) & 0xFF) / 255f;
-                float b = (argb & 0xFF) / 255f;
-
-                // Composite alpha over white paper
-                if (a < 255) {
-                    float af = a / 255f;
-                    r = r * af + (1f - af);
-                    g = g * af + (1f - af);
-                    b = b * af + (1f - af);
-                }
-
-                // Apply Brightness & Contrast
-                if (prefs.brightness != 0 || prefs.contrast != 0) {
-                    r = clamp01((r - 0.5f) * contrastMul + 0.5f + brightOff);
-                    g = clamp01((g - 0.5f) * contrastMul + 0.5f + brightOff);
-                    b = clamp01((b - 0.5f) * contrastMul + 0.5f + brightOff);
-                }
-                // Apply Saturation
-                if (prefs.saturation != 0 && numCh == 4) {
-                    float luma = 0.299f * r + 0.587f * g + 0.114f * b;
-                    r = clamp01(luma + (r - luma) * satMul);
-                    g = clamp01(luma + (g - luma) * satMul);
-                    b = clamp01(luma + (b - luma) * satMul);
-                }
-
-                float kVal, cVal = 0f, mVal = 0f, yVal = 0f;
-                if (numCh == 1) {
-                    float luma = 0.299f * r + 0.587f * g + 0.114f * b;
-                    kVal = clamp01(1f - luma);
-                } else {
-                    float rawC = 1f - r;
-                    float rawM = 1f - g;
-                    float rawY = 1f - b;
-                    // UCR / GCR black generation for crisp dark text & economical CMY ink usage
-                    float minCmy = Math.min(rawC, Math.min(rawM, rawY));
-                    kVal = minCmy * 0.85f;
-                    float rem = kVal * 0.80f;
-                    cVal = clamp01(rawC - rem + cAdj);
-                    mVal = clamp01(rawM - rem + mAdj);
-                    yVal = clamp01(rawY - rem + yAdj);
-                }
-
-                int byteIdx = rowBase + (x >> 2);
-                int shift = 6 - ((x & 3) << 1);
-
-                for (int c = 0; c < numCh; c++) {
-                    float val = (c == 0 ? kVal : (c == 1 ? cVal : (c == 2 ? mVal : yVal))) + errCur[c][x + 1];
-                    int dropCode;
-                    float outLevel;
-                    if (threeDrops) {
-                        if (val < 0.14f) { dropCode = 0; outLevel = 0f; }
-                        else if (val < 0.42f) { dropCode = 1; outLevel = 0.28f; }
-                        else if (val < 0.76f) { dropCode = 2; outLevel = 0.58f; }
-                        else { dropCode = 3; outLevel = 1.0f; }
-                    } else {
-                        if (val < 0.14f) { dropCode = 0; outLevel = 0f; }
-                        else if (val < 0.64f) { dropCode = 1; outLevel = 0.28f; }
-                        else { dropCode = 3; outLevel = 1.0f; }
-                    }
-
-                    if (dropCode != 0) {
-                        planes[c][byteIdx] |= (byte) (dropCode << shift);
-                    }
-                    float err = val - outLevel;
-                    errCur[c][x + 2] += err * (7f / 16f);
-                    errNxt[c][x]     += err * (3f / 16f);
-                    errNxt[c][x + 1] += err * (5f / 16f);
-                    errNxt[c][x + 2] += err * (1f / 16f);
-                }
-            }
-
-            // Swap error rows
-            float[][] tmp = errCur;
-            errCur = errNxt;
-            errNxt = tmp;
-        }
-        return planes;
     }
 
     private static boolean isRowBlank(byte[] buf, int offset, int len) {
@@ -458,7 +563,6 @@ public final class Escp2L120Engine {
         int i = offset;
         int end = offset + len;
         while (i < end) {
-            // Check for run of identical bytes (min length 2)
             int run = 1;
             byte b = src[i];
             while (i + run < end && run < 128 && src[i + run] == b) {
@@ -469,7 +573,6 @@ public final class Escp2L120Engine {
                 dst[out++] = b;
                 i += run;
             } else {
-                // Collect literal bytes until next run of >= 3 identical bytes or 128 bytes
                 int litStart = i;
                 int litLen = 0;
                 while (i < end && litLen < 128) {

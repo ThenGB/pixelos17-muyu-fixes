@@ -41,6 +41,8 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Locale;
@@ -145,13 +147,7 @@ public final class MainActivity extends Activity {
         f.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
         f.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
         f.addAction(EpsonUsbTransport.ACTION_USB_PERMISSION);
-        try {
-            java.lang.reflect.Method m = Context.class.getMethod("registerReceiver",
-                    BroadcastReceiver.class, IntentFilter.class, int.class);
-            m.invoke(this, mUsbReceiver, f, 4 /* RECEIVER_NOT_EXPORTED */);
-        } catch (Throwable ignored) {
-            registerReceiver(mUsbReceiver, f);
-        }
+        EpsonUsbTransport.registerUsbReceiverCompat(this, mUsbReceiver, f);
     }
 
     private void buildShellUi() {
@@ -907,8 +903,9 @@ public final class MainActivity extends Activity {
                 int pw = DriverPrefs.PAPER_W_MILS[p.paperIndex];
                 int ph = DriverPrefs.PAPER_H_MILS[p.paperIndex];
                 int marginPts = p.borderless ? 0 : 9;
-                int bmpW = Math.max(8, ((pw * 72 / 1000) - 2 * marginPts) * p.getHdpi() / 72);
-                int bmpH = Math.max(8, ((ph * 72 / 1000) - 2 * marginPts) * p.getVdpi() / 72);
+                // Render test page at crisp 360 DPI; streaming engine handles up to 1440x720 with <9 MB RAM
+                int bmpW = Math.max(8, ((pw * 72 / 1000) - 2 * marginPts) * 360 / 72);
+                int bmpH = Math.max(8, ((ph * 72 / 1000) - 2 * marginPts) * 360 / 72);
                 Bitmap bmp = null;
                 try (final EpsonUsbTransport.Session usb = EpsonUsbTransport.openSession(MainActivity.this)) {
                     bmp = EpsonMaintenanceProtocol.renderDriverTestPage(bmpW, bmpH, p);
@@ -918,7 +915,7 @@ public final class MainActivity extends Activity {
                         }
                     };
                     Escp2L120Engine.startJob(sink, p);
-                    Escp2L120Engine.printPage(bmp, pw, ph, p, sink, new AtomicBoolean(false), null);
+                    Escp2L120Engine.printPage(bmp, pw, ph, false, p, sink, new AtomicBoolean(false), null);
                     Escp2L120Engine.endJob(sink);
                     p.totalPages += 1;
                     p.save(MainActivity.this);
@@ -955,11 +952,9 @@ public final class MainActivity extends Activity {
                 final DriverPrefs p = DriverPrefs.load(MainActivity.this);
                 int pw = DriverPrefs.PAPER_W_MILS[p.paperIndex];
                 int ph = DriverPrefs.PAPER_H_MILS[p.paperIndex];
-                int marginPts = p.borderless ? 0 : 9;
-                int targetW = Math.max(8, ((pw * 72 / 1000) - 2 * marginPts) * p.getHdpi() / 72);
-                int targetH = Math.max(8, ((ph * 72 / 1000) - 2 * marginPts) * p.getVdpi() / 72);
                 String mime = getContentResolver().getType(uri);
                 int pages = 0;
+                File tmpPdf = null;
 
                 try (final EpsonUsbTransport.Session usb = EpsonUsbTransport.openSession(MainActivity.this)) {
                     Escp2L120Engine.OutputSink sink = new Escp2L120Engine.OutputSink() {
@@ -970,8 +965,21 @@ public final class MainActivity extends Activity {
                     Escp2L120Engine.startJob(sink, p);
 
                     if (mime != null && mime.contains("pdf")) {
-                        ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");
-                        if (pfd == null) throw new IOException("Cannot open PDF");
+                        // Copy content URI to a seekable local temp file so PdfRenderer works on ALL providers (Drive, ZArchiver, etc.)
+                        tmpPdf = File.createTempFile("epson_direct_", ".pdf", getCacheDir());
+                        InputStream pdfIn = getContentResolver().openInputStream(uri);
+                        if (pdfIn == null) throw new IOException("Cannot open PDF");
+                        FileOutputStream pdfOut = new FileOutputStream(tmpPdf);
+                        try {
+                            byte[] buf = new byte[32768];
+                            int n;
+                            while ((n = pdfIn.read(buf)) > 0) pdfOut.write(buf, 0, n);
+                            pdfOut.flush();
+                        } finally {
+                            try { pdfOut.close(); } catch (Throwable ignored) {}
+                            try { pdfIn.close(); } catch (Throwable ignored) {}
+                        }
+                        ParcelFileDescriptor pfd = ParcelFileDescriptor.open(tmpPdf, ParcelFileDescriptor.MODE_READ_ONLY);
                         PdfRenderer renderer = new PdfRenderer(pfd);
                         try {
                             int cnt = renderer.getPageCount();
@@ -979,15 +987,19 @@ public final class MainActivity extends Activity {
                                 final int pn = i + 1;
                                 setBusy(true, "Printing PDF page " + pn + " of " + cnt + "...");
                                 PdfRenderer.Page pg = renderer.openPage(p.reverseOrder ? (cnt - 1 - i) : i);
-                                Bitmap bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
+                                Bitmap bmp = null;
+                                boolean rot = false;
                                 try {
-                                    new Canvas(bmp).drawColor(Color.WHITE);
-                                    pg.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT);
-                                    Escp2L120Engine.printPage(bmp, pw, ph, p, sink, null, null);
-                                    pages++;
+                                    rot = (pg.getWidth() > pg.getHeight());
+                                    bmp = Escp2L120Engine.renderPdfPageSafe(pg, pw, ph, p);
                                 } finally {
                                     pg.close();
-                                    bmp.recycle();
+                                }
+                                try {
+                                    Escp2L120Engine.printPage(bmp, pw, ph, rot, p, sink, null, null);
+                                    pages++;
+                                } finally {
+                                    if (bmp != null) bmp.recycle();
                                 }
                             }
                         } finally {
@@ -1002,7 +1014,7 @@ public final class MainActivity extends Activity {
                         if (bmp == null) throw new IOException("Unsupported image format");
                         try {
                             setBusy(true, "Printing photo over USB OTG...");
-                            Escp2L120Engine.printPage(bmp, pw, ph, p, sink, null, null);
+                            Escp2L120Engine.printPage(bmp, pw, ph, bmp.getWidth() > bmp.getHeight(), p, sink, null, null);
                             pages = 1;
                         } finally {
                             bmp.recycle();
@@ -1030,6 +1042,7 @@ public final class MainActivity extends Activity {
                         }
                     });
                 } finally {
+                    if (tmpPdf != null) try { tmpPdf.delete(); } catch (Throwable ignored) {}
                     setBusy(false, "");
                 }
             }

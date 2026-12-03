@@ -7,6 +7,7 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
+import android.print.PrintAttributes;
 import android.print.PrintJobInfo;
 import android.printservice.PrintService;
 import android.util.TypedValue;
@@ -133,7 +134,25 @@ public final class PrintOptionsActivity extends Activity {
                 mPrefs.save(PrintOptionsActivity.this);
                 Intent result = new Intent();
                 if (mIncomingJob != null) {
-                    result.putExtra(PrintService.EXTRA_PRINT_JOB_INFO, mIncomingJob);
+                    PrintJobInfo.Builder jb = new PrintJobInfo.Builder(mIncomingJob);
+                    PrintAttributes oldAttrs = mIncomingJob.getAttributes();
+                    PrintAttributes.Builder ab = new PrintAttributes.Builder();
+                    if (oldAttrs != null && oldAttrs.getMediaSize() != null) {
+                        ab.setMediaSize(oldAttrs.getMediaSize());
+                    }
+                    if (oldAttrs != null && oldAttrs.getMinMargins() != null) {
+                        ab.setMinMargins(oldAttrs.getMinMargins());
+                    }
+                    ab.setColorMode(mPrefs.grayscale
+                            ? PrintAttributes.COLOR_MODE_MONOCHROME
+                            : PrintAttributes.COLOR_MODE_COLOR);
+                    ab.setResolution(resolutionForQuality(mPrefs.quality));
+                    jb.setAttributes(ab.build());
+                    jb.putAdvancedOption("muyu_opts_applied", 1);
+                    jb.putAdvancedOption("muyu_quality", mPrefs.quality);
+                    jb.putAdvancedOption("muyu_media", mPrefs.mediaIndex);
+                    jb.putAdvancedOption("muyu_grayscale", mPrefs.grayscale ? 1 : 0);
+                    result.putExtra(PrintService.EXTRA_PRINT_JOB_INFO, jb.build());
                 }
                 setResult(RESULT_OK, result);
                 Toast.makeText(PrintOptionsActivity.this, "Epson L121 print options applied", Toast.LENGTH_SHORT).show();
@@ -143,6 +162,21 @@ public final class PrintOptionsActivity extends Activity {
         root.addView(btnApply);
 
         setContentView(sv);
+    }
+
+    private static PrintAttributes.Resolution resolutionForQuality(int quality) {
+        switch (quality) {
+            case DriverPrefs.QUAL_DRAFT:
+                return new PrintAttributes.Resolution("draft_360x180", "Draft (360×180 dpi)", 360, 180);
+            case DriverPrefs.QUAL_HIGH:
+                return new PrintAttributes.Resolution("high_720x360", "High (720×360 dpi)", 720, 360);
+            case DriverPrefs.QUAL_PHOTO:
+                return new PrintAttributes.Resolution("photo_720x720", "Photo (720×720 dpi)", 720, 720);
+            case DriverPrefs.QUAL_BEST_PHOTO:
+                return new PrintAttributes.Resolution("best_1440x720", "Best Photo (1440×720 dpi)", 1440, 720);
+            default:
+                return new PrintAttributes.Resolution("std_360x360", "Standard (360×360 dpi)", 360, 360);
+        }
     }
 
     private interface OnPick { void onPick(int val); }

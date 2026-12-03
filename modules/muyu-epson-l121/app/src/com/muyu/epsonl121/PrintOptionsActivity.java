@@ -109,6 +109,7 @@ public final class PrintOptionsActivity extends Activity {
         cTitle.setPadding(0, 0, 0, dp(6));
         colorCard.addView(cTitle);
 
+        addAdjSlider(colorCard, "Ink Density (Ketebalan Tinta %)", mPrefs.inkDensity, cTxt, cAcc, new OnPick() { @Override public void onPick(int v) { mPrefs.inkDensity = v; } });
         addAdjSlider(colorCard, "Brightness", mPrefs.brightness, cTxt, cAcc, new OnPick() { @Override public void onPick(int v) { mPrefs.brightness = v; } });
         addAdjSlider(colorCard, "Contrast", mPrefs.contrast, cTxt, cAcc, new OnPick() { @Override public void onPick(int v) { mPrefs.contrast = v; } });
         addAdjSlider(colorCard, "Saturation", mPrefs.saturation, cTxt, cAcc, new OnPick() { @Override public void onPick(int v) { mPrefs.saturation = v; } });
@@ -152,6 +153,7 @@ public final class PrintOptionsActivity extends Activity {
                     jb.putAdvancedOption("muyu_quality", mPrefs.quality);
                     jb.putAdvancedOption("muyu_media", mPrefs.mediaIndex);
                     jb.putAdvancedOption("muyu_grayscale", mPrefs.grayscale ? 1 : 0);
+                    jb.putAdvancedOption("muyu_density", mPrefs.inkDensity);
                     result.putExtra(PrintService.EXTRA_PRINT_JOB_INFO, jb.build());
                 }
                 setResult(RESULT_OK, result);

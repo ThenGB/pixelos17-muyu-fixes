@@ -429,7 +429,7 @@ public final class MainActivity extends Activity {
         ((LinearLayout.LayoutParams) btnRefill.getLayoutParams()).topMargin = dp(10);
         btnRefill.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                mPrefs.inkK = 100; mPrefs.inkC = 100; mPrefs.inkM = 100; mPrefs.inkY = 100;
+                mPrefs.resetEcoTankRefill();
                 mPrefs.save(MainActivity.this);
                 Toast.makeText(MainActivity.this, "EcoTank levels reset to 100%", Toast.LENGTH_SHORT).show();
                 rebuildTabContent();
@@ -727,6 +727,7 @@ public final class MainActivity extends Activity {
         ccHdr.addView(btnReset);
         ccCard.addView(ccHdr);
 
+        addColorSlider(ccCard, "Ink Density (Ketebalan Tinta %)", mPrefs.inkDensity, new OnIdx() { @Override public void onIdx(int v) { mPrefs.inkDensity = v; mPrefs.save(MainActivity.this); } });
         addColorSlider(ccCard, "Brightness", mPrefs.brightness, new OnIdx() { @Override public void onIdx(int v) { mPrefs.brightness = v; mPrefs.save(MainActivity.this); } });
         addColorSlider(ccCard, "Contrast", mPrefs.contrast, new OnIdx() { @Override public void onIdx(int v) { mPrefs.contrast = v; mPrefs.save(MainActivity.this); } });
         addColorSlider(ccCard, "Saturation", mPrefs.saturation, new OnIdx() { @Override public void onIdx(int v) { mPrefs.saturation = v; mPrefs.save(MainActivity.this); } });
@@ -917,7 +918,7 @@ public final class MainActivity extends Activity {
                     Escp2L120Engine.startJob(sink, p);
                     Escp2L120Engine.printPage(bmp, pw, ph, false, p, sink, new AtomicBoolean(false), null);
                     Escp2L120Engine.endJob(sink);
-                    p.totalPages += 1;
+                    p.recordPrintedPages(1);
                     p.save(MainActivity.this);
                     DriverPrefs.recordJobHistory(MainActivity.this, "CMYK Driver Test Page", 1,
                             DriverPrefs.MEDIA_LABELS[p.mediaIndex], usb.getBytesSent(), true, "Completed");
@@ -1007,9 +1008,21 @@ public final class MainActivity extends Activity {
                             pfd.close();
                         }
                     } else {
+                        // Safe bounds-checked decode so giant 50MP camera JPEGs never OOM
+                        BitmapFactory.Options bounds = new BitmapFactory.Options();
+                        bounds.inJustDecodeBounds = true;
+                        InputStream probeIs = getContentResolver().openInputStream(uri);
+                        if (probeIs == null) throw new IOException("Cannot open image");
+                        BitmapFactory.decodeStream(probeIs, null, bounds);
+                        probeIs.close();
+                        int sample = 1;
+                        int maxDim = Math.max(bounds.outWidth, bounds.outHeight);
+                        while (maxDim / sample > 4500) sample *= 2;
+                        BitmapFactory.Options decOpts = new BitmapFactory.Options();
+                        decOpts.inSampleSize = sample;
                         InputStream is = getContentResolver().openInputStream(uri);
                         if (is == null) throw new IOException("Cannot open image");
-                        Bitmap bmp = BitmapFactory.decodeStream(is);
+                        Bitmap bmp = BitmapFactory.decodeStream(is, null, decOpts);
                         is.close();
                         if (bmp == null) throw new IOException("Unsupported image format");
                         try {
@@ -1022,7 +1035,7 @@ public final class MainActivity extends Activity {
                     }
 
                     Escp2L120Engine.endJob(sink);
-                    p.totalPages += pages;
+                    p.recordPrintedPages(pages);
                     p.save(MainActivity.this);
                     DriverPrefs.recordJobHistory(MainActivity.this, "Direct USB Print", pages,
                             DriverPrefs.MEDIA_LABELS[p.mediaIndex], usb.getBytesSent(), true, "Completed");

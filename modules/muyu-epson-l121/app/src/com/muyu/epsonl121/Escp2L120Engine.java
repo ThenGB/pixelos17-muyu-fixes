@@ -277,13 +277,23 @@ public final class Escp2L120Engine {
         final int[] srcLineBuf = new int[rotate90CW ? srcH : srcW];
         int cachedSrcLineIdx = -1;
 
-        // Precompute color correction parameters & drop mode matching model_80.xml
-        final float brightOff = prefs.brightness / 100f;
+        // Precompute Gutenprint compute_a_curve_full dot-gain tone LUT (pivot=0.25, screen_gamma=0.25)
+        // Maps sRGB [0..255] -> physical ink density [0.0..1.0] compensating for inkjet paper dot gain!
+        final float[] srgbToInkLut = buildGutenprintToneLut(prefs.getMediaGamma(), prefs.brightness);
+
+        // Precompute color correction, GCR, TIL & effective ink density matching model_80 + c82.xml
         final float contrastMul = 1f + (prefs.contrast / 50f);
         final float satMul = 1f + (prefs.saturation / 50f);
-        final float cAdj = prefs.cyanAdj / 100f;
-        final float mAdj = prefs.magentaAdj / 100f;
-        final float yAdj = prefs.yellowAdj / 100f;
+        // Perceptual Epson 664 dye ink balance (multiplicative — pure white ALWAYS stays 0.0!)
+        final float kBal = 0.95f;
+        final float cBal = 0.92f * (1f + prefs.cyanAdj / 100f);
+        final float mBal = 0.92f * (1f + prefs.magentaAdj / 100f);
+        final float yBal = 1.00f * (1f + prefs.yellowAdj / 100f);
+        final float gcrLower = prefs.getMediaGcrLower();
+        final float gcrUpper = prefs.getMediaGcrUpper();
+        final float maxTil = prefs.getMediaMaxTil();
+        final float effDensity = prefs.getEffectiveInkDensity();
+
         final boolean draftSingleDrop = (prefs.quality == DriverPrefs.QUAL_DRAFT);
         final boolean threeDrops = (prefs.quality >= DriverPrefs.QUAL_BEST_PHOTO);
         final boolean mirror = prefs.mirrorImage;
@@ -337,50 +347,114 @@ public final class Escp2L120Engine {
                         cachedSrcLineIdx = srcLineIdx;
                     }
 
-                    for (int x = 0; x < dstW; x++) {
+                    // Serpentine (boustrophedon) scan order eliminates diagonal Floyd-Steinberg worm artifacts!
+                    boolean leftToRight = ((y & 1) == 0);
+                    int xStart = leftToRight ? 0 : (dstW - 1);
+                    int xEnd = leftToRight ? dstW : -1;
+                    int xStep = leftToRight ? 1 : -1;
+
+                    for (int x = xStart; x != xEnd; x += xStep) {
                         int effX = mirror ? (dstW - 1 - x) : x;
                         int sx = (int) (((long) effX * effSrcW) / dstW);
                         if (sx >= effSrcW) sx = effSrcW - 1;
                         int argb = rotate90CW ? srcLineBuf[srcH - 1 - sx] : srcLineBuf[sx];
 
                         int a = (argb >>> 24) & 0xFF;
-                        float r = ((argb >>> 16) & 0xFF) / 255f;
-                        float g = ((argb >>> 8) & 0xFF) / 255f;
-                        float b = (argb & 0xFF) / 255f;
+                        int ri = (argb >>> 16) & 0xFF;
+                        int gi = (argb >>> 8) & 0xFF;
+                        int bi = argb & 0xFF;
 
+                        // Composite alpha over pure white paper
                         if (a < 255) {
-                            float af = a / 255f;
-                            r = r * af + (1f - af);
-                            g = g * af + (1f - af);
-                            b = b * af + (1f - af);
+                            if (a == 0) {
+                                ri = 255; gi = 255; bi = 255;
+                            } else {
+                                int invA = 255 - a;
+                                ri = (ri * a + 255 * invA) / 255;
+                                gi = (gi * a + 255 * invA) / 255;
+                                bi = (bi * a + 255 * invA) / 255;
+                            }
                         }
 
-                        if (prefs.brightness != 0 || prefs.contrast != 0) {
-                            r = clamp01((r - 0.5f) * contrastMul + 0.5f + brightOff);
-                            g = clamp01((g - 0.5f) * contrastMul + 0.5f + brightOff);
-                            b = clamp01((b - 0.5f) * contrastMul + 0.5f + brightOff);
-                        }
-                        if (prefs.saturation != 0 && numCh == 4) {
-                            float luma = 0.299f * r + 0.587f * g + 0.114f * b;
-                            r = clamp01(luma + (r - luma) * satMul);
-                            g = clamp01(luma + (g - luma) * satMul);
-                            b = clamp01(luma + (b - luma) * satMul);
-                        }
+                        boolean pureWhite = (ri >= 254 && gi >= 254 && bi >= 254);
 
-                        float kVal, cVal = 0f, mVal = 0f, yVal = 0f;
-                        if (numCh == 1) {
-                            float luma = 0.299f * r + 0.587f * g + 0.114f * b;
-                            kVal = clamp01(1f - luma);
-                        } else {
-                            float rawC = 1f - r;
-                            float rawM = 1f - g;
-                            float rawY = 1f - b;
-                            float minCmy = Math.min(rawC, Math.min(rawM, rawY));
-                            kVal = minCmy * 0.85f;
-                            float rem = kVal * 0.80f;
-                            cVal = clamp01(rawC - rem + cAdj);
-                            mVal = clamp01(rawM - rem + mAdj);
-                            yVal = clamp01(rawY - rem + yAdj);
+                        float kVal = 0f, cVal = 0f, mVal = 0f, yVal = 0f;
+                        if (!pureWhite) {
+                            // Apply Contrast & Saturation on non-white pixels only (keeps blank paper spotless)
+                            if (prefs.contrast != 0 || (prefs.saturation != 0 && numCh == 4)) {
+                                float rf = ri / 255f;
+                                float gf = gi / 255f;
+                                float bf = bi / 255f;
+                                if (prefs.contrast != 0) {
+                                    rf = clamp01((rf - 0.5f) * contrastMul + 0.5f);
+                                    gf = clamp01((gf - 0.5f) * contrastMul + 0.5f);
+                                    bf = clamp01((bf - 0.5f) * contrastMul + 0.5f);
+                                }
+                                if (prefs.saturation != 0 && numCh == 4) {
+                                    float luma = 0.299f * rf + 0.587f * gf + 0.114f * bf;
+                                    rf = clamp01(luma + (rf - luma) * satMul);
+                                    gf = clamp01(luma + (gf - luma) * satMul);
+                                    bf = clamp01(luma + (bf - luma) * satMul);
+                                }
+                                ri = Math.round(rf * 255f);
+                                gi = Math.round(gf * 255f);
+                                bi = Math.round(bf * 255f);
+                            }
+
+                            if (numCh == 1) {
+                                // Grayscale (180-nozzle Black head) using Gutenprint dot-gain tone curve
+                                int lumaI = (77 * ri + 150 * gi + 29 * bi) >> 8;
+                                kVal = srgbToInkLut[lumaI] * kBal * effDensity;
+                            } else {
+                                // 1. Gutenprint dot-gain compensated CMY conversion
+                                float rawC = srgbToInkLut[ri];
+                                float rawM = srgbToInkLut[gi];
+                                float rawY = srgbToInkLut[bi];
+
+                                // 2. Clean GCR: pure neutral text/grays use 100% K (zero muddy CMY bloat!)
+                                float minCmy = Math.min(rawC, Math.min(rawM, rawY));
+                                float maxCmy = Math.max(rawC, Math.max(rawM, rawY));
+                                float chroma = maxCmy - minCmy;
+
+                                if (chroma < 0.04f) {
+                                    // Crisp black text, borders & neutral grayscale -> pure K channel
+                                    kVal = minCmy;
+                                    cVal = rawC - kVal;
+                                    mVal = rawM - kVal;
+                                    yVal = rawY - kVal;
+                                } else {
+                                    // Smooth Gutenprint GCR between gcrLower..gcrUpper with 100% subtraction
+                                    if (minCmy > gcrLower) {
+                                        float t = clamp01((minCmy - gcrLower) / Math.max(0.05f, gcrUpper - gcrLower));
+                                        kVal = minCmy * (t * (2f - t));
+                                    }
+                                    cVal = Math.max(0f, rawC - kVal);
+                                    mVal = Math.max(0f, rawM - kVal);
+                                    yVal = Math.max(0f, rawY - kVal);
+                                }
+
+                                // 3. Perceptual Epson 664 dye balance (multiplicative)
+                                kVal = clamp01(kVal * kBal);
+                                cVal = clamp01(cVal * cBal);
+                                mVal = clamp01(mVal * mBal);
+                                yVal = clamp01(yVal * yBal);
+
+                                // 4. Total Ink Limit (TIL) cap per media type
+                                float sumInk = kVal + cVal + mVal + yVal;
+                                if (sumInk > maxTil) {
+                                    float sc = maxTil / sumInk;
+                                    kVal *= sc;
+                                    cVal *= sc;
+                                    mVal *= sc;
+                                    yVal *= sc;
+                                }
+
+                                // 5. Scale by calibrated resolution × media × user effective ink density!
+                                kVal *= effDensity;
+                                cVal *= effDensity;
+                                mVal *= effDensity;
+                                yVal *= effDensity;
+                            }
                         }
 
                         // De-interleave pixel x directly into horizontal micro-pass hp at 360-DPI column px
@@ -389,8 +463,13 @@ public final class Escp2L120Engine {
                         int byteIdx = rowBase + (px >> 2);
                         int shift = 6 - ((px & 3) << 1);
 
+                        int fwdIdx = x + 1 + xStep;  // forward neighbor on current row
+                        int backIdx = x + 1 - xStep; // trailing neighbor on next row
+
                         for (int c = 0; c < numCh; c++) {
-                            float val = (c == 0 ? kVal : (c == 1 ? cVal : (c == 2 ? mVal : yVal))) + errCur[c][x + 1];
+                            float target = (c == 0 ? kVal : (c == 1 ? cVal : (c == 2 ? mVal : yVal)));
+                            // Clamp accumulated error lightly on pure-white pixels so paper margins stay clean
+                            float val = pureWhite ? 0f : (target + errCur[c][x + 1]);
                             int dropCode;
                             float outLevel;
                             if (draftSingleDrop) {
@@ -413,11 +492,13 @@ public final class Escp2L120Engine {
                             if (dropCode != 0) {
                                 ringPlanes[c * horizontalPasses + hp][byteIdx] |= (byte) (dropCode << shift);
                             }
-                            float err = val - outLevel;
-                            errCur[c][x + 2] += err * (7f / 16f);
-                            errNxt[c][x]     += err * (3f / 16f);
-                            errNxt[c][x + 1] += err * (5f / 16f);
-                            errNxt[c][x + 2] += err * (1f / 16f);
+                            if (!pureWhite) {
+                                float err = val - outLevel;
+                                errCur[c][fwdIdx]  += err * (7f / 16f);
+                                errNxt[c][backIdx] += err * (3f / 16f);
+                                errNxt[c][x + 1]   += err * (5f / 16f);
+                                errNxt[c][fwdIdx]  += err * (1f / 16f);
+                            }
                         }
                     }
 
@@ -628,6 +709,35 @@ public final class Escp2L120Engine {
             }
         }
         return out;
+    }
+
+    /**
+     * Builds a 256-entry sRGB -> dot-gain-compensated ink LUT ported from Gutenprint
+     * print-color.c compute_a_curve_full (pivot=0.25, screen_gamma=0.25), plus mediaGamma
+     * and non-tinting user brightness lift/drop.
+     */
+    private static float[] buildGutenprintToneLut(float mediaGamma, int userBrightness) {
+        float[] lut = new float[256];
+        double pivot = 0.25;
+        double ipivot = 0.75;
+        double screenGamma = 0.25; // exact Gutenprint app_gamma / 4.0
+        double xgamma = Math.pow(pivot, screenGamma);
+        double norm = 1.0 / (1.0 - xgamma);
+        // User brightness (-25..+25): positive lifts midtones (lighter ink), negative deepens midtones
+        // Pure white (255 -> 0.0) and pure black (0 -> 1.0) remain anchored!
+        double brightExp = Math.pow(2.0, userBrightness / 45.0) / Math.max(0.5, mediaGamma);
+
+        for (int i = 0; i < 256; i++) {
+            double c = i / 255.0; // 0.0 = black, 1.0 = white
+            double ink = 1.0 - norm * (Math.pow(pivot + ipivot * c, screenGamma) - xgamma);
+            ink = Math.max(0.0, Math.min(1.0, ink));
+            if (ink > 0.0 && ink < 1.0) {
+                ink = Math.pow(ink, brightExp);
+            }
+            lut[i] = (float) Math.max(0.0, Math.min(1.0, ink));
+        }
+        lut[255] = 0f; // guarantee pure white = 0 ink
+        return lut;
     }
 
     private static float clamp01(float v) {

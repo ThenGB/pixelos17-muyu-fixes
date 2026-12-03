@@ -91,6 +91,8 @@ public final class EpsonL121PrintService extends PrintService {
         final int optQuality = hasCustomOpts ? jobInfo.getAdvancedIntOption("muyu_quality") : -1;
         final int optMedia = hasCustomOpts ? jobInfo.getAdvancedIntOption("muyu_media") : -1;
         final int optGray = hasCustomOpts ? jobInfo.getAdvancedIntOption("muyu_grayscale") : -1;
+        final boolean hasOptDensity = (jobInfo != null) && jobInfo.hasAdvancedOption("muyu_density");
+        final int optDensity = hasOptDensity ? jobInfo.getAdvancedIntOption("muyu_density") : 0;
 
         if (pipePfd == null) {
             try { printJob.fail("Empty print document stream"); } catch (Throwable ignored) {}
@@ -109,7 +111,7 @@ public final class EpsonL121PrintService extends PrintService {
             @Override
             public void run() {
                 DriverPrefs prefs = DriverPrefs.load(EpsonL121PrintService.this);
-                applyPrintAttributesToPrefs(attrs, prefs, hasCustomOpts, optQuality, optMedia, optGray);
+                applyPrintAttributesToPrefs(attrs, prefs, hasCustomOpts, optQuality, optMedia, optGray, hasOptDensity, optDensity);
 
                 int rawPageW = DriverPrefs.PAPER_W_MILS[prefs.paperIndex];
                 int rawPageH = DriverPrefs.PAPER_H_MILS[prefs.paperIndex];
@@ -224,7 +226,7 @@ public final class EpsonL121PrintService extends PrintService {
                     Log.i(TAG, "Print job completed: '" + jobName + "' pages=" + printedPages + " bytes=" + totalBytes);
 
                     // Update EcoTank counter & job history
-                    prefs.totalPages += printedPages;
+                    prefs.recordPrintedPages(printedPages);
                     prefs.save(EpsonL121PrintService.this);
                     String sum = DriverPrefs.QUALITY_LABELS[prefs.quality].split(" ")[0]
                             + " • " + (prefs.grayscale ? "Mono" : "CMYK")
@@ -403,7 +405,11 @@ public final class EpsonL121PrintService extends PrintService {
     }
 
     private void applyPrintAttributesToPrefs(PrintAttributes attrs, DriverPrefs prefs,
-                                             boolean hasCustomOpts, int optQuality, int optMedia, int optGray) {
+                                             boolean hasCustomOpts, int optQuality, int optMedia, int optGray,
+                                             boolean hasOptDensity, int optDensity) {
+        if (hasOptDensity) {
+            prefs.inkDensity = Math.max(-25, Math.min(25, optDensity));
+        }
         if (hasCustomOpts) {
             // User explicitly configured Epson L121 Print Options ("More Options") for this job — honor them!
             if (optQuality >= 0 && optQuality < DriverPrefs.QUALITY_LABELS.length) {
@@ -437,6 +443,7 @@ public final class EpsonL121PrintService extends PrintService {
 
     private PrinterInfo buildPrinterInfo(EpsonUsbTransport.PrinterUsbInfo usbInfo) {
         PrinterId pid = generatePrinterId(LOCAL_PRINTER_ID);
+        DriverPrefs defPrefs = DriverPrefs.load(this);
         boolean connected = (usbInfo != null && usbInfo.device != null);
         String name = (connected && usbInfo.displayName != null && !usbInfo.displayName.isEmpty())
                 ? usbInfo.displayName + " (USB Native)"
@@ -456,19 +463,19 @@ public final class EpsonL121PrintService extends PrintService {
                     DriverPrefs.PAPER_LABELS[i],
                     DriverPrefs.PAPER_W_MILS[i],
                     DriverPrefs.PAPER_H_MILS[i]);
-            caps.addMediaSize(ms, i == 0 /* Default A4 */);
+            caps.addMediaSize(ms, i == defPrefs.paperIndex);
         }
 
         // Exact Gutenprint model_80.xml resolutions
-        caps.addResolution(new PrintAttributes.Resolution("draft_360x180", "Draft (360×180 dpi)", 360, 180), false);
-        caps.addResolution(new PrintAttributes.Resolution("std_360x360", "Standard (360×360 dpi)", 360, 360), true);
-        caps.addResolution(new PrintAttributes.Resolution("high_720x360", "High (720×360 dpi)", 720, 360), false);
-        caps.addResolution(new PrintAttributes.Resolution("photo_720x720", "Photo (720×720 dpi)", 720, 720), false);
-        caps.addResolution(new PrintAttributes.Resolution("best_1440x720", "Best Photo (1440×720 dpi)", 1440, 720), false);
+        caps.addResolution(new PrintAttributes.Resolution("draft_360x180", "Draft (360×180 dpi)", 360, 180), defPrefs.quality == DriverPrefs.QUAL_DRAFT);
+        caps.addResolution(new PrintAttributes.Resolution("std_360x360", "Standard (360×360 dpi)", 360, 360), defPrefs.quality == DriverPrefs.QUAL_STANDARD);
+        caps.addResolution(new PrintAttributes.Resolution("high_720x360", "High (720×360 dpi)", 720, 360), defPrefs.quality == DriverPrefs.QUAL_HIGH);
+        caps.addResolution(new PrintAttributes.Resolution("photo_720x720", "Photo (720×720 dpi)", 720, 720), defPrefs.quality == DriverPrefs.QUAL_PHOTO);
+        caps.addResolution(new PrintAttributes.Resolution("best_1440x720", "Best Photo (1440×720 dpi)", 1440, 720), defPrefs.quality == DriverPrefs.QUAL_BEST_PHOTO);
 
         caps.setColorModes(
                 PrintAttributes.COLOR_MODE_COLOR | PrintAttributes.COLOR_MODE_MONOCHROME,
-                PrintAttributes.COLOR_MODE_COLOR);
+                defPrefs.grayscale ? PrintAttributes.COLOR_MODE_MONOCHROME : PrintAttributes.COLOR_MODE_COLOR);
         caps.setMinMargins(new PrintAttributes.Margins(125, 125, 125, 125)); // 9pt = 0.125 inch
 
         return new PrinterInfo.Builder(pid, name, status)

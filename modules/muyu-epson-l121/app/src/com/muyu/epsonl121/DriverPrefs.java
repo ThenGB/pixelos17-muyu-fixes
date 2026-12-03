@@ -11,8 +11,8 @@ import java.util.Date;
 import java.util.Locale;
 
 /**
- * Persistent native driver preferences, color correction, EcoTank counters & job history
- * for Epson L120 / L121 (matches all Windows Epson L120/L121 Driver Properties tabs).
+ * Persistent native driver preferences, Gutenprint c82/model_80 media & ink density profiles,
+ * color correction, EcoTank counters & job history for Seiko Epson L120 / L121.
  */
 public final class DriverPrefs {
     private static final String PREF = "epson_l121_driver_prefs";
@@ -32,7 +32,17 @@ public final class DriverPrefs {
             "Best Photo (1440×720 dpi — Ultra Fine)"
     };
 
-    // Media Types + exact Gutenprint media/c82.xml FeedSequence values
+    // Calibrated base ink density per resolution (derived from model_80.xml escp2_density
+    // scaled to physical Epson L120/L121 MicroPiezo droplet volumes so high DPI never over-inks)
+    public static final float[] QUALITY_BASE_DENSITY = new float[]{
+            0.88f, // Draft 360x180 (180 vdpi single large drop)
+            0.78f, // Standard 360x360 (balanced crisp text & dry plain paper)
+            0.50f, // High 720x360 (2x horizontal dots -> model_80 escp2_density 0.60)
+            0.50f, // Photo 720x720 (4x dots @ ink_type 17 -> model_80 escp2_density 0.60)
+            0.42f  // Best Photo 1440x720 (8x dots @ ink_type 18 -> model_80 escp2_density 0.512)
+    };
+
+    // Media Types + exact Gutenprint media/c82.xml FeedSequence, Density, GCR, Gamma & Total Ink Limit
     public static final String[] MEDIA_LABELS = new String[]{
             "Plain Paper",
             "Plain Paper (Fast Load)",
@@ -45,6 +55,28 @@ public final class DriverPrefs {
     };
     public static final int[] MEDIA_FEED_SEQ = new int[]{
             1, 5, 7, 7, 6, 8, 4, 2
+    };
+    public static final float[] MEDIA_DENSITY = new float[]{
+            1.000f, // Plain Paper
+            1.000f, // Plain Paper (Fast Load)
+            0.900f, // Epson Matte Paper
+            0.950f, // Photo Quality Inkjet Paper
+            0.833f, // Photo Paper Glossy (exact c82.xml)
+            0.833f, // Premium Glossy Photo Paper (exact c82.xml)
+            1.000f, // Envelope
+            1.000f  // Postcard
+    };
+    public static final float[] MEDIA_GCR_LOWER = new float[]{
+            0.050f, 0.050f, 0.075f, 0.075f, 0.150f, 0.150f, 0.050f, 0.050f
+    };
+    public static final float[] MEDIA_GCR_UPPER = new float[]{
+            0.900f, 0.900f, 0.999f, 0.999f, 0.999f, 0.999f, 0.900f, 0.900f
+    };
+    public static final float[] MEDIA_GAMMA = new float[]{
+            1.00f, 1.00f, 0.98f, 0.98f, 0.95f, 0.92f, 1.00f, 1.00f
+    };
+    public static final float[] MEDIA_MAX_TIL = new float[]{
+            1.65f, 1.65f, 1.95f, 1.95f, 2.10f, 2.15f, 1.65f, 1.75f
     };
 
     // Paper Sizes (Width x Height in mils = 1/1000 inch, Android PrintAttributes standard)
@@ -89,7 +121,8 @@ public final class DriverPrefs {
     public boolean reverseOrder = false;
     public boolean fitToPage = true;
 
-    // Color Correction (-25 .. +25)
+    // Color & Ink Density Correction (-25 .. +25)
+    public int inkDensity = 0;      // -25% (lighter/thinner) .. +25% (darker/heavier)
     public int brightness = 0;
     public int contrast = 0;
     public int saturation = 0;
@@ -97,12 +130,14 @@ public final class DriverPrefs {
     public int magentaAdj = 0;
     public int yellowAdj = 0;
 
-    // EcoTank Manual/Estimated Ink Levels (0..100%) & Page Counter
+    // EcoTank Estimated Ink Levels (0..100%) & Page Counters
     public int inkK = 100;
     public int inkC = 100;
     public int inkM = 100;
     public int inkY = 100;
     public int totalPages = 0;
+    public int pagesSinceRefillMono = 0;
+    public int pagesSinceRefillColor = 0;
 
     public static DriverPrefs load(Context ctx) {
         SharedPreferences sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE);
@@ -117,6 +152,7 @@ public final class DriverPrefs {
         p.mirrorImage = sp.getBoolean("mirrorImage", false);
         p.reverseOrder = sp.getBoolean("reverseOrder", false);
         p.fitToPage = sp.getBoolean("fitToPage", true);
+        p.inkDensity = clamp(sp.getInt("inkDensity", 0), -25, 25);
         p.brightness = clamp(sp.getInt("brightness", 0), -25, 25);
         p.contrast = clamp(sp.getInt("contrast", 0), -25, 25);
         p.saturation = clamp(sp.getInt("saturation", 0), -25, 25);
@@ -128,6 +164,8 @@ public final class DriverPrefs {
         p.inkM = clamp(sp.getInt("inkM", 100), 0, 100);
         p.inkY = clamp(sp.getInt("inkY", 100), 0, 100);
         p.totalPages = Math.max(0, sp.getInt("totalPages", 0));
+        p.pagesSinceRefillMono = Math.max(0, sp.getInt("pagesSinceRefillMono", 0));
+        p.pagesSinceRefillColor = Math.max(0, sp.getInt("pagesSinceRefillColor", 0));
         return p;
     }
 
@@ -143,6 +181,7 @@ public final class DriverPrefs {
         e.putBoolean("mirrorImage", mirrorImage);
         e.putBoolean("reverseOrder", reverseOrder);
         e.putBoolean("fitToPage", fitToPage);
+        e.putInt("inkDensity", inkDensity);
         e.putInt("brightness", brightness);
         e.putInt("contrast", contrast);
         e.putInt("saturation", saturation);
@@ -154,10 +193,39 @@ public final class DriverPrefs {
         e.putInt("inkM", inkM);
         e.putInt("inkY", inkY);
         e.putInt("totalPages", totalPages);
+        e.putInt("pagesSinceRefillMono", pagesSinceRefillMono);
+        e.putInt("pagesSinceRefillColor", pagesSinceRefillColor);
         e.apply();
     }
 
+    public void recordPrintedPages(int pages) {
+        if (pages <= 0) return;
+        totalPages += pages;
+        // Epson 664 EcoTank rated yield: ~4500 pages Black, ~7500 pages CMY
+        if (grayscale) {
+            pagesSinceRefillMono += pages;
+        } else {
+            pagesSinceRefillMono += pages;
+            pagesSinceRefillColor += pages;
+        }
+        inkK = clamp(100 - (pagesSinceRefillMono / 45), 0, 100);
+        int cmyPct = clamp(100 - (pagesSinceRefillColor / 75), 0, 100);
+        inkC = cmyPct;
+        inkM = cmyPct;
+        inkY = cmyPct;
+    }
+
+    public void resetEcoTankRefill() {
+        inkK = 100;
+        inkC = 100;
+        inkM = 100;
+        inkY = 100;
+        pagesSinceRefillMono = 0;
+        pagesSinceRefillColor = 0;
+    }
+
     public void resetColorAdjustments() {
+        inkDensity = 0;
         brightness = 0;
         contrast = 0;
         saturation = 0;
@@ -168,6 +236,30 @@ public final class DriverPrefs {
 
     public int getFeedSequence() {
         return MEDIA_FEED_SEQ[clamp(mediaIndex, 0, MEDIA_FEED_SEQ.length - 1)];
+    }
+
+    public float getEffectiveInkDensity() {
+        int q = clamp(quality, 0, QUALITY_BASE_DENSITY.length - 1);
+        int m = clamp(mediaIndex, 0, MEDIA_DENSITY.length - 1);
+        float userMul = 1.0f + (inkDensity / 100f); // 0.75 .. 1.25
+        float d = QUALITY_BASE_DENSITY[q] * MEDIA_DENSITY[m] * userMul;
+        return Math.max(0.15f, Math.min(0.95f, d));
+    }
+
+    public float getMediaGcrLower() {
+        return MEDIA_GCR_LOWER[clamp(mediaIndex, 0, MEDIA_GCR_LOWER.length - 1)];
+    }
+
+    public float getMediaGcrUpper() {
+        return MEDIA_GCR_UPPER[clamp(mediaIndex, 0, MEDIA_GCR_UPPER.length - 1)];
+    }
+
+    public float getMediaGamma() {
+        return MEDIA_GAMMA[clamp(mediaIndex, 0, MEDIA_GAMMA.length - 1)];
+    }
+
+    public float getMediaMaxTil() {
+        return MEDIA_MAX_TIL[clamp(mediaIndex, 0, MEDIA_MAX_TIL.length - 1)];
     }
 
     public int getHdpi() {

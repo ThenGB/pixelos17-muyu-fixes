@@ -287,13 +287,13 @@ public final class EpsonUsbTransport {
                 }
                 int written = mConn.bulkTransfer(mEpOut, slice, chunk, 15000);
                 if (written < 0) {
-                    // Retry after brief pause (printer head/buffer momentarily full during slow high-DPI pass)
-                    for (int retry = 0; retry < 3 && written < 0; retry++) {
+                    // Retry after brief pause (printer head/buffer full during slow high-DPI glossy micro-pass)
+                    for (int retry = 0; retry < 4 && written < 0; retry++) {
                         if (cancelled != null && cancelled.get()) {
                             throw new IOException("Print job cancelled by user");
                         }
-                        try { Thread.sleep(250); } catch (InterruptedException ignored) {}
-                        written = mConn.bulkTransfer(mEpOut, slice, chunk, 20000);
+                        try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+                        written = mConn.bulkTransfer(mEpOut, slice, chunk, 25000);
                     }
                 }
                 if (written <= 0) {

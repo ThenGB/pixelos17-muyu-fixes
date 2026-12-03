@@ -13,16 +13,22 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Hardware-exact, Streaming Ring-Buffer Epson L120 / L121 ESC/P2 Raster Engine.
- * Ported directly from upstream Gutenprint model_80.xml + inks/c82.xml + media/c82.xml + escp2-driver.c.
+ * Ported directly from upstream Gutenprint model_80.xml + inks/c82.xml + media/c82.xml
+ * + print-escp2.c + escp2-driver.c.
  *
  * Key verified L120/L121 hardware parameters:
  *  - Command set: ESC/P2 2000 (ESC i variable-drop 2-bit PackBits RLE)
+ *  - Physical horizontal firing pitch: escp2_base_res = 360 DPI ALWAYS (ESC ( D: 14400, 80, 40)
+ *    Higher horizontal resolutions use multi-pass horizontal micro-interlacing:
+ *      * 360x180 / 360x360 -> 1 horizontal pass @ 360 physical DPI
+ *      * 720x360 / 720x720 -> 2 horizontal micro-passes @ 360 physical DPI (+0, +1/720")
+ *      * 1440x720          -> 4 horizontal micro-passes @ 360 physical DPI (+0, +1, +2, +3/1440")
+ *  - Unit scale: 2880 (ESC ( U matches print-escp2.c setup_resolution + adjusted_vertical_resolution)
+ *  - SendZeroAdvance: emits ESC ( v 0 between horizontal subpasses at the same Y (model_80.xml)
  *  - Physical channels: Black (0x00, offset 0), Cyan (0x02, offset 0),
  *                       Magenta (0x01, offset 120 @ 360dpi), Yellow (0x04, offset 240 @ 360dpi)
- *  - Nozzles: 59 color (CMY), 180 black (K), NozzleSeparation=2 (180 dpi physical pitch)
- *  - Initial vertical offset: -240 @ 360dpi (exact model_80.xml)
- *  - Resolutions: 360x180 (Draft), 360x360 (Std), 720x360 (High), 720x720 (Photo), 1440x720 (Best)
- *  - Variable drop size codes: 16 (360/720x360), 17 (720x720), 18 (1440x720)
+ *  - Nozzles / MinNozzles: 59 / 60 color (CMY), 180 / 180 black (K), NozzleSeparation = 2 (180 dpi pitch)
+ *  - Initial vertical offset: -240 @ 360dpi (scaled by pageUnits/360)
  *  - Streaming ring buffer keeps raster RAM under ~9 MB even at 1440x720 Best Photo!
  */
 public final class Escp2L120Engine {
@@ -39,11 +45,16 @@ public final class Escp2L120Engine {
     private static final int[] CH_COLOR_CODE = new int[]{0x00, 0x02, 0x01, 0x04}; // K, C, M, Y
     private static final int[] CH_OFFSET_360 = new int[]{0, 0, 120, 240};         // 360-dpi vertical head offsets
 
-    private static final int UNIT_SCALE = 1440;
-    private static final int RES_SCALE = 14400;
-    private static final int PAGE_UNITS = 360;
+    // Exact model_80.xml hardware constants
+    private static final int PHYSICAL_XDPI = 360;       // escp2_base_res = 360 for ALL resolutions on L120/L121
+    private static final int UNIT_SCALE = 2880;         // MAX(max_hres=2880, max_vres=2880)
+    private static final int RES_SCALE = 14400;         // resolutionScale = 14400
+    private static final int BASE_SEPARATION = 360;     // baseline_360.xml
+    private static final int NOZZLE_SEPARATION = 2;     // 180 dpi physical nozzle pitch
     private static final int NOZZLES_COLOR = 59;
+    private static final int MIN_NOZZLES_COLOR = 60;    // model_80.xml <MinNozzles>60</MinNozzles>
     private static final int NOZZLES_BLACK_MONO = 180;
+    private static final int MIN_NOZZLES_BLACK_MONO = 180;
     private static final int EXTRA_BOTTOM_PTS = 24;
     private static final int INITIAL_VERTICAL_OFFSET_360 = -240; // exact model_80.xml
 
@@ -115,7 +126,6 @@ public final class Escp2L120Engine {
         float printWIn = Math.max(1f, ((pwMils * 72f / 1000f) - 2f * marginPts) / 72f);
         float printHIn = Math.max(1f, ((phMils * 72f / 1000f) - 2f * marginPts) / 72f);
 
-        // Target physical dimensions in inches for the rendered PDF page (landscape fits onto rotated sheet)
         float boxWIn = pdfLandscape ? printHIn : printWIn;
         float boxHIn = pdfLandscape ? printWIn : printHIn;
         float pdfAspect = (float) pdfW / (float) pdfH;
@@ -163,9 +173,9 @@ public final class Escp2L120Engine {
     }
 
     /**
-     * Encodes and streams a single ARGB Bitmap page into hardware-exact Epson L120/L121 ESC/P2 raster
-     * using a compact rolling ring buffer and on-the-fly scanline sampling (supports any resolution
-     * up to 1440x720 Best Photo + automatic 90° CW rotation for landscape sheets with < 9 MB RAM).
+     * Encodes and streams a single ARGB Bitmap page into hardware-exact Epson L120/L121 ESC/P2 raster.
+     * Supports all 5 model_80 resolutions (360x180, 360x360, 720x360, 720x720, 1440x720) with exact
+     * 360-DPI physical horizontal micro-pass splitting, <MinNozzles> padding, and <sendZeroAdvance>.
      */
     public static void printPage(Bitmap srcBitmap, int pageWidthMils, int pageHeightMils,
                                  boolean rotate90CW, DriverPrefs prefs, OutputSink sink,
@@ -178,11 +188,23 @@ public final class Escp2L120Engine {
 
         final int hdpi = prefs.getHdpi();
         final int vdpi = prefs.getVdpi();
+        final int physXdpi = Math.min(PHYSICAL_XDPI, hdpi); // 360 ALWAYS on Epson L120/L121!
+        final int horizontalPasses = Math.max(1, hdpi / physXdpi); // 1 @ 360, 2 @ 720, 4 @ 1440
+
+        // Exact print-escp2.c adjusted_vertical_resolution() & setup_resolution():
+        final int vUnits = (vdpi >= BASE_SEPARATION * 2 || hdpi >= BASE_SEPARATION * 2)
+                ? (BASE_SEPARATION * 2) // 720 for 720x360, 720x720, 1440x720
+                : vdpi;                 // 180 for 360x180, 360 for 360x360
+        final int pUnits = vUnits;      // page_management_units == vertical_units
+        final int hUnits = hdpi;        // horizontal_units == hdpi (360 / 720 / 1440)
+        final int vScale = vUnits / vdpi; // 2 for 720x360, 1 for all other modes
+
         final boolean mono = prefs.grayscale;
         final int numCh = mono ? 1 : 4;
         final int nozzles = mono ? NOZZLES_BLACK_MONO : NOZZLES_COLOR;
+        final int minNozzles = mono ? MIN_NOZZLES_BLACK_MONO : MIN_NOZZLES_COLOR;
 
-        // Printable area dimensions in points (1/72 in) and printer pixels (accounting for non-square hdpi/vdpi)
+        // Printable area dimensions in points (1/72 in) and printer pixels
         final int pageWidthPts = Math.max(144, (physWMils * 72) / 1000);
         final int pageHeightPts = Math.max(144, (physHMils * 72) / 1000);
         final int marginPts = prefs.borderless ? 0 : 9; // exact model_80.xml margins: 9pt (~3.17mm)
@@ -221,29 +243,33 @@ public final class Escp2L120Engine {
         final int padLeftPx = Math.max(0, (printableWidthPx - dstW) / 2);
         final int padTopPx = Math.max(0, (printableHeightPx - dstH) / 2);
 
-        // Pad active horizontal width to multiple of 8 pixels as required by ESC i (2bpp = 2 bytes per 8 pixels)
-        final int paddedPixels = ((dstW + 7) / 8) * 8;
-        final int bytesPerRow = (paddedPixels / 8) * 2;
+        // Exact escp2-driver.c send_print_command width per horizontal 360-DPI pass!
+        // lwidth = (dstW + horizontalPasses - 1) / horizontalPasses
+        // nwidth = 2 * ((lwidth + 7) / 8)
+        final int passPixels = (dstW + horizontalPasses - 1) / horizontalPasses;
+        final int passPaddedPixels = ((passPixels + 7) / 8) * 8;
+        final int passBytesPerRow = (passPaddedPixels / 8) * 2; // 2 bits per pixel
 
-        // 1. Emit Page Setup Commands (exact order from escp2-driver.c + model_80.xml)
-        emitPageHeader(sink, pageWidthPts, pageHeightPts, marginPts, hdpi, vdpi, prefs);
+        // 1. Emit Page Setup Commands (exact order & units from escp2-driver.c + model_80.xml)
+        emitPageHeader(sink, pageWidthPts, pageHeightPts, marginPts,
+                hdpi, vdpi, physXdpi, pUnits, vUnits, hUnits, prefs);
 
-        // 2. Setup Compact Rolling Ring Buffer (keeps memory < 9 MB even at 1440x720 Best Photo!)
-        //    NozzleSeparation=2 @ 360dpi => physical nozzle pitch = 1/180 inch.
-        //    At vdpi=180: rowStep=1; at vdpi=360: rowStep=2; at vdpi=720: rowStep=4.
-        final int rowStep = Math.max(1, vdpi / 180);
+        // 2. Setup Compact De-interleaved Rolling Ring Buffer (< 9 MB even at 1440x720 Best Photo!)
+        //    Stores each (channel c, horizontal pass hp) plane directly so emission needs zero bit repacking!
+        final int rowStep = Math.max(1, vdpi / (BASE_SEPARATION / NOZZLE_SEPARATION)); // 1@180, 2@360, 4@720
         final int[] chOffsetRows = new int[numCh];
         int maxChOffset = 0;
         for (int c = 0; c < numCh; c++) {
-            chOffsetRows[c] = (CH_OFFSET_360[c] * vdpi) / 360;
+            chOffsetRows[c] = (CH_OFFSET_360[c] * vdpi) / BASE_SEPARATION;
             if (chOffsetRows[c] > maxChOffset) maxChOffset = chOffsetRows[c];
         }
 
         final int blockSpan = nozzles * rowStep;
         final int ringSize = maxChOffset + blockSpan + 32;
-        final byte[][] ringPlanes = new byte[numCh][ringSize * bytesPerRow];
+        final int totalSubPlanes = numCh * horizontalPasses;
+        final byte[][] ringPlanes = new byte[totalSubPlanes][ringSize * passBytesPerRow];
 
-        // Floyd-Steinberg error diffusion buffers (width dstW only — ~100 KB total)
+        // Floyd-Steinberg error diffusion buffers (full horizontal width dstW — ~100 KB total)
         float[][] errCur = new float[numCh][dstW + 2];
         float[][] errNxt = new float[numCh][dstW + 2];
 
@@ -263,16 +289,19 @@ public final class Escp2L120Engine {
         final boolean mirror = prefs.mirrorImage;
 
         final int totalLogicalRows = dstH + maxChOffset;
-        final int leftPosUnits = ((marginPts * hdpi) / 72) + padLeftPx; // horizontal units = hdpi
+        final int leftPosUnits = ((marginPts * hUnits) / 72) + padLeftPx; // horizontal units = hUnits (hdpi)
 
         ByteArrayOutputStream bandOut = new ByteArrayOutputStream(65536);
-        byte[] rleScratch = new byte[bytesPerRow * 2 + 64];
-        byte[] zeroRow = new byte[bytesPerRow];
+        byte[] rleScratch = new byte[passBytesPerRow * 2 + 64];
+        byte[] zeroPassRow = new byte[passBytesPerRow];
+        final int zeroRleLen = packBitsEncode(zeroPassRow, 0, passBytesPerRow, rleScratch);
+        final byte[] zeroRowRle = Arrays.copyOf(rleScratch, zeroRleLen);
 
-        int halftonedUpTo = 0; // next image row [0..dstH) to halftone into ringPlanes
-        int lastHeadY = -padTopPx; // shifts first vertical advance down by padTopPx for vertical centering
+        int halftonedUpTo = 0;
+        int lastHeadY = -padTopPx;
+        boolean printedAnything = false;
 
-        // 3. Stream Interlaced MicroWeave ESC i Bands directly to USB!
+        // 3. Stream Interlaced MicroWeave ESC i Bands with Exact Horizontal Micro-Passes!
         for (int blockBase = 0; blockBase < totalLogicalRows; blockBase += blockSpan) {
             for (int sub = 0; sub < rowStep; sub++) {
                 if (cancelled != null && cancelled.get()) {
@@ -281,7 +310,7 @@ public final class Escp2L120Engine {
                 int headY = blockBase + sub;
                 if (headY >= totalLogicalRows) break;
 
-                // Halftone any rows needed by this carriage pass on-the-fly
+                // Halftone any rows needed by this vertical carriage position into de-interleaved ring planes
                 int neededRow = Math.min(dstH, headY + (nozzles - 1) * rowStep + 1);
                 while (halftonedUpTo < neededRow) {
                     if (cancelled != null && (halftonedUpTo & 31) == 0 && cancelled.get()) {
@@ -289,18 +318,18 @@ public final class Escp2L120Engine {
                     }
                     int y = halftonedUpTo;
                     int slot = y % ringSize;
-                    int rowBase = slot * bytesPerRow;
+                    int rowBase = slot * passBytesPerRow;
+                    for (int sp = 0; sp < totalSubPlanes; sp++) {
+                        Arrays.fill(ringPlanes[sp], rowBase, rowBase + passBytesPerRow, (byte) 0);
+                    }
                     for (int c = 0; c < numCh; c++) {
-                        Arrays.fill(ringPlanes[c], rowBase, rowBase + bytesPerRow, (byte) 0);
                         Arrays.fill(errNxt[c], 0f);
                     }
 
-                    // Fetch corresponding scanline from srcBitmap (cached if repeated at high VDPI)
                     int srcLineIdx = (int) (((long) y * effSrcH) / dstH);
                     if (srcLineIdx >= effSrcH) srcLineIdx = effSrcH - 1;
                     if (srcLineIdx != cachedSrcLineIdx) {
                         if (rotate90CW) {
-                            // 90° CW: portrait Y maps to landscape X (column srcLineIdx)
                             srcBitmap.getPixels(srcLineBuf, 0, 1, srcLineIdx, 0, 1, srcH);
                         } else {
                             srcBitmap.getPixels(srcLineBuf, 0, srcW, 0, srcLineIdx, srcW, 1);
@@ -312,7 +341,6 @@ public final class Escp2L120Engine {
                         int effX = mirror ? (dstW - 1 - x) : x;
                         int sx = (int) (((long) effX * effSrcW) / dstW);
                         if (sx >= effSrcW) sx = effSrcW - 1;
-                        // For 90° CW, portrait X (0..effSrcW-1) maps to bottom..top of landscape column (srcH-1..0)
                         int argb = rotate90CW ? srcLineBuf[srcH - 1 - sx] : srcLineBuf[sx];
 
                         int a = (argb >>> 24) & 0xFF;
@@ -355,8 +383,11 @@ public final class Escp2L120Engine {
                             yVal = clamp01(rawY - rem + yAdj);
                         }
 
-                        int byteIdx = rowBase + (x >> 2);
-                        int shift = 6 - ((x & 3) << 1);
+                        // De-interleave pixel x directly into horizontal micro-pass hp at 360-DPI column px
+                        int hp = (horizontalPasses == 1) ? 0 : (x % horizontalPasses);
+                        int px = (horizontalPasses == 1) ? x : (x / horizontalPasses);
+                        int byteIdx = rowBase + (px >> 2);
+                        int shift = 6 - ((px & 3) << 1);
 
                         for (int c = 0; c < numCh; c++) {
                             float val = (c == 0 ? kVal : (c == 1 ? cVal : (c == 2 ? mVal : yVal))) + errCur[c][x + 1];
@@ -380,7 +411,7 @@ public final class Escp2L120Engine {
                             }
 
                             if (dropCode != 0) {
-                                ringPlanes[c][byteIdx] |= (byte) (dropCode << shift);
+                                ringPlanes[c * horizontalPasses + hp][byteIdx] |= (byte) (dropCode << shift);
                             }
                             float err = val - outLevel;
                             errCur[c][x + 2] += err * (7f / 16f);
@@ -390,80 +421,81 @@ public final class Escp2L120Engine {
                         }
                     }
 
-                    // Swap error diffusion rows
                     float[][] tmp = errCur;
                     errCur = errNxt;
                     errNxt = tmp;
                     halftonedUpTo++;
                 }
 
-                // Determine active channels in this carriage pass
-                boolean anyChannelActive = false;
-                bandOut.reset();
+                // Emit each horizontal micro-pass (hp = 0 .. horizontalPasses - 1) at this vertical headY
+                for (int hp = 0; hp < horizontalPasses; hp++) {
+                    boolean anyChannelActive = false;
+                    bandOut.reset();
 
-                for (int c = 0; c < numCh; c++) {
-                    int firstActiveNozzle = -1;
-                    int lastActiveNozzle = -1;
-                    int off = chOffsetRows[c];
-                    byte[] plane = ringPlanes[c];
+                    for (int c = 0; c < numCh; c++) {
+                        int off = chOffsetRows[c];
+                        byte[] plane = ringPlanes[c * horizontalPasses + hp];
+                        boolean hasInk = false;
 
-                    for (int n = 0; n < nozzles; n++) {
-                        int r = headY - off + n * rowStep;
-                        if (r >= 0 && r < dstH) {
-                            int rSlot = r % ringSize;
-                            if (!isRowBlank(plane, rSlot * bytesPerRow, bytesPerRow)) {
-                                if (firstActiveNozzle < 0) firstActiveNozzle = n;
-                                lastActiveNozzle = n;
+                        for (int n = 0; n < nozzles; n++) {
+                            int r = headY - off + n * rowStep;
+                            if (r >= 0 && r < dstH) {
+                                int rSlot = r % ringSize;
+                                if (!isRowBlank(plane, rSlot * passBytesPerRow, passBytesPerRow)) {
+                                    hasInk = true;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if (firstActiveNozzle < 0) continue;
+                        if (!hasInk) continue;
 
-                    if (!anyChannelActive) {
-                        int delta = headY - lastHeadY;
-                        if (delta > 0 || headY == 0) {
-                            // ESC ( v 04 00 <delta32> (units = vdpi)
+                        if (!anyChannelActive) {
+                            // Exact escp2-driver.c set_vertical_position + model_80 <sendZeroAdvance/>!
+                            // Always emit ESC ( v for each new pass (delta=0 between horizontal micro-passes!)
+                            int deltaRows = Math.max(0, headY - lastHeadY);
+                            int deltaVUnits = deltaRows * vScale;
                             bandOut.write(0x1B); bandOut.write('('); bandOut.write('v');
                             writeLe16(bandOut, 4);
-                            writeLe32(bandOut, Math.max(0, delta));
+                            writeLe32(bandOut, deltaVUnits);
                             lastHeadY = headY;
+                            anyChannelActive = true;
+                            printedAnything = true;
                         }
-                        anyChannelActive = true;
-                    }
 
-                    // Horizontal start position: ESC ( $ 04 00 <pos32>
-                    if (leftPosUnits > 0) {
-                        bandOut.write(0x1B); bandOut.write('('); bandOut.write('$');
-                        writeLe16(bandOut, 4);
-                        writeLe32(bandOut, leftPosUnits);
-                    }
-
-                    // Emit ESC i <color> <compress=1> <bits=2> <bytesPerRow le16> <numLines le16>
-                    int lineCount = lastActiveNozzle + 1;
-                    bandOut.write(0x1B); bandOut.write('i');
-                    bandOut.write(CH_COLOR_CODE[c] & 0xFF);
-                    bandOut.write(0x01); // TIFF PackBits RLE compression ON
-                    bandOut.write(0x02); // 2 bits per pixel (variable droplet)
-                    writeLe16(bandOut, bytesPerRow);
-                    writeLe16(bandOut, lineCount);
-
-                    for (int n = 0; n < lineCount; n++) {
-                        int r = headY - off + n * rowStep;
-                        if (r >= 0 && r < dstH) {
-                            int rSlot = r % ringSize;
-                            int rleLen = packBitsEncode(plane, rSlot * bytesPerRow, bytesPerRow, rleScratch);
-                            bandOut.write(rleScratch, 0, rleLen);
-                        } else {
-                            int rleLen = packBitsEncode(zeroRow, 0, bytesPerRow, rleScratch);
-                            bandOut.write(rleScratch, 0, rleLen);
+                        // Horizontal start position shifted by +hp micro-dot in hUnits (1/720" or 1/1440")
+                        int posUnits = leftPosUnits + hp;
+                        if (posUnits > 0) {
+                            bandOut.write(0x1B); bandOut.write('('); bandOut.write('$');
+                            writeLe16(bandOut, 4);
+                            writeLe32(bandOut, posUnits);
                         }
-                    }
-                    bandOut.write(0x0D); // Carriage return between color passes at same Y
-                }
 
-                if (anyChannelActive && bandOut.size() > 0) {
-                    byte[] chunk = bandOut.toByteArray();
-                    sink.write(chunk, 0, chunk.length);
+                        // Emit ESC i <color> <compress=1> <bits=2> <passBytesPerRow le16> <minNozzles le16>
+                        // Exact escp2-driver.c: always pad nlines to minNozzles (60 color / 180 mono)!
+                        bandOut.write(0x1B); bandOut.write('i');
+                        bandOut.write(CH_COLOR_CODE[c] & 0xFF);
+                        bandOut.write(0x01); // TIFF PackBits RLE compression ON
+                        bandOut.write(0x02); // 2 bits per pixel (variable droplet)
+                        writeLe16(bandOut, passBytesPerRow);
+                        writeLe16(bandOut, minNozzles);
+
+                        for (int n = 0; n < minNozzles; n++) {
+                            int r = (n < nozzles) ? (headY - off + n * rowStep) : -1;
+                            if (r >= 0 && r < dstH) {
+                                int rSlot = r % ringSize;
+                                int rleLen = packBitsEncode(plane, rSlot * passBytesPerRow, passBytesPerRow, rleScratch);
+                                bandOut.write(rleScratch, 0, rleLen);
+                            } else {
+                                bandOut.write(zeroRowRle, 0, zeroRowRle.length);
+                            }
+                        }
+                        bandOut.write(0x0D); // Carriage return between color channels
+                    }
+
+                    if (anyChannelActive && bandOut.size() > 0) {
+                        byte[] chunk = bandOut.toByteArray();
+                        sink.write(chunk, 0, chunk.length);
+                    }
                 }
 
                 if (progress != null) {
@@ -473,25 +505,30 @@ public final class Escp2L120Engine {
             }
         }
 
-        // 4. Form Feed (eject sheet)
-        sink.write(new byte[]{0x0C}, 0, 1);
+        // 4. Form Feed (eject sheet) — matching escp2-driver.c stpi_escp2_terminate_page
+        if (!printedAnything) {
+            sink.write(new byte[]{0x0A, 0x0C}, 0, 2);
+        } else {
+            sink.write(new byte[]{0x0C}, 0, 1);
+        }
         if (progress != null) progress.onProgress(1.0f);
     }
 
     private static void emitPageHeader(OutputSink sink, int pageWpts, int pageHpts, int marginPts,
-                                       int hdpi, int vdpi, DriverPrefs prefs) throws IOException {
+                                       int hdpi, int vdpi, int physXdpi,
+                                       int pUnits, int vUnits, int hUnits, DriverPrefs prefs) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream(256);
         // Reset page state
         out.write(0x1B); out.write('@');
         // ESC ( G 01 00 01 — Enter Graphics Mode
         out.write(0x1B); out.write('('); out.write('G'); writeLe16(out, 1); out.write(0x01);
 
-        // ESC ( U 05 00 P V H baseLo baseHi — Extended Unit Setup
-        // base = 1440; pageUnit = 1440/360 = 4; vUnit = 1440/vdpi; hUnit = 1440/hdpi
+        // ESC ( U 05 00 P V H baseLo baseHi — Extended Unit Setup (exact print-escp2.c setup_resolution)
+        // unit_scale = 2880; P = 2880/pUnits; V = 2880/vUnits; H = 2880/hUnits
         out.write(0x1B); out.write('('); out.write('U'); writeLe16(out, 5);
-        out.write((UNIT_SCALE / PAGE_UNITS) & 0xFF);
-        out.write((UNIT_SCALE / vdpi) & 0xFF);
-        out.write((UNIT_SCALE / hdpi) & 0xFF);
+        out.write((UNIT_SCALE / pUnits) & 0xFF);
+        out.write((UNIT_SCALE / vUnits) & 0xFF);
+        out.write((UNIT_SCALE / hUnits) & 0xFF);
         writeLe16(out, UNIT_SCALE);
 
         // ESC ( K 02 00 00 <1=mono, 2=color>
@@ -503,11 +540,12 @@ public final class Escp2L120Engine {
         out.write(0x1B); out.write('('); out.write('i'); writeLe16(out, 1); out.write(0x00);
 
         // ESC U <0=bidirectional high speed, 1=unidirectional precision/quiet>
+        // Matches escp2_set_printhead_speed: unidir when hdpi*vdpi >= 1036800 or quiet/user unidir
         boolean unidir = !prefs.highSpeedBidir || prefs.quietMode || (hdpi * vdpi >= 1036800);
         out.write(0x1B); out.write('U'); out.write(unidir ? 0x01 : 0x00);
 
-        // ESC ( s 01 00 02 — Quiet / Reduced Carriage Speed
-        if (prefs.quietMode) {
+        // ESC ( s 01 00 02 — Reduced Carriage Speed for Quiet Mode or high-DPI unidirectional alignment
+        if (prefs.quietMode || (unidir && hdpi > physXdpi)) {
             out.write(0x1B); out.write('('); out.write('s'); writeLe16(out, 1); out.write(0x02);
         }
 
@@ -517,28 +555,30 @@ public final class Escp2L120Engine {
         out.write(prefs.getInkType() & 0xFF);
 
         // ESC ( D 04 00 <14400 le16> <yres> <xres> — Printhead Resolution Cookie
-        int yres = (RES_SCALE * 2) / 360; // = 80 (exact model_80 nozzleSep=2 / baseSep=360)
-        int xres = RES_SCALE / hdpi;
+        // CRITICAL: xres MUST use physical_xdpi (360 -> 40), NEVER 720 (20) or 1440 (10) on L120/L121!
+        int yres = (RES_SCALE * NOZZLE_SEPARATION) / BASE_SEPARATION; // = 80
+        int xres = RES_SCALE / physXdpi;                               // = 40
         out.write(0x1B); out.write('('); out.write('D'); writeLe16(out, 4);
         writeLe16(out, RES_SCALE);
         out.write(yres & 0xFF);
         out.write(xres & 0xFF);
 
-        // ESC ( C 04 00 <pageHeight32> — Page Length in PAGE_UNITS (360 dpi)
-        int pageLenUnits = ((pageHpts + EXTRA_BOTTOM_PTS) * PAGE_UNITS) / 72;
+        // ESC ( C 04 00 <pageHeight32> — Page Length in pUnits
+        int pageLenUnits = ((pageHpts + EXTRA_BOTTOM_PTS) * pUnits) / 72;
         out.write(0x1B); out.write('('); out.write('C'); writeLe16(out, 4);
         writeLe32(out, pageLenUnits);
 
-        // ESC ( c 08 00 <top32> <bottom32> — Vertical Margins in PAGE_UNITS (360 dpi)
-        // Matches escp2-driver.c escp2_set_margins + model_80.xml initialVerticalOffset (-240)
-        int topUnits = ((marginPts * PAGE_UNITS) / 72) + INITIAL_VERTICAL_OFFSET_360;
-        int botUnits = ((pageHpts - marginPts) * PAGE_UNITS) / 72;
+        // ESC ( c 08 00 <top32> <bottom32> — Vertical Margins in pUnits
+        // Matches escp2-driver.c escp2_set_margins + model_80.xml initialVerticalOffset (-240 @ 360dpi)
+        int initVOff = (INITIAL_VERTICAL_OFFSET_360 * pUnits) / BASE_SEPARATION;
+        int topUnits = ((marginPts * pUnits) / 72) + initVOff;
+        int botUnits = ((pageHpts - marginPts) * pUnits) / 72;
         out.write(0x1B); out.write('('); out.write('c'); writeLe16(out, 8);
         writeLe32(out, topUnits);
         writeLe32(out, botUnits);
 
-        // ESC ( S 08 00 <width32> <height32> — Paper Dimensions
-        int pageWUnits = (pageWpts * PAGE_UNITS) / 72;
+        // ESC ( S 08 00 <width32> <height32> — Paper Dimensions in pUnits
+        int pageWUnits = (pageWpts * pUnits) / 72;
         out.write(0x1B); out.write('('); out.write('S'); writeLe16(out, 8);
         writeLe32(out, pageWUnits);
         writeLe32(out, pageLenUnits);

@@ -1,6 +1,6 @@
 id=muyu_epson_l121
 name=Native Epson L120 / L121 Printer Driver & Maintenance Suite
-version=v1.0.1
-versionCode=101
+version=v1.0.2
+versionCode=102
 author=ThenGB
 description=Native Android PrintService & full hardware Maintenance Suite for Seiko Epson L120 / L121 over USB OTG (ESC/P2 2000 4-color CMYK variable-drop raster ported from Gutenprint model_80 + c82, Nozzle Check, Head Cleaning, Power Ink Flushing, 4-pass Print Head Alignment + EEPROM Save, F4/A4/Photo sizes, Color Correction). Zero third-party apps (no NokoPrint) required.

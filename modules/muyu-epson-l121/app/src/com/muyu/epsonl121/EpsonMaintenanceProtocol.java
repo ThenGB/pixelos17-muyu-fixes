@@ -240,25 +240,43 @@ public final class EpsonMaintenanceProtocol {
         c.drawText("CMYK Nozzle & Color Registration Swatches:", m + 50 * s, y, p);
         y += 45 * s;
 
-        int[] colors = new int[]{Color.CYAN, Color.MAGENTA, Color.YELLOW, Color.BLACK, Color.RED, Color.GREEN, Color.BLUE};
-        String[] labels = new String[]{"Cyan", "Magenta", "Yellow", "Black", "Red", "Green", "Blue"};
+        int[] colors = new int[]{Color.CYAN, Color.MAGENTA, Color.YELLOW, Color.BLACK, Color.RED, Color.GREEN, Color.BLUE, 0xFF40A0FF, 0xFFEBB996};
+        String[] labels = new String[]{"Cyan", "Magenta", "Yellow", "Black", "Red", "Green", "Blue", "Sky", "Skin"};
         float barW = (widthPx - 2 * m - 100 * s) / colors.length;
         for (int i = 0; i < colors.length; i++) {
             float x0 = m + 50 * s + i * barW;
-            p.setShader(new LinearGradient(x0, y, x0, y + 360 * s, colors[i], Color.WHITE, Shader.TileMode.CLAMP));
-            c.drawRect(x0 + 8 * s, y, x0 + barW - 8 * s, y + 360 * s, p);
+            p.setShader(new LinearGradient(x0, y, x0, y + 340 * s, colors[i], Color.WHITE, Shader.TileMode.CLAMP));
+            c.drawRect(x0 + 6 * s, y, x0 + barW - 6 * s, y + 340 * s, p);
             p.setShader(null);
             p.setColor(Color.BLACK);
             p.setStyle(Paint.Style.STROKE);
             p.setStrokeWidth(Math.max(1f, 3f * s));
-            c.drawRect(x0 + 8 * s, y, x0 + barW - 8 * s, y + 360 * s, p);
+            c.drawRect(x0 + 6 * s, y, x0 + barW - 6 * s, y + 340 * s, p);
             p.setStyle(Paint.Style.FILL);
-            p.setTextSize(36 * s);
-            c.drawText(labels[i], x0 + 22 * s, y + 415 * s, p);
+            p.setTextSize(32 * s);
+            c.drawText(labels[i], x0 + 14 * s, y + 390 * s, p);
+        }
+
+        // Grayscale 10%..100% Step Wedge (verifies dot-gain linearity & pure-K neutral balance)
+        y += 445 * s;
+        float stepW = (widthPx - 2 * m - 100 * s) / 10f;
+        for (int i = 0; i < 10; i++) {
+            int gVal = Math.round(255f * (1f - (i + 1) / 10f));
+            float x0 = m + 50 * s + i * stepW;
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(Color.rgb(gVal, gVal, gVal));
+            c.drawRect(x0 + 4 * s, y, x0 + stepW - 4 * s, y + 100 * s, p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setColor(Color.BLACK);
+            p.setStrokeWidth(Math.max(1f, 2f * s));
+            c.drawRect(x0 + 4 * s, y, x0 + stepW - 4 * s, y + 100 * s, p);
+            p.setStyle(Paint.Style.FILL);
+            p.setTextSize(28 * s);
+            c.drawText(((i + 1) * 10) + "%", x0 + 18 * s, y + 142 * s, p);
         }
 
         // Fine Text Sharpness & Vertical Alignment Lines
-        y += 510 * s;
+        y += 220 * s;
         p.setColor(Color.BLACK);
         p.setTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD));
         p.setTextSize(48 * s);

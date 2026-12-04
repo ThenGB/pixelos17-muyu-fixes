@@ -32,17 +32,18 @@ public final class DriverPrefs {
             "Best Photo (1440×720 dpi — Ultra Fine)"
     };
 
-    // Calibrated base ink density per resolution (derived from model_80.xml escp2_density
-    // scaled to physical Epson L120/L121 MicroPiezo droplet volumes so high DPI never over-inks)
+    // Calibrated base ink density per resolution for Epson 664 dye ink (L120/L121):
+    // Scaled proportionally to physical dots/in² × drop volume so High (720x360) has EXACT same
+    // ink volume/in² as Standard (360x360) and Photo/Best Photo stay bright, crisp & dry!
     public static final float[] QUALITY_BASE_DENSITY = new float[]{
-            0.88f, // Draft 360x180 (180 vdpi single large drop)
-            0.78f, // Standard 360x360 (balanced crisp text & dry plain paper)
-            0.50f, // High 720x360 (2x horizontal dots -> model_80 escp2_density 0.60)
-            0.50f, // Photo 720x720 (4x dots @ ink_type 17 -> model_80 escp2_density 0.60)
-            0.42f  // Best Photo 1440x720 (8x dots @ ink_type 18 -> model_80 escp2_density 0.512)
+            0.85f, // Draft 360x180 (0.5x dots, ink_type 16 single drop)
+            0.72f, // Standard 360x360 (1x dots, ink_type 16)
+            0.36f, // High 720x360 (2x dots, SAME ink_type 16 -> exact 0.5x of Standard!)
+            0.42f, // Photo 720x720 (4x dots, ink_type 17 smaller drops)
+            0.36f  // Best Photo 1440x720 (8x dots, ink_type 18 ultra-fine 3-drop)
     };
 
-    // Media Types + exact Gutenprint media/c82.xml FeedSequence, Density, GCR, Gamma & Total Ink Limit
+    // Media Types + exact Gutenprint media/c82.xml FeedSequence, GCR, Gamma & Epson 664 dye densities
     public static final String[] MEDIA_LABELS = new String[]{
             "Plain Paper",
             "Plain Paper (Fast Load)",
@@ -57,14 +58,14 @@ public final class DriverPrefs {
             1, 5, 7, 7, 6, 8, 4, 2
     };
     public static final float[] MEDIA_DENSITY = new float[]{
-            1.000f, // Plain Paper
-            1.000f, // Plain Paper (Fast Load)
-            0.900f, // Epson Matte Paper
-            0.950f, // Photo Quality Inkjet Paper
-            0.833f, // Photo Paper Glossy (exact c82.xml)
-            0.833f, // Premium Glossy Photo Paper (exact c82.xml)
-            1.000f, // Envelope
-            1.000f  // Postcard
+            0.820f, // Plain Paper (Epson 664 dye absorbs deeply on uncoated HVS -> prevents dark/heavy print)
+            0.820f, // Plain Paper (Fast Load)
+            0.880f, // Epson Matte Paper
+            0.900f, // Photo Quality Inkjet Paper
+            0.850f, // Photo Paper Glossy
+            0.850f, // Premium Glossy Photo Paper
+            0.820f, // Envelope
+            0.860f  // Postcard
     };
     public static final float[] MEDIA_GCR_LOWER = new float[]{
             0.050f, 0.050f, 0.075f, 0.075f, 0.150f, 0.150f, 0.050f, 0.050f

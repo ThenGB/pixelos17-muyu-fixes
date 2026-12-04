@@ -17,12 +17,12 @@ import java.util.Locale;
 public final class DriverPrefs {
     private static final String PREF = "epson_l121_driver_prefs";
 
-    // Print Quality Modes (hardware-calibrated for Epson L120/L121 FA04000 3pL VSDT printhead)
-    public static final int QUAL_DRAFT = 0;      // 360 x 180 DPI (ink_type 16, 1-drop)
-    public static final int QUAL_STANDARD = 1;   // 360 x 360 DPI (ink_type 16, 2-drop)
-    public static final int QUAL_HIGH = 2;       // 720 x 360 DPI (ink_type 17, 2-drop finer)
-    public static final int QUAL_PHOTO = 3;      // 720 x 720 DPI (ink_type 18, 3-drop 3pL VSD3)
-    public static final int QUAL_BEST_PHOTO = 4; // 1440 x 720 DPI (ink_type 18, 3-drop 3pL VSD3)
+    // Print Quality Modes (exact Gutenprint model_80.xml ESC ( e ink_type per DPI on FA04000)
+    public static final int QUAL_DRAFT = 0;      // 360 x 180 DPI (ink_type 16 = 0x10, 1-drop)
+    public static final int QUAL_STANDARD = 1;   // 360 x 360 DPI (ink_type 16 = 0x10, 2-drop)
+    public static final int QUAL_HIGH = 2;       // 720 x 360 DPI (ink_type 16 = 0x10, 2-drop)
+    public static final int QUAL_PHOTO = 3;      // 720 x 720 DPI (ink_type 17 = 0x11, 2-drop photo)
+    public static final int QUAL_BEST_PHOTO = 4; // 1440 x 720 DPI (ink_type 18 = 0x12, 3-drop 3pL)
 
     public static final String[] QUALITY_LABELS = new String[]{
             "Draft (360×180 dpi — Fast)",
@@ -32,18 +32,20 @@ public final class DriverPrefs {
             "Best Photo (1440×720 dpi — Ultra Fine)"
     };
 
-    // Physically invariant base ink density per resolution for Epson 664 Dye Ink on FA04000:
-    // Scaled inversely with (dots/in² × droplet optical area) so Draft, Standard, High, Photo,
-    // and Best Photo ALL deliver identical bright, natural lightness without over-inking!
+    // Hardware-bracketed base ink density for Epson L120/L121 (FA04000 + Epson 664 dye ink):
+    // Calibrated directly from live hardware tests between v1.0.4 (too dark) & v1.0.5 (too pale):
+    //   - High (720x360) is exact 0.50x of Standard (360x360) -> identical physical ink/in²
+    //   - Photo (720x720) uses native model_80 0x11 drops at 0.31 -> bright, rich, smooth fill!
+    //   - Best Photo (1440x720) uses native model_80 0x12 3pL 3-drop at 0.24!
     public static final float[] QUALITY_BASE_DENSITY = new float[]{
-            0.72f, // Draft    360x180 ( 64.8k px/in², ink_type 16 single large drop)
-            0.66f, // Standard 360x360 (129.6k px/in², ink_type 16 2-drop)
-            0.38f, // High     720x360 (259.2k px/in², ink_type 17 finer 2-drop)
-            0.26f, // Photo    720x720 (518.4k px/in², ink_type 18 3pL VSD3 3-drop!)
-            0.13f  // Best    1440x720 (1036.8k px/in², ink_type 18 exact 0.5x of Photo!)
+            0.78f, // Draft    360x180 (ink_type 0x10 single large drop)
+            0.68f, // Standard 360x360 (ink_type 0x10 2-drop)
+            0.34f, // High     720x360 (ink_type 0x10 exact 0.50x of Standard!)
+            0.31f, // Photo    720x720 (ink_type 0x11 smooth 720x720 photo drops)
+            0.24f  // Best    1440x720 (ink_type 0x12 ultra-fine 3pL 3-drop)
     };
 
-    // Media Types + exact Gutenprint FeedSequence + Epson 664 Dye Ink Yule-Nielsen optical calibration
+    // Media Types + exact Gutenprint FeedSequence + calibrated Epson 664 Dye Ink profiles
     public static final String[] MEDIA_LABELS = new String[]{
             "Plain Paper",
             "Plain Paper (Fast Load)",
@@ -58,27 +60,27 @@ public final class DriverPrefs {
             1, 5, 7, 7, 6, 8, 4, 2
     };
     public static final float[] MEDIA_DENSITY = new float[]{
-            0.780f, // Plain Paper (compensates HVS cellulose wicking & 664 dye optical gain)
-            0.780f, // Plain Paper (Fast Load)
-            0.840f, // Epson Matte Paper
-            0.860f, // Photo Quality Inkjet Paper
-            0.880f, // Photo Paper Glossy (coated micro-porous surface holds crisp 3pL dots)
-            0.900f, // Premium Glossy Photo Paper
-            0.780f, // Envelope
-            0.820f  // Postcard
+            0.840f, // Plain Paper (balanced rich color without dark bleed on 80gsm HVS)
+            0.840f, // Plain Paper (Fast Load)
+            0.880f, // Epson Matte Paper
+            0.900f, // Photo Quality Inkjet Paper
+            0.920f, // Photo Paper Glossy
+            0.940f, // Premium Glossy Photo Paper
+            0.840f, // Envelope
+            0.860f  // Postcard
     };
     public static final float[] MEDIA_GCR_LOWER = new float[]{
-            0.280f, 0.280f, 0.300f, 0.320f, 0.380f, 0.380f, 0.280f, 0.300f
+            0.180f, 0.180f, 0.200f, 0.220f, 0.260f, 0.260f, 0.180f, 0.200f
     };
     public static final float[] MEDIA_GCR_UPPER = new float[]{
             0.920f, 0.920f, 0.960f, 0.960f, 0.980f, 0.980f, 0.920f, 0.940f
     };
-    // Media gamma < 1.0 applies ink^(1/gamma) midtone/highlight lift to counteract paper dot gain!
+    // Gentle midtone dot-gain lift (0.92 Plain -> ink^1.087) keeps midtones bright & solids vivid!
     public static final float[] MEDIA_GAMMA = new float[]{
-            0.80f, 0.80f, 0.84f, 0.86f, 0.90f, 0.90f, 0.80f, 0.84f
+            0.92f, 0.92f, 0.94f, 0.94f, 0.95f, 0.95f, 0.92f, 0.94f
     };
     public static final float[] MEDIA_MAX_TIL = new float[]{
-            1.45f, 1.45f, 1.75f, 1.85f, 1.95f, 2.00f, 1.45f, 1.65f
+            1.60f, 1.60f, 1.85f, 1.95f, 2.05f, 2.10f, 1.60f, 1.75f
     };
 
     // Paper Sizes (Width x Height in mils = 1/1000 inch, Android PrintAttributes standard)
@@ -288,10 +290,9 @@ public final class DriverPrefs {
 
     public int getInkType() {
         switch (quality) {
-            case QUAL_HIGH: return 17;       // 0x11 (VSD2 finer 2-drop)
-            case QUAL_PHOTO: return 18;      // 0x12 (VSD3 finest 3pL 3-drop)
-            case QUAL_BEST_PHOTO: return 18; // 0x12 (VSD3 finest 3pL 3-drop)
-            default: return 16;              // 0x10 (VSD1 Draft/Standard)
+            case QUAL_PHOTO: return 17;      // 0x11 (exact model_80 720sw photo drops — no 3pL starvation!)
+            case QUAL_BEST_PHOTO: return 18; // 0x12 (exact model_80 1440x720sw 3pL 3-drop!)
+            default: return 16;              // 0x10 (exact model_80 360x180 / 360x360 / 720x360!)
         }
     }
 

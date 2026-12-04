@@ -1,6 +1,6 @@
 #!/system/bin/sh
 ui_print "============================================================"
-ui_print " Native Epson L120 / L121 Printer Driver & Maintenance v1.0.4"
+ui_print " Native Epson L120 / L121 Printer Driver & Maintenance v1.0.5"
 ui_print " Native Android PrintService • USB OTG ESC/P2 • Zero NokoPrint"
 ui_print "============================================================"
 

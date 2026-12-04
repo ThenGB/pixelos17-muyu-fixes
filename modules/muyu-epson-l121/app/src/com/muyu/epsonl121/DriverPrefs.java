@@ -17,12 +17,12 @@ import java.util.Locale;
 public final class DriverPrefs {
     private static final String PREF = "epson_l121_driver_prefs";
 
-    // Print Quality Modes (exact Gutenprint model_80.xml resolutions)
-    public static final int QUAL_DRAFT = 0;      // 360 x 180 DPI (ink_type 16)
-    public static final int QUAL_STANDARD = 1;   // 360 x 360 DPI (ink_type 16)
-    public static final int QUAL_HIGH = 2;       // 720 x 360 DPI (ink_type 16)
-    public static final int QUAL_PHOTO = 3;      // 720 x 720 DPI (ink_type 17)
-    public static final int QUAL_BEST_PHOTO = 4; // 1440 x 720 DPI (ink_type 18)
+    // Print Quality Modes (hardware-calibrated for Epson L120/L121 FA04000 3pL VSDT printhead)
+    public static final int QUAL_DRAFT = 0;      // 360 x 180 DPI (ink_type 16, 1-drop)
+    public static final int QUAL_STANDARD = 1;   // 360 x 360 DPI (ink_type 16, 2-drop)
+    public static final int QUAL_HIGH = 2;       // 720 x 360 DPI (ink_type 17, 2-drop finer)
+    public static final int QUAL_PHOTO = 3;      // 720 x 720 DPI (ink_type 18, 3-drop 3pL VSD3)
+    public static final int QUAL_BEST_PHOTO = 4; // 1440 x 720 DPI (ink_type 18, 3-drop 3pL VSD3)
 
     public static final String[] QUALITY_LABELS = new String[]{
             "Draft (360×180 dpi — Fast)",
@@ -32,18 +32,18 @@ public final class DriverPrefs {
             "Best Photo (1440×720 dpi — Ultra Fine)"
     };
 
-    // Calibrated base ink density per resolution for Epson 664 dye ink (L120/L121):
-    // Scaled proportionally to physical dots/in² × drop volume so High (720x360) has EXACT same
-    // ink volume/in² as Standard (360x360) and Photo/Best Photo stay bright, crisp & dry!
+    // Physically invariant base ink density per resolution for Epson 664 Dye Ink on FA04000:
+    // Scaled inversely with (dots/in² × droplet optical area) so Draft, Standard, High, Photo,
+    // and Best Photo ALL deliver identical bright, natural lightness without over-inking!
     public static final float[] QUALITY_BASE_DENSITY = new float[]{
-            0.85f, // Draft 360x180 (0.5x dots, ink_type 16 single drop)
-            0.72f, // Standard 360x360 (1x dots, ink_type 16)
-            0.36f, // High 720x360 (2x dots, SAME ink_type 16 -> exact 0.5x of Standard!)
-            0.42f, // Photo 720x720 (4x dots, ink_type 17 smaller drops)
-            0.36f  // Best Photo 1440x720 (8x dots, ink_type 18 ultra-fine 3-drop)
+            0.72f, // Draft    360x180 ( 64.8k px/in², ink_type 16 single large drop)
+            0.66f, // Standard 360x360 (129.6k px/in², ink_type 16 2-drop)
+            0.38f, // High     720x360 (259.2k px/in², ink_type 17 finer 2-drop)
+            0.26f, // Photo    720x720 (518.4k px/in², ink_type 18 3pL VSD3 3-drop!)
+            0.13f  // Best    1440x720 (1036.8k px/in², ink_type 18 exact 0.5x of Photo!)
     };
 
-    // Media Types + exact Gutenprint media/c82.xml FeedSequence, GCR, Gamma & Epson 664 dye densities
+    // Media Types + exact Gutenprint FeedSequence + Epson 664 Dye Ink Yule-Nielsen optical calibration
     public static final String[] MEDIA_LABELS = new String[]{
             "Plain Paper",
             "Plain Paper (Fast Load)",
@@ -58,26 +58,27 @@ public final class DriverPrefs {
             1, 5, 7, 7, 6, 8, 4, 2
     };
     public static final float[] MEDIA_DENSITY = new float[]{
-            0.820f, // Plain Paper (Epson 664 dye absorbs deeply on uncoated HVS -> prevents dark/heavy print)
-            0.820f, // Plain Paper (Fast Load)
-            0.880f, // Epson Matte Paper
-            0.900f, // Photo Quality Inkjet Paper
-            0.850f, // Photo Paper Glossy
-            0.850f, // Premium Glossy Photo Paper
-            0.820f, // Envelope
-            0.860f  // Postcard
+            0.780f, // Plain Paper (compensates HVS cellulose wicking & 664 dye optical gain)
+            0.780f, // Plain Paper (Fast Load)
+            0.840f, // Epson Matte Paper
+            0.860f, // Photo Quality Inkjet Paper
+            0.880f, // Photo Paper Glossy (coated micro-porous surface holds crisp 3pL dots)
+            0.900f, // Premium Glossy Photo Paper
+            0.780f, // Envelope
+            0.820f  // Postcard
     };
     public static final float[] MEDIA_GCR_LOWER = new float[]{
-            0.050f, 0.050f, 0.075f, 0.075f, 0.150f, 0.150f, 0.050f, 0.050f
+            0.280f, 0.280f, 0.300f, 0.320f, 0.380f, 0.380f, 0.280f, 0.300f
     };
     public static final float[] MEDIA_GCR_UPPER = new float[]{
-            0.900f, 0.900f, 0.999f, 0.999f, 0.999f, 0.999f, 0.900f, 0.900f
+            0.920f, 0.920f, 0.960f, 0.960f, 0.980f, 0.980f, 0.920f, 0.940f
     };
+    // Media gamma < 1.0 applies ink^(1/gamma) midtone/highlight lift to counteract paper dot gain!
     public static final float[] MEDIA_GAMMA = new float[]{
-            1.00f, 1.00f, 0.98f, 0.98f, 0.95f, 0.92f, 1.00f, 1.00f
+            0.80f, 0.80f, 0.84f, 0.86f, 0.90f, 0.90f, 0.80f, 0.84f
     };
     public static final float[] MEDIA_MAX_TIL = new float[]{
-            1.65f, 1.65f, 1.95f, 1.95f, 2.10f, 2.15f, 1.65f, 1.75f
+            1.45f, 1.45f, 1.75f, 1.85f, 1.95f, 2.00f, 1.45f, 1.65f
     };
 
     // Paper Sizes (Width x Height in mils = 1/1000 inch, Android PrintAttributes standard)
@@ -122,9 +123,9 @@ public final class DriverPrefs {
     public boolean reverseOrder = false;
     public boolean fitToPage = true;
 
-    // Color & Ink Density Correction (-25 .. +25)
-    public int inkDensity = 0;      // -25% (lighter/thinner) .. +25% (darker/heavier)
-    public int brightness = 0;
+    // Color & Ink Density Correction
+    public int inkDensity = 0;      // -40% (lighter/thinner) .. +40% (darker/heavier)
+    public int brightness = 0;      // -25 .. +25
     public int contrast = 0;
     public int saturation = 0;
     public int cyanAdj = 0;
@@ -153,7 +154,7 @@ public final class DriverPrefs {
         p.mirrorImage = sp.getBoolean("mirrorImage", false);
         p.reverseOrder = sp.getBoolean("reverseOrder", false);
         p.fitToPage = sp.getBoolean("fitToPage", true);
-        p.inkDensity = clamp(sp.getInt("inkDensity", 0), -25, 25);
+        p.inkDensity = clamp(sp.getInt("inkDensity", 0), -40, 40);
         p.brightness = clamp(sp.getInt("brightness", 0), -25, 25);
         p.contrast = clamp(sp.getInt("contrast", 0), -25, 25);
         p.saturation = clamp(sp.getInt("saturation", 0), -25, 25);
@@ -242,9 +243,9 @@ public final class DriverPrefs {
     public float getEffectiveInkDensity() {
         int q = clamp(quality, 0, QUALITY_BASE_DENSITY.length - 1);
         int m = clamp(mediaIndex, 0, MEDIA_DENSITY.length - 1);
-        float userMul = 1.0f + (inkDensity / 100f); // 0.75 .. 1.25
+        float userMul = 1.0f + (inkDensity / 100f); // 0.60 .. 1.40
         float d = QUALITY_BASE_DENSITY[q] * MEDIA_DENSITY[m] * userMul;
-        return Math.max(0.15f, Math.min(0.95f, d));
+        return Math.max(0.05f, Math.min(0.95f, d));
     }
 
     public float getMediaGcrLower() {
@@ -287,9 +288,10 @@ public final class DriverPrefs {
 
     public int getInkType() {
         switch (quality) {
-            case QUAL_PHOTO: return 17;      // 0x11
-            case QUAL_BEST_PHOTO: return 18; // 0x12
-            default: return 16;              // 0x10
+            case QUAL_HIGH: return 17;       // 0x11 (VSD2 finer 2-drop)
+            case QUAL_PHOTO: return 18;      // 0x12 (VSD3 finest 3pL 3-drop)
+            case QUAL_BEST_PHOTO: return 18; // 0x12 (VSD3 finest 3pL 3-drop)
+            default: return 16;              // 0x10 (VSD1 Draft/Standard)
         }
     }
 

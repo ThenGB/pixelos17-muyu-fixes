@@ -231,7 +231,8 @@ public final class EpsonMaintenanceProtocol {
                 + (prefs.grayscale ? "Grayscale (Black Only)" : "4-Color CMYK"), m + 70 * s, y, p);
         y += 58 * s;
         c.drawText("• High Speed: " + (prefs.highSpeedBidir ? "ON (Bidirectional)" : "OFF (Unidirectional)")
-                + "  |  Quiet Mode: " + (prefs.quietMode ? "ON" : "OFF"), m + 70 * s, y, p);
+                + "  |  VSD: 0x" + Integer.toHexString(prefs.getInkType()).toUpperCase()
+                + "  |  EffDensity: " + Math.round(prefs.getEffectiveInkDensity() * 100f) + "% (v1.0.5)", m + 70 * s, y, p);
 
         // Pure CMYK + RGB Solid Bars & Gradients
         y += 100 * s;

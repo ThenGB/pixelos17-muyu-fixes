@@ -727,13 +727,13 @@ public final class MainActivity extends Activity {
         ccHdr.addView(btnReset);
         ccCard.addView(ccHdr);
 
-        addColorSlider(ccCard, "Ink Density (Ketebalan Tinta %)", mPrefs.inkDensity, new OnIdx() { @Override public void onIdx(int v) { mPrefs.inkDensity = v; mPrefs.save(MainActivity.this); } });
-        addColorSlider(ccCard, "Brightness", mPrefs.brightness, new OnIdx() { @Override public void onIdx(int v) { mPrefs.brightness = v; mPrefs.save(MainActivity.this); } });
-        addColorSlider(ccCard, "Contrast", mPrefs.contrast, new OnIdx() { @Override public void onIdx(int v) { mPrefs.contrast = v; mPrefs.save(MainActivity.this); } });
-        addColorSlider(ccCard, "Saturation", mPrefs.saturation, new OnIdx() { @Override public void onIdx(int v) { mPrefs.saturation = v; mPrefs.save(MainActivity.this); } });
-        addColorSlider(ccCard, "Cyan Balance", mPrefs.cyanAdj, new OnIdx() { @Override public void onIdx(int v) { mPrefs.cyanAdj = v; mPrefs.save(MainActivity.this); } });
-        addColorSlider(ccCard, "Magenta Balance", mPrefs.magentaAdj, new OnIdx() { @Override public void onIdx(int v) { mPrefs.magentaAdj = v; mPrefs.save(MainActivity.this); } });
-        addColorSlider(ccCard, "Yellow Balance", mPrefs.yellowAdj, new OnIdx() { @Override public void onIdx(int v) { mPrefs.yellowAdj = v; mPrefs.save(MainActivity.this); } });
+        addColorSlider(ccCard, "Ink Density (Ketebalan Tinta %)", mPrefs.inkDensity, 40, new OnIdx() { @Override public void onIdx(int v) { mPrefs.inkDensity = v; mPrefs.save(MainActivity.this); } });
+        addColorSlider(ccCard, "Brightness", mPrefs.brightness, 25, new OnIdx() { @Override public void onIdx(int v) { mPrefs.brightness = v; mPrefs.save(MainActivity.this); } });
+        addColorSlider(ccCard, "Contrast", mPrefs.contrast, 25, new OnIdx() { @Override public void onIdx(int v) { mPrefs.contrast = v; mPrefs.save(MainActivity.this); } });
+        addColorSlider(ccCard, "Saturation", mPrefs.saturation, 25, new OnIdx() { @Override public void onIdx(int v) { mPrefs.saturation = v; mPrefs.save(MainActivity.this); } });
+        addColorSlider(ccCard, "Cyan Balance", mPrefs.cyanAdj, 25, new OnIdx() { @Override public void onIdx(int v) { mPrefs.cyanAdj = v; mPrefs.save(MainActivity.this); } });
+        addColorSlider(ccCard, "Magenta Balance", mPrefs.magentaAdj, 25, new OnIdx() { @Override public void onIdx(int v) { mPrefs.magentaAdj = v; mPrefs.save(MainActivity.this); } });
+        addColorSlider(ccCard, "Yellow Balance", mPrefs.yellowAdj, 25, new OnIdx() { @Override public void onIdx(int v) { mPrefs.yellowAdj = v; mPrefs.save(MainActivity.this); } });
     }
 
     // =========================================================================
@@ -1167,7 +1167,7 @@ public final class MainActivity extends Activity {
         parent.addView(row);
     }
 
-    private void addColorSlider(LinearLayout parent, String label, int initVal, final OnIdx cb) {
+    private void addColorSlider(LinearLayout parent, String label, int initVal, final int halfRange, final OnIdx cb) {
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setPadding(0, dp(8), 0, 0);
@@ -1186,11 +1186,11 @@ public final class MainActivity extends Activity {
         parent.addView(top);
 
         SeekBar sb = new SeekBar(this);
-        sb.setMax(50);
-        sb.setProgress(initVal + 25);
+        sb.setMax(halfRange * 2);
+        sb.setProgress(Math.max(0, Math.min(halfRange * 2, initVal + halfRange)));
         sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
-                int v = p - 25;
+                int v = p - halfRange;
                 vTv.setText((v > 0 ? "+" : "") + v);
                 if (fromUser) cb.onIdx(v);
             }

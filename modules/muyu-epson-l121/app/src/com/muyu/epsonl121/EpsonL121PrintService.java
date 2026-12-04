@@ -173,7 +173,9 @@ public final class EpsonL121PrintService extends PrintService {
                     }
 
                     Log.i(TAG, "Starting ESC/P2 stream: pages=" + pageCount + " copies=" + copies
-                            + " quality=" + prefs.quality + " (" + prefs.getHdpi() + "x" + prefs.getVdpi() + ")"
+                            + " quality=" + prefs.quality + " (" + prefs.getHdpi() + "x" + prefs.getVdpi()
+                            + " inkType=0x" + Integer.toHexString(prefs.getInkType())
+                            + " effDens=" + String.format(java.util.Locale.US, "%.3f", prefs.getEffectiveInkDensity()) + ")"
                             + " media=" + prefs.mediaIndex + " gray=" + prefs.grayscale
                             + " phys=" + physW + "x" + physH + " mils");
 
@@ -408,7 +410,7 @@ public final class EpsonL121PrintService extends PrintService {
                                              boolean hasCustomOpts, int optQuality, int optMedia, int optGray,
                                              boolean hasOptDensity, int optDensity) {
         if (hasOptDensity) {
-            prefs.inkDensity = Math.max(-25, Math.min(25, optDensity));
+            prefs.inkDensity = Math.max(-40, Math.min(40, optDensity));
         }
         if (hasCustomOpts) {
             // User explicitly configured Epson L121 Print Options ("More Options") for this job — honor them!

@@ -76,13 +76,15 @@ public final class Escp2L120Engine {
             1.00, 1.00, 1.00, 0.99, 0.98, 0.97, 0.95, 0.93,
             0.90, 0.76, 0.65, 0.58, 0.58, 0.57, 0.56, 0.56
     };
+    // Epson 664 Dye Ink saturation curve (moderated from 2002 DURABrite pigment 2.4x boost
+    // down to 1.00..1.20x so bright dye colors stay clean & natural without crushing shadows!)
     private static final double[] C82_SAT_MAP = new double[]{
-            1.20, 1.20, 1.30, 1.50, 1.70, 1.90, 2.00, 2.00,
-            2.00, 2.00, 2.00, 2.00, 2.00, 2.00, 2.00, 2.00,
-            2.00, 1.80, 1.60, 1.40, 1.20, 1.00, 1.00, 1.00,
+            1.03, 1.03, 1.04, 1.07, 1.10, 1.13, 1.14, 1.14,
+            1.14, 1.14, 1.14, 1.14, 1.14, 1.14, 1.14, 1.14,
+            1.14, 1.11, 1.08, 1.06, 1.03, 1.00, 1.00, 1.00,
             1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00,
-            1.00, 1.15, 1.40, 1.70, 2.00, 2.30, 2.40, 2.40,
-            2.40, 2.40, 2.40, 2.30, 2.00, 1.70, 1.40, 1.15
+            1.00, 1.02, 1.06, 1.10, 1.14, 1.18, 1.20, 1.20,
+            1.20, 1.20, 1.20, 1.18, 1.14, 1.10, 1.06, 1.02
     };
     private static final int LUT3D_N = 17; // 17x17x17 trilinear ICC-style LUT (~15 KB, <2ms build, <0.4% err)
 
@@ -327,7 +329,8 @@ public final class Escp2L120Engine {
         float lastK = 0f, lastC = 0f, lastM = 0f, lastY = 0f;
 
         final boolean draftSingleDrop = (prefs.quality == DriverPrefs.QUAL_DRAFT);
-        final boolean threeDrops = (prefs.quality >= DriverPrefs.QUAL_BEST_PHOTO);
+        // Photo (720x720) and Best Photo (1440x720) both use ESC ( e ink_type 18 (0x12) 3pL VSD3 3-drop!
+        final boolean threeDrops = (prefs.quality >= DriverPrefs.QUAL_PHOTO);
         final boolean mirror = prefs.mirrorImage;
 
         final int totalLogicalRows = dstH + maxChOffset;
@@ -459,20 +462,22 @@ public final class Escp2L120Engine {
                                         rawY = cmyTmp[2];
                                     }
 
-                                    // 2. Clean GCR: neutral text/grays use 100% K (zero muddy CMY bloat!)
+                                    // 2. Clean Convex GCR: neutral text/grays use 100% pure K (with crisp text boost),
+                                    //    colored pixels stay luminous with zero gritty black soot in lights/midtones!
                                     float minCmy = Math.min(rawC, Math.min(rawM, rawY));
                                     float maxCmy = Math.max(rawC, Math.max(rawM, rawY));
                                     float chroma = maxCmy - minCmy;
 
-                                    if (chroma < 0.04f) {
-                                        kVal = minCmy;
-                                        cVal = rawC - kVal;
-                                        mVal = rawM - kVal;
-                                        yVal = rawY - kVal;
+                                    if (chroma < 0.045f) {
+                                        // Pure neutral gray / black text -> 100% K + crisp pure-black boost
+                                        kVal = clamp01(minCmy * (minCmy > 0.85f ? 1.15f : 1.00f));
+                                        cVal = Math.max(0f, rawC - minCmy);
+                                        mVal = Math.max(0f, rawM - minCmy);
+                                        yVal = Math.max(0f, rawY - minCmy);
                                     } else {
                                         if (minCmy > gcrLower) {
                                             float t = clamp01((minCmy - gcrLower) / Math.max(0.05f, gcrUpper - gcrLower));
-                                            kVal = minCmy * (t * (2f - t));
+                                            kVal = minCmy * (t * t);
                                         }
                                         cVal = Math.max(0f, rawC - kVal);
                                         mVal = Math.max(0f, rawM - kVal);
@@ -526,20 +531,22 @@ public final class Escp2L120Engine {
                             int dropCode;
                             float outLevel;
                             if (draftSingleDrop) {
-                                // model_80.xml 360x180sw: DropSize3 = 1.0 only
+                                // Draft 360x180 (ink_type 16): DropSize3 = 1.0 only
                                 if (val < 0.50f) { dropCode = 0; outLevel = 0f; }
                                 else { dropCode = 3; outLevel = 1.0f; }
                             } else if (threeDrops) {
-                                // model_80.xml 1440x720sw: DropSize1=0.25, DropSize2=0.50, DropSize3=1.0
-                                if (val < 0.125f) { dropCode = 0; outLevel = 0f; }
-                                else if (val < 0.375f) { dropCode = 1; outLevel = 0.25f; }
-                                else if (val < 0.75f) { dropCode = 2; outLevel = 0.50f; }
-                                else { dropCode = 3; outLevel = 1.0f; }
+                                // Photo 720x720 & Best 1440x720 (ink_type 18 VSD3 3pL/6pL/12pL):
+                                // Optical dot-area levels V^(2/3) (0.35 / 0.65 / 1.00) prevent highlight/midtone over-firing!
+                                if (val < 0.175f) { dropCode = 0; outLevel = 0f; }
+                                else if (val < 0.500f) { dropCode = 1; outLevel = 0.35f; }
+                                else if (val < 0.825f) { dropCode = 2; outLevel = 0.65f; }
+                                else { dropCode = 3; outLevel = 1.00f; }
                             } else {
-                                // model_80.xml 360/720sw: DropSize1=0.28, DropSize3=1.0
-                                if (val < 0.14f) { dropCode = 0; outLevel = 0f; }
-                                else if (val < 0.64f) { dropCode = 1; outLevel = 0.28f; }
-                                else { dropCode = 3; outLevel = 1.0f; }
+                                // Standard 360x360 (ink_type 16) & High 720x360 (ink_type 17):
+                                // Optical dot-area levels (0.38 / 1.00) match real physical paper dot gain!
+                                if (val < 0.190f) { dropCode = 0; outLevel = 0f; }
+                                else if (val < 0.690f) { dropCode = 1; outLevel = 0.38f; }
+                                else { dropCode = 3; outLevel = 1.00f; }
                             }
 
                             if (dropCode != 0) {

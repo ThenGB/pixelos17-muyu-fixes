@@ -109,10 +109,10 @@ public final class PrintOptionsActivity extends Activity {
         cTitle.setPadding(0, 0, 0, dp(6));
         colorCard.addView(cTitle);
 
-        addAdjSlider(colorCard, "Ink Density (Ketebalan Tinta %)", mPrefs.inkDensity, cTxt, cAcc, new OnPick() { @Override public void onPick(int v) { mPrefs.inkDensity = v; } });
-        addAdjSlider(colorCard, "Brightness", mPrefs.brightness, cTxt, cAcc, new OnPick() { @Override public void onPick(int v) { mPrefs.brightness = v; } });
-        addAdjSlider(colorCard, "Contrast", mPrefs.contrast, cTxt, cAcc, new OnPick() { @Override public void onPick(int v) { mPrefs.contrast = v; } });
-        addAdjSlider(colorCard, "Saturation", mPrefs.saturation, cTxt, cAcc, new OnPick() { @Override public void onPick(int v) { mPrefs.saturation = v; } });
+        addAdjSlider(colorCard, "Ink Density (Ketebalan Tinta %)", mPrefs.inkDensity, 40, cTxt, cAcc, new OnPick() { @Override public void onPick(int v) { mPrefs.inkDensity = v; } });
+        addAdjSlider(colorCard, "Brightness", mPrefs.brightness, 25, cTxt, cAcc, new OnPick() { @Override public void onPick(int v) { mPrefs.brightness = v; } });
+        addAdjSlider(colorCard, "Contrast", mPrefs.contrast, 25, cTxt, cAcc, new OnPick() { @Override public void onPick(int v) { mPrefs.contrast = v; } });
+        addAdjSlider(colorCard, "Saturation", mPrefs.saturation, 25, cTxt, cAcc, new OnPick() { @Override public void onPick(int v) { mPrefs.saturation = v; } });
 
         TextView btnApply = new TextView(this);
         btnApply.setText("Apply to Print Job");
@@ -235,7 +235,7 @@ public final class PrintOptionsActivity extends Activity {
         parent.addView(row);
     }
 
-    private void addAdjSlider(LinearLayout parent, final String label, int initVal, int cTxt, int cAcc, final OnPick cb) {
+    private void addAdjSlider(LinearLayout parent, final String label, int initVal, final int halfRange, int cTxt, int cAcc, final OnPick cb) {
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
         TextView tv = new TextView(this);
@@ -251,11 +251,11 @@ public final class PrintOptionsActivity extends Activity {
         parent.addView(top);
 
         SeekBar sb = new SeekBar(this);
-        sb.setMax(50);
-        sb.setProgress(initVal + 25);
+        sb.setMax(halfRange * 2);
+        sb.setProgress(Math.max(0, Math.min(halfRange * 2, initVal + halfRange)));
         sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
-                int v = p - 25;
+                int v = p - halfRange;
                 valTv.setText((v > 0 ? "+" : "") + v);
                 if (fromUser) cb.onPick(v);
             }

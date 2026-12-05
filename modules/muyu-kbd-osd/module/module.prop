@@ -1,6 +1,6 @@
 id=muyu_kbd_osd
 name=Adaptive Keyboard OSD + Side Volume Mixer & Audio Sidebar (Zygisk)
-version=v2.3.0
-versionCode=230
+version=v2.4.0
+versionCode=240
 author=ThenGB
 description=Pure-Zygisk 144Hz spring-animated Material You Keyboard OSD, non-interruptive side-integrated SystemUI Volume Dialog Per-App Mixer with dropdown output picker, draggable collapsible Side Audio Monitor Sidebar (replacing statusbar overlay), and BLUETOOTH_PRIVILEGED A2DP Game Low-Latency bridge (aptX Adaptive 48kHz/24-bit LL auto-switch with zero quality loss).

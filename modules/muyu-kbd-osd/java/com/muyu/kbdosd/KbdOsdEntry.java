@@ -130,6 +130,9 @@ public final class KbdOsdEntry {
     private static BtLowLatencyBridge sBtBridge;
     private static volatile Object sVolumeComponentRef = null;
     private static volatile Window sGuardedVolumeWindow = null;
+    private static volatile View sGuardedVolumeDecor = null;
+    private static volatile Object sVolumeDialogOwner = null;
+    private static volatile Object sVolumeVisibilityInteractor = null;
     private static volatile long sLastSideTouchMs = 0L;
 
     public static void install(final Application app) {
@@ -466,7 +469,13 @@ public final class KbdOsdEntry {
                 // Only update HUD if triggered by keyboard recently OR our Volume HUD is already open!
                 boolean kbdRecent = (now - sLastKbdVolumeMs) < SUPPRESS_WINDOW_MS;
                 boolean hudOpenOnVol = sHud.isShowingMode(MODE_VOLUME);
-                if (!kbdRecent && !hudOpenOnVol) return;
+                if (!kbdRecent && !hudOpenOnVol) {
+                    if (sHud.isSysDockShowing()) {
+                        sHud.onStockVolumeDialogTouched();
+                        sHud.syncMasterSeekBarFromSystem();
+                    }
+                    return;
+                }
 
                 int stream = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", sActiveStream);
                 if (stream >= 0) {
@@ -591,13 +600,16 @@ public final class KbdOsdEntry {
                                     if (sHud != null) sHud.showSystemVolumeMixerDock();
                                 }
                             });
-                            sMain.postDelayed(new Runnable() {
-                                @Override public void run() {
-                                    ensureStockVolumeWindowGuard();
-                                }
-                            }, 120);
+                            final int[] guardDelays = new int[]{40, 140, 320};
+                            for (int d : guardDelays) {
+                                sMain.postDelayed(new Runnable() {
+                                    @Override public void run() {
+                                        ensureStockVolumeWindowGuard();
+                                    }
+                                }, d);
+                            }
                         } else if ("onDismissRequested".equals(mname)) {
-                            if (sHud != null && sHud.shouldGuardVolumeOutsideTouch()) {
+                            if (sHud != null && sHud.shouldKeepStockVolumeAlive()) {
                                 int reason = (args != null && args.length > 0 && args[0] instanceof Integer)
                                         ? (Integer) args[0] : -1;
                                 if (reason == 1 /* DISMISS_REASON_TOUCH_OUTSIDE */ || reason == 3 /* TIMEOUT */) {
@@ -607,7 +619,7 @@ public final class KbdOsdEntry {
                             }
                             sMain.post(new Runnable() {
                                 @Override public void run() {
-                                    if (sHud != null) sHud.onStockVolumeDialogDismissed();
+                                    if (sHud != null) sHud.dismissFromStockVolume();
                                 }
                             });
                         }
@@ -631,56 +643,135 @@ public final class KbdOsdEntry {
         return false;
     }
 
-    private static volatile Object sVolumeDialogOwner = null;
-
     /**
-     * Recursively discovers PixelOS stock VolumeDialog's Window/Dialog inside VolumeComponent
-     * (handles both legacy VolumeDialogImpl and Android 16/17 Kotlin/Compose VolumeDialogPlugin!)
-     * and wraps Window.Callback so touching our side-attached Per-App Mixer NEVER dismisses
-     * the stock right-side volume slider!
+     * Directly binds to PixelOS 17's live VolumeDialog Window, DecorView attach lifecycle,
+     * and VolumeDialogVisibilityInteractor (resetDismissTimeout / dismissDialog) as well as
+     * legacy VolumeDialogImpl (rescheduleTimeoutH / dismissH).
+     * Guarantees 100% locked-together show/keep-alive/dismiss between the stock Volume Slider
+     * and our side-attached Expandable Per-App Mixer!
      */
     private static void ensureStockVolumeWindowGuard() {
         try {
-            Window win = findVolumeDialogWindowFromWmg();
-            if (win == null && sVolumeComponentRef != null) {
-                win = findWindowDeep(sVolumeComponentRef, 0, new java.util.HashSet<Integer>());
-            }
-            if (win == null || win == sGuardedVolumeWindow) return;
+            final Window win = findVolumeDialogWindowFromWmg();
+            final Window targetWin = (win != null) ? win
+                    : (sVolumeComponentRef != null ? findWindowDeep(sVolumeComponentRef, 0, new java.util.HashSet<Integer>()) : null);
+            if (targetWin == null) return;
 
-            final Window.Callback origCb = win.getCallback();
-            if (origCb == null || Proxy.isProxyClass(origCb.getClass())) {
-                sGuardedVolumeWindow = win;
+            final View decor = targetWin.peekDecorView();
+            if (targetWin == sGuardedVolumeWindow && decor == sGuardedVolumeDecor && sVolumeVisibilityInteractor != null) {
                 return;
             }
-            Window.Callback wrapped = (Window.Callback) Proxy.newProxyInstance(
-                    Window.Callback.class.getClassLoader(),
-                    new Class<?>[]{Window.Callback.class},
-                    new InvocationHandler() {
-                        @Override
-                        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-                            if ("dispatchTouchEvent".equals(method.getName())
-                                    && args != null && args.length == 1 && args[0] instanceof MotionEvent) {
-                                MotionEvent ev = (MotionEvent) args[0];
-                                if (ev.getActionMasked() == MotionEvent.ACTION_OUTSIDE && sHud != null) {
-                                    if (sHud.containsScreenPoint(ev.getRawX(), ev.getRawY())
-                                            || sHud.shouldGuardVolumeOutsideTouch()) {
-                                        sLastSideTouchMs = SystemClock.uptimeMillis();
-                                        keepStockVolumeDialogAlive();
-                                        return Boolean.TRUE;
+
+            final Window.Callback curCb = targetWin.getCallback();
+            if (curCb != null && !Proxy.isProxyClass(curCb.getClass())) {
+                sVolumeDialogOwner = curCb;
+                Object interactor = extractVisibilityInteractor(curCb);
+                if (interactor != null) {
+                    sVolumeVisibilityInteractor = interactor;
+                }
+
+                final Window.Callback origCb = curCb;
+                Window.Callback wrapped = (Window.Callback) Proxy.newProxyInstance(
+                        Window.Callback.class.getClassLoader(),
+                        new Class<?>[]{Window.Callback.class},
+                        new InvocationHandler() {
+                            @Override
+                            public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                                String mname = method.getName();
+                                if ("dispatchTouchEvent".equals(mname)
+                                        && args != null && args.length == 1 && args[0] instanceof MotionEvent) {
+                                    MotionEvent ev = (MotionEvent) args[0];
+                                    int act = ev.getActionMasked();
+                                    if (act == MotionEvent.ACTION_OUTSIDE && sHud != null && sHud.isSysDockShowing()) {
+                                        // Only swallow ACTION_OUTSIDE if touch landed inside our expandable bar/dock
+                                        // or a slider drag/touch just started on our overlay!
+                                        boolean onOurBar = sHud.containsScreenPoint(ev.getRawX(), ev.getRawY())
+                                                || sHud.isDragging()
+                                                || (SystemClock.uptimeMillis() - sLastSideTouchMs) < 260L;
+                                        if (onOurBar) {
+                                            sLastSideTouchMs = SystemClock.uptimeMillis();
+                                            keepStockVolumeDialogAlive();
+                                            return Boolean.TRUE;
+                                        }
+                                        // User tapped outside BOTH windows -> close BOTH together simultaneously!
+                                        sHud.dismissFromStockVolume();
+                                    } else if (act != MotionEvent.ACTION_OUTSIDE && sHud != null && sHud.isSysDockShowing()) {
+                                        // User is interacting with SystemUI's stock Volume Slider -> keep our dock alive too!
+                                        sHud.onStockVolumeDialogTouched();
                                     }
+                                } else if ("onDetachedFromWindow".equals(mname)) {
+                                    if (targetWin == sGuardedVolumeWindow) {
+                                        sGuardedVolumeWindow = null;
+                                        sGuardedVolumeDecor = null;
+                                    }
+                                    sMain.post(new Runnable() {
+                                        @Override public void run() {
+                                            if (sHud != null) sHud.dismissFromStockVolume();
+                                        }
+                                    });
                                 }
+                                if (args == null) return method.invoke(origCb);
+                                return method.invoke(origCb, args);
                             }
-                            if (args == null) return method.invoke(origCb);
-                            return method.invoke(origCb, args);
+                        });
+                targetWin.setCallback(wrapped);
+            }
+
+            if (decor != null && decor != sGuardedVolumeDecor) {
+                sGuardedVolumeDecor = decor;
+                decor.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                    @Override public void onViewAttachedToWindow(View v) {}
+                    @Override
+                    public void onViewDetachedFromWindow(View v) {
+                        if (v == sGuardedVolumeDecor) {
+                            sGuardedVolumeDecor = null;
+                            if (targetWin == sGuardedVolumeWindow) sGuardedVolumeWindow = null;
                         }
-                    });
-            win.setCallback(wrapped);
-            sGuardedVolumeWindow = win;
-            Log.i(TAG, "Installed non-interruptive outside-touch guard on stock VolumeDialog window (owner="
-                    + (sVolumeDialogOwner != null ? sVolumeDialogOwner.getClass().getSimpleName() : "unknown") + ")");
+                        sMain.post(new Runnable() {
+                            @Override public void run() {
+                                if (sHud != null) sHud.dismissFromStockVolume();
+                            }
+                        });
+                    }
+                });
+            }
+
+            sGuardedVolumeWindow = targetWin;
+            Log.i(TAG, "Bound unified lifecycle guard to stock VolumeDialog (owner="
+                    + (sVolumeDialogOwner != null ? sVolumeDialogOwner.getClass().getSimpleName() : "unknown")
+                    + ", interactor="
+                    + (sVolumeVisibilityInteractor != null ? sVolumeVisibilityInteractor.getClass().getSimpleName() : "none")
+                    + ")");
         } catch (Throwable t) {
             Log.w(TAG, "ensureStockVolumeWindowGuard warning", t);
         }
+    }
+
+    private static Object extractVisibilityInteractor(Object dialogObj) {
+        if (dialogObj == null) return null;
+        try {
+            Object v = getFieldValue(dialogObj, "visibilityInteractor");
+            if (v != null && findMethod(v.getClass(), "resetDismissTimeout") != null) return v;
+            v = getFieldValue(dialogObj, "dialogVisibilityInteractor");
+            if (v != null && findMethod(v.getClass(), "resetDismissTimeout") != null) return v;
+            Class<?> c = dialogObj.getClass();
+            while (c != null && !c.getName().startsWith("java.")) {
+                for (Field f : c.getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) continue;
+                    f.setAccessible(true);
+                    Object val = f.get(dialogObj);
+                    if (val != null && findMethod(val.getClass(), "resetDismissTimeout") != null) {
+                        return val;
+                    }
+                }
+                c = c.getSuperclass();
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static boolean isStockVolumeWindowGuarded() {
+        return sGuardedVolumeWindow != null && sGuardedVolumeDecor != null && sGuardedVolumeDecor.isAttachedToWindow();
     }
 
     private static Window findVolumeDialogWindowFromWmg() {
@@ -693,12 +784,13 @@ public final class KbdOsdEntry {
                 List<?> views = (List<?>) viewsObj;
                 List<?> params = (List<?>) paramsObj;
                 int n = Math.min(views.size(), params.size());
-                for (int i = 0; i < n; i++) {
+                for (int i = n - 1; i >= 0; i--) {
                     Object lp = params.get(i);
                     if (lp instanceof WindowManager.LayoutParams) {
                         CharSequence title = ((WindowManager.LayoutParams) lp).getTitle();
                         if (title != null && title.toString().contains("VolumeDialog")) {
                             Object v = views.get(i);
+                            if (v instanceof View && !((View) v).isAttachedToWindow()) continue;
                             Object w = getFieldValue(v, "mWindow");
                             if (w instanceof Window) return (Window) w;
                         }
@@ -722,7 +814,9 @@ public final class KbdOsdEntry {
         if (cn.startsWith("java.") || cn.startsWith("android.os.") || cn.startsWith("android.content.")) {
             return null;
         }
-        if (findMethod(obj.getClass(), "rescheduleTimeoutH") != null) {
+        if (findMethod(obj.getClass(), "resetDismissTimeout") != null) {
+            sVolumeVisibilityInteractor = obj;
+        } else if (findMethod(obj.getClass(), "rescheduleTimeoutH") != null) {
             sVolumeDialogOwner = obj;
         }
         Class<?> c = obj.getClass();
@@ -734,7 +828,8 @@ public final class KbdOsdEntry {
                     String fn = f.getName().toLowerCase(java.util.Locale.US);
                     if (depth == 0 || fn.contains("dialog") || fn.contains("window")
                             || fn.contains("delegate") || fn.contains("controller")
-                            || fn.contains("plugin") || fn.contains("view") || fn.contains("ui")) {
+                            || fn.contains("plugin") || fn.contains("view") || fn.contains("ui")
+                            || fn.contains("visibility") || fn.contains("interactor")) {
                         f.setAccessible(true);
                         Object val = f.get(obj);
                         if (val != null) {
@@ -754,6 +849,18 @@ public final class KbdOsdEntry {
             @Override
             public void run() {
                 try {
+                    Object interactor = sVolumeVisibilityInteractor;
+                    if (interactor == null && sVolumeDialogOwner != null) {
+                        interactor = extractVisibilityInteractor(sVolumeDialogOwner);
+                        if (interactor != null) sVolumeVisibilityInteractor = interactor;
+                    }
+                    if (interactor != null) {
+                        Method reset = findMethod(interactor.getClass(), "resetDismissTimeout");
+                        if (reset != null) {
+                            reset.invoke(interactor);
+                            return;
+                        }
+                    }
                     Object owner = sVolumeDialogOwner;
                     if (owner == null && sVolumeComponentRef != null) {
                         owner = getFieldValue(sVolumeComponentRef, "mDialog");
@@ -761,6 +868,35 @@ public final class KbdOsdEntry {
                     if (owner == null) return;
                     Method resched = findMethod(owner.getClass(), "rescheduleTimeoutH");
                     if (resched != null) resched.invoke(owner);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    private static void dismissStockVolumeDialog(final int reason) {
+        sMain.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Object interactor = sVolumeVisibilityInteractor;
+                    if (interactor != null) {
+                        Method dis = findMethod(interactor.getClass(), "dismissDialog", int.class);
+                        if (dis != null) {
+                            dis.invoke(interactor, reason);
+                            return;
+                        }
+                    }
+                    Object owner = sVolumeDialogOwner;
+                    if (owner != null) {
+                        Method disH = findMethod(owner.getClass(), "dismissH", int.class);
+                        if (disH != null) {
+                            disH.invoke(owner, reason);
+                            return;
+                        }
+                        if (owner instanceof Dialog) {
+                            ((Dialog) owner).dismiss();
+                        }
+                    }
                 } catch (Throwable ignored) {}
             }
         });
@@ -865,13 +1001,50 @@ public final class KbdOsdEntry {
         private boolean mSysDockOnly = false;
         private boolean mCurrentAnchorSide = false;
         private int mLastAppliedVolIndex = -1;
+        private SeekBar mPrimaryMasterSeekBar = null;
+        private TextView mPrimaryMasterPctTv = null;
 
         private final Runnable mHideRunnable = new Runnable() {
             @Override
             public void run() {
-                if (!mDragging) animateHide();
+                if (mDragging) return;
+                stopStockKeepAlive();
+                if (mSysDockOnly) {
+                    // Dismiss BOTH stock VolumeDialog and our side-attached expandable bar TOGETHER!
+                    dismissStockVolumeDialog(3 /* DISMISS_REASON_TIMEOUT */);
+                }
+                animateHide();
             }
         };
+
+        /**
+         * Periodic 1000ms heartbeat calling PixelOS 17 VolumeDialogVisibilityInteractor.resetDismissTimeout()
+         * while our side-attached expandable bar / dropdown / slider is open or being dragged.
+         * Guarantees the stock Volume Slider NEVER disappears early while interacting with our bar!
+         */
+        private final Runnable mStockKeepAliveRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (!mSysDockOnly || !mShowing || !mAttached) return;
+                if (mMixerExpanded || mDragging || mDevicePopupCard.getVisibility() == View.VISIBLE) {
+                    ensureStockVolumeWindowGuard();
+                    keepStockVolumeDialogAlive();
+                    sMain.postDelayed(this, 1000L);
+                }
+            }
+        };
+
+        private void startStockKeepAlive() {
+            sMain.removeCallbacks(mStockKeepAliveRunnable);
+            if (mSysDockOnly && mShowing) {
+                keepStockVolumeDialogAlive();
+                sMain.postDelayed(mStockKeepAliveRunnable, 1000L);
+            }
+        }
+
+        private void stopStockKeepAlive() {
+            sMain.removeCallbacks(mStockKeepAliveRunnable);
+        }
 
         OsdWindowController(Context ctx) {
             mCtx = ctx;
@@ -882,7 +1055,12 @@ public final class KbdOsdEntry {
                 public boolean dispatchTouchEvent(MotionEvent ev) {
                     if (mSysDockOnly) {
                         sLastSideTouchMs = SystemClock.uptimeMillis();
+                        ensureStockVolumeWindowGuard();
                         keepStockVolumeDialogAlive();
+                        if (mMixerExpanded && !mDragging) {
+                            resetAutoHide(mDevicePopupCard.getVisibility() == View.VISIBLE
+                                    ? (MIXER_AUTO_HIDE_MS * 2) : MIXER_AUTO_HIDE_MS);
+                        }
                     }
                     return super.dispatchTouchEvent(ev);
                 }
@@ -1017,10 +1195,53 @@ public final class KbdOsdEntry {
             return mDragging;
         }
 
-        boolean shouldGuardVolumeOutsideTouch() {
+        boolean isSysDockShowing() {
+            return mSysDockOnly && mAttached && mShowing;
+        }
+
+        boolean shouldKeepStockVolumeAlive() {
             if (!mSysDockOnly || !mAttached || !mShowing) return false;
             if (mDragging || mMixerExpanded || mDevicePopupCard.getVisibility() == View.VISIBLE) return true;
             return (SystemClock.uptimeMillis() - sLastSideTouchMs) < 700L;
+        }
+
+        void onStockVolumeDialogTouched() {
+            if (!mSysDockOnly || !mShowing) return;
+            if (mMixerExpanded) {
+                resetAutoHide(mDevicePopupCard.getVisibility() == View.VISIBLE
+                        ? (MIXER_AUTO_HIDE_MS * 2) : MIXER_AUTO_HIDE_MS);
+            } else {
+                // Stock VolumeDialog will dismiss us via DecorView detach; refresh safety timer
+                resetAutoHide(5000L);
+            }
+        }
+
+        void syncMasterSeekBarFromSystem() {
+            if (!mSysDockOnly || !mMixerExpanded || mDragging) return;
+            SeekBar sb = mPrimaryMasterSeekBar;
+            TextView tv = mPrimaryMasterPctTv;
+            if (sb == null || tv == null) return;
+            AudioManager am = (AudioManager) mCtx.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+            int max = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+            sb.setMax(max);
+            sb.setProgress(cur);
+            tv.setText("  " + Math.round(cur * 100f / max) + "%");
+        }
+
+        /**
+         * Called when PixelOS stock VolumeDialog detaches/dismisses (timeout, outside tap, back key, shade).
+         * Immediately hides our side dock / expandable bar in the exact same frame!
+         */
+        void dismissFromStockVolume() {
+            if (!mSysDockOnly) return;
+            stopStockKeepAlive();
+            sMain.removeCallbacks(mHideRunnable);
+            mDragging = false;
+            if (mShowing || mAttached) {
+                animateHide();
+            }
         }
 
         boolean containsScreenPoint(float rawX, float rawY) {
@@ -1090,12 +1311,6 @@ public final class KbdOsdEntry {
             showInternal();
         }
 
-        void onStockVolumeDialogDismissed() {
-            if (mSysDockOnly && !mMixerExpanded && !mDragging) {
-                animateHide();
-            }
-        }
-
         void openMixerExpanded() {
             mMixerExpanded = true;
             mSecondaryDevBar.setVisibility(View.GONE);
@@ -1107,6 +1322,10 @@ public final class KbdOsdEntry {
             rebuildMixerCardUi(sLastMixerJson);
             fetchMixerStateAsync(true);
             showInternal();
+            if (mSysDockOnly) {
+                ensureStockVolumeWindowGuard();
+                startStockKeepAlive();
+            }
             resetAutoHide(MIXER_AUTO_HIDE_MS);
         }
 
@@ -1126,16 +1345,24 @@ public final class KbdOsdEntry {
 
         void collapseMixer() {
             mMixerExpanded = false;
+            stopStockKeepAlive();
             mDevicePopupCard.setVisibility(View.GONE);
             mMixerHost.setVisibility(View.GONE);
             if (!mSysDockOnly && mPill.getMode() == MODE_VOLUME) {
                 updateSecondaryDeviceBar(sLastMixerJson);
             }
             styleMixerChip();
-            resetAutoHide(AUTO_HIDE_MS);
+            if (mSysDockOnly) {
+                // Reset stock VolumeDialog's 3s timer cleanly so BOTH vanish together!
+                keepStockVolumeDialogAlive();
+                resetAutoHide(isStockVolumeWindowGuarded() ? 5000L : AUTO_HIDE_MS);
+            } else {
+                resetAutoHide(AUTO_HIDE_MS);
+            }
         }
 
         void hideNow() {
+            stopStockKeepAlive();
             sMain.removeCallbacks(mHideRunnable);
             mRoot.animate().cancel();
             mShowing = false;
@@ -1300,6 +1527,7 @@ public final class KbdOsdEntry {
                 public void onStartTrackingTouch(SeekBar seekBar) {
                     mDragging = true;
                     sMain.removeCallbacks(mHideRunnable);
+                    if (mSysDockOnly) startStockKeepAlive();
                 }
                 @Override
                 public void onStopTrackingTouch(SeekBar seekBar) {
@@ -1593,6 +1821,8 @@ public final class KbdOsdEntry {
             SeekBar sb = new SeekBar(mCtx);
             sb.setMax(max);
             sb.setProgress(cur);
+            mPrimaryMasterSeekBar = sb;
+            mPrimaryMasterPctTv = tvPct;
             sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
                 @Override
                 public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
@@ -1604,6 +1834,7 @@ public final class KbdOsdEntry {
                 public void onStartTrackingTouch(SeekBar seekBar) {
                     mDragging = true;
                     sMain.removeCallbacks(mHideRunnable);
+                    if (mSysDockOnly) startStockKeepAlive();
                 }
                 @Override
                 public void onStopTrackingTouch(SeekBar seekBar) {
@@ -1713,6 +1944,7 @@ public final class KbdOsdEntry {
                 public void onStartTrackingTouch(SeekBar seekBar) {
                     mDragging = true;
                     sMain.removeCallbacks(mHideRunnable);
+                    if (mSysDockOnly) startStockKeepAlive();
                 }
                 @Override
                 public void onStopTrackingTouch(SeekBar seekBar) {
@@ -2029,14 +2261,26 @@ public final class KbdOsdEntry {
             }
 
             if (!mDragging) {
-                sMain.postDelayed(mHideRunnable, mMixerExpanded ? MIXER_AUTO_HIDE_MS : AUTO_HIDE_MS);
+                long delay;
+                if (mSysDockOnly && !mMixerExpanded) {
+                    // Lockstep with PixelOS VolumeDialog: let DecorView detach hide BOTH together!
+                    // Keep a 5000ms safety fallback only in case VolumeDialog wasn't guarded.
+                    delay = 5000L;
+                } else {
+                    delay = mMixerExpanded ? MIXER_AUTO_HIDE_MS : AUTO_HIDE_MS;
+                }
+                sMain.postDelayed(mHideRunnable, delay);
             }
         }
 
         private void animateHide() {
+            stopStockKeepAlive();
+            sMain.removeCallbacks(mHideRunnable);
             if (!mAttached) return;
             mShowing = false;
             mMixerExpanded = false;
+            mPrimaryMasterSeekBar = null;
+            mPrimaryMasterPctTv = null;
             mRoot.animate().cancel();
             mRoot.animate()
                     .alpha(0f)

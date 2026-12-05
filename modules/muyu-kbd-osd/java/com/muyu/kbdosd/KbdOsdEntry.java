@@ -3039,7 +3039,11 @@ public final class KbdOsdEntry {
                         sLastMixerJson = json;
                         JSONObject tel = json.optJSONObject("telemetry");
                         if (tel != null && sBtBridge != null) {
-                            sBtBridge.syncDesiredLowLatency(tel.optBoolean("requestBtLowLatency", false));
+                            String tier = tel.optString("desiredBtLlTier", "");
+                            if (tier.isEmpty()) {
+                                tier = tel.optBoolean("requestBtLowLatency", false) ? "ull" : "hq";
+                            }
+                            sBtBridge.syncDesiredLowLatency(tier);
                         }
                     }
                     sMain.post(new Runnable() {
@@ -3303,15 +3307,18 @@ public final class KbdOsdEntry {
             chips.setOrientation(LinearLayout.HORIZONTAL);
             chips.setPadding(0, dp(mCtx, 7), 0, 0);
 
-            boolean forceLl = "always".equals(llMode);
-            TextView btnLl = makeSmallPill(forceLl ? "Game LL: FORCED" : (gameLl ? "Game LL: AUTO ON" : "Boost BT LL"),
+            boolean forceLl = "always".equals(llMode) || "always_ull".equals(llMode);
+            TextView btnLl = makeSmallPill(forceLl ? "Game ULL: FORCED" : (gameLl ? "Game ULL: AUTO ON" : "Boost BT ULL"),
                     (forceLl || gameLl) ? 0xFF0EA5E9 : (dark ? 0xFF2D323C : 0xFFE2E8F0),
                     (forceLl || gameLl) ? Color.WHITE : cTxt);
             btnLl.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                    final String nextMode = "always".equals(llMode) ? "auto_game" : "always";
-                    if (sBtBridge != null) sBtBridge.syncDesiredLowLatency("always".equals(nextMode));
+                    final String nextMode = ("always".equals(llMode) || "always_ull".equals(llMode))
+                            ? "auto_game" : "always_ull";
+                    if (sBtBridge != null) {
+                        sBtBridge.syncDesiredLowLatency("always_ull".equals(nextMode) ? "ull" : "hq");
+                    }
                     sMixerIo.execute(new Runnable() {
                         @Override public void run() {
                             try {
@@ -3466,14 +3473,19 @@ public final class KbdOsdEntry {
     // =========================================================================
 
     private static final class BtLowLatencyBridge {
+        private static final int CODEC_LDAC = 4;
         private static final int CODEC_APTX_ADAPTIVE = 8;
-        private static final long CODEC_ID_APTX_ADAPTIVE = 0x000000D70000004FL;
+        // Verified from a2dp_constants.h: VendorCodecId(0x00D7, 0x00AD) = 0x00ad00d7ffL
+        private static final long CODEC_ID_APTX_ADAPTIVE = 0x00ad00d7ffL;
+        private static final long APTX_MODE_HIGH_QUALITY = 0x1000L;
         private static final long APTX_MODE_LOW_LATENCY = 0x2000L;
+        private static final long APTX_MODE_ULTRA_LOW_LATENCY = 0x4000L;
 
         private final Context mCtx;
         private volatile BluetoothProfile mA2dpProxy = null;
-        private volatile Boolean mLastAppliedLl = null;
+        private volatile String mLastAppliedTier = null; // "hq", "ll", "ull"
         private volatile boolean mSavedWasLossless = true;
+        private volatile int mSavedLdacSrMask = 0;
 
         BtLowLatencyBridge(Context ctx) {
             mCtx = ctx;
@@ -3490,8 +3502,8 @@ public final class KbdOsdEntry {
                         if (profile == BluetoothProfile.A2DP) {
                             mA2dpProxy = proxy;
                             Log.i(TAG, "BtLowLatencyBridge: Bound privileged BluetoothA2dp proxy!");
-                            if (mLastAppliedLl != null) {
-                                applyOnWorker(mLastAppliedLl.booleanValue());
+                            if (mLastAppliedTier != null) {
+                                applyOnWorker(mLastAppliedTier);
                             }
                         }
                     }
@@ -3505,13 +3517,15 @@ public final class KbdOsdEntry {
             }
         }
 
-        void syncDesiredLowLatency(final boolean wantLowLatency) {
-            if (mLastAppliedLl != null && mLastAppliedLl.booleanValue() == wantLowLatency) return;
-            mLastAppliedLl = wantLowLatency;
-            applyOnWorker(wantLowLatency);
+        void syncDesiredLowLatency(final String tier) {
+            String norm = ("ull".equals(tier) || "ll".equals(tier)) ? tier : "hq";
+            if (norm.equals(mLastAppliedTier)) return;
+            mLastAppliedTier = norm;
+            applyOnWorker(norm);
         }
 
-        private void applyOnWorker(final boolean enable) {
+        private void applyOnWorker(final String tier) {
+            final boolean enable = "ull".equals(tier) || "ll".equals(tier);
             sMixerIo.execute(new Runnable() {
                 @Override
                 public void run() {
@@ -3527,11 +3541,12 @@ public final class KbdOsdEntry {
                                 setLl.invoke(dev, enable);
                             } catch (Throwable ignored) {}
 
-                            // 2. Query active codec first
+                            // 2. Query active codec status
+                            Object st = null;
                             Object cfg = null;
                             int ct = -1;
                             try {
-                                Object st = a2dp.getClass().getMethod("getCodecStatus", BluetoothDevice.class).invoke(a2dp, dev);
+                                st = a2dp.getClass().getMethod("getCodecStatus", BluetoothDevice.class).invoke(a2dp, dev);
                                 cfg = st != null ? st.getClass().getMethod("getCodecConfig").invoke(st) : null;
                                 if (cfg != null) {
                                     ct = (Integer) cfg.getClass().getMethod("getCodecType").invoke(cfg);
@@ -3540,7 +3555,7 @@ public final class KbdOsdEntry {
                                 Log.w(TAG, "BtLowLatencyBridge getCodecStatus warning", t);
                             }
 
-                            // 3. Dynamic A2DP buffer length minimization (isolated try/catch so it NEVER blocks codec switch!)
+                            // 3. Dynamic A2DP buffer length minimization (isolated try/catch)
                             try {
                                 Object dynSup = a2dp.getClass().getMethod("getDynamicBufferSupport").invoke(a2dp);
                                 if (dynSup instanceof Integer && ((Integer) dynSup) > 0 && ct >= 0) {
@@ -3563,23 +3578,36 @@ public final class KbdOsdEntry {
                             } catch (Throwable ignored) {}
 
                             // 4. Smart Qualcomm aptX Adaptive switch (ZERO quality loss!):
-                            //    Lossless 44.1kHz (240ms ARQ) <-> 48kHz / 24-bit Low-Latency (~60-80ms)!
+                            //    Lossless 44.1kHz (240-360ms ARQ) <-> 48kHz / 24-bit ULL (~45ms) or LL (~60ms)!
                             try {
                                 if (ct == CODEC_APTX_ADAPTIVE && cfg != null) {
-                                    long spec3 = (Long) cfg.getClass().getMethod("getCodecSpecific3").invoke(cfg);
+                                    long spec1Cur = (Long) cfg.getClass().getMethod("getCodecSpecific1").invoke(cfg);
+                                    long spec3Cur = (Long) cfg.getClass().getMethod("getCodecSpecific3").invoke(cfg);
                                     int srMaskCur = (Integer) cfg.getClass().getMethod("getSampleRate").invoke(cfg);
                                     if (enable) {
-                                        mSavedWasLossless = ((spec3 & 0x3000L) == 0x2000L && srMaskCur == 1);
-                                        switchAptxAdaptive(a2dp, dev, true);
+                                        if (spec1Cur != APTX_MODE_LOW_LATENCY && spec1Cur != APTX_MODE_ULTRA_LOW_LATENCY) {
+                                            mSavedWasLossless = ((spec3Cur & 0x3000L) == 0x2000L && srMaskCur == 1);
+                                        }
+                                        switchAptxAdaptive(a2dp, dev, st, srMaskCur, spec1Cur, tier);
                                     } else {
-                                        switchAptxAdaptive(a2dp, dev, false);
+                                        switchAptxAdaptive(a2dp, dev, st, srMaskCur, spec1Cur, "hq");
+                                    }
+                                } else if (ct == CODEC_LDAC && cfg != null) {
+                                    // For LDAC headphones: avoid 96kHz double-buffer overhead during games (48kHz/24-bit)
+                                    int srMaskCur = (Integer) cfg.getClass().getMethod("getSampleRate").invoke(cfg);
+                                    if (enable && srMaskCur == 8 /* 96kHz */) {
+                                        mSavedLdacSrMask = srMaskCur;
+                                        switchLdacSampleRate(a2dp, dev, st, 2 /* 48kHz */);
+                                    } else if (!enable && mSavedLdacSrMask == 8) {
+                                        mSavedLdacSrMask = 0;
+                                        switchLdacSampleRate(a2dp, dev, st, 8 /* 96kHz */);
                                     }
                                 }
                             } catch (Throwable t) {
-                                Log.w(TAG, "BtLowLatencyBridge switchAptxAdaptive warning", t);
+                                Log.w(TAG, "BtLowLatencyBridge codec switch warning", t);
                             }
                         }
-                        Log.i(TAG, "BtLowLatencyBridge applied lowLatency=" + enable);
+                        Log.i(TAG, "BtLowLatencyBridge applied tier=" + tier);
                     } catch (Throwable t) {
                         Log.w(TAG, "BtLowLatencyBridge applyOnWorker error", t);
                     }
@@ -3587,35 +3615,86 @@ public final class KbdOsdEntry {
             });
         }
 
-        private void switchAptxAdaptive(BluetoothProfile a2dp, BluetoothDevice dev, boolean lowLatency) {
+        private Object resolveCodecTypeObj(Object codecStatus, int codecType, long fallbackId, String fallbackName) throws Exception {
+            if (codecStatus != null) {
+                Object capsObj = codecStatus.getClass().getMethod("getCodecsSelectableCapabilities").invoke(codecStatus);
+                if (capsObj instanceof List) {
+                    for (Object cap : (List<?>) capsObj) {
+                        int capCt = (Integer) cap.getClass().getMethod("getCodecType").invoke(cap);
+                        if (capCt == codecType) {
+                            Object ext = cap.getClass().getMethod("getExtendedCodecType").invoke(cap);
+                            if (ext != null) return ext;
+                        }
+                    }
+                }
+            }
+            Class<?> typeClass = Class.forName("android.bluetooth.BluetoothCodecType");
+            Constructor<?> tc = typeClass.getDeclaredConstructor(int.class, long.class, String.class);
+            tc.setAccessible(true);
+            return tc.newInstance(codecType, fallbackId, fallbackName);
+        }
+
+        private void switchAptxAdaptive(BluetoothProfile a2dp, BluetoothDevice dev, Object codecStatus,
+                                        int curSrMask, long curSpec1, String tier) {
             try {
                 Class<?> typeClass = Class.forName("android.bluetooth.BluetoothCodecType");
                 Class<?> cfgClass = Class.forName("android.bluetooth.BluetoothCodecConfig");
-                Constructor<?> tc = typeClass.getDeclaredConstructor(int.class, long.class, String.class);
-                tc.setAccessible(true);
-                Object typeObj = tc.newInstance(CODEC_APTX_ADAPTIVE, CODEC_ID_APTX_ADAPTIVE, "aptX Adaptive");
+                Object typeObj = resolveCodecTypeObj(codecStatus, CODEC_APTX_ADAPTIVE, CODEC_ID_APTX_ADAPTIVE, "aptX Adaptive");
                 Constructor<?> cfgCtor = cfgClass.getDeclaredConstructor(
                         typeClass, int.class, int.class, int.class, int.class,
                         long.class, long.class, long.class, long.class);
                 cfgCtor.setAccessible(true);
 
-                // Verified directly from PixelOS 17 libbluetooth_jni.so A2dpAptxAdaptiveToHalConfig (+0x58 = codec_specific_1!):
-                //   codec_specific_1 = 0x2000L -> mode=LOW_LATENCY (~50-80ms, 48kHz / 24-bit, ZERO quality loss!)
-                //   codec_specific_1 = 0x1000L / 0L -> mode=HIGH_QUALITY / Lossless (44.1kHz / 24-bit)
-                int srMask = lowLatency ? 2 /* 48000 Hz */ : (mSavedWasLossless ? 1 /* 44100 Hz */ : 2);
-                int bpsMask = 2; // 24-bit studio depth preserved in BOTH modes!
+                // Verified directly from PixelOS 17 libbluetooth_jni.so A2dpAptxAdaptiveToHalConfig (+0x58 = codec_specific_1):
+                //   0x4000L -> ULTRA_LOW_LATENCY (~45-55ms, 48kHz / 24-bit, ZERO quality loss!)
+                //   0x2000L -> LOW_LATENCY (~60-75ms, 48kHz / 24-bit, ZERO quality loss!)
+                //   0x1000L -> HIGH_QUALITY / R2.2 Lossless (44.1kHz / 24-bit)
+                boolean isLowLat = "ull".equals(tier) || "ll".equals(tier);
+                int srMask = isLowLat ? 2 /* 48000 Hz */ : (mSavedWasLossless ? 1 /* 44100 Hz */ : 2);
+                int bpsMask = 2; // 24-bit studio depth preserved in ALL modes!
                 int chMask = 2;  // Stereo
-                long spec1 = lowLatency ? APTX_MODE_LOW_LATENCY : 0x1000L;
-                long spec3 = lowLatency ? 0L : (mSavedWasLossless ? 0x2000L : 0L);
+                long spec1 = "ull".equals(tier) ? APTX_MODE_ULTRA_LOW_LATENCY
+                        : ("ll".equals(tier) ? APTX_MODE_LOW_LATENCY : APTX_MODE_HIGH_QUALITY);
+                long spec3 = isLowLat ? 0L : (mSavedWasLossless ? 0x2000L : 0L);
+
+                // Workaround for AOSP A2dpCodecConfig::setCodecUserConfig same-rate no-op:
+                // if already on 48kHz with a different spec1 mode, briefly nudge sample rate so
+                // p_restart_output=true fires and reconfigures BOTH ADSP & WCN785x!
+                if (isLowLat && curSrMask == 2 && curSpec1 != spec1) {
+                    Object nudge = cfgCtor.newInstance(typeObj, 1_000_000, 1, bpsMask, chMask,
+                            spec1, 0L, 0L, 0L);
+                    a2dp.getClass().getMethod("setCodecConfigPreference", BluetoothDevice.class, cfgClass)
+                            .invoke(a2dp, dev, nudge);
+                    try { Thread.sleep(160); } catch (InterruptedException ignored) {}
+                }
 
                 Object cfg = cfgCtor.newInstance(typeObj, 1_000_000, srMask, bpsMask, chMask,
                         spec1, 0L, spec3, 0L);
                 a2dp.getClass().getMethod("setCodecConfigPreference", BluetoothDevice.class, cfgClass)
                         .invoke(a2dp, dev, cfg);
                 Log.i(TAG, "BtLowLatencyBridge aptX Adaptive -> "
-                        + (lowLatency ? "48kHz/24-bit LOW LATENCY" : "44.1kHz/24-bit LOSSLESS"));
+                        + (isLowLat ? ("48kHz/24-bit " + tier.toUpperCase() + " (spec1=0x" + Long.toHexString(spec1) + ")")
+                                    : (mSavedWasLossless ? "44.1kHz/24-bit LOSSLESS" : "48kHz/24-bit HQ")));
             } catch (Throwable t) {
                 Log.w(TAG, "switchAptxAdaptive error", t);
+            }
+        }
+
+        private void switchLdacSampleRate(BluetoothProfile a2dp, BluetoothDevice dev, Object codecStatus, int srMask) {
+            try {
+                Class<?> typeClass = Class.forName("android.bluetooth.BluetoothCodecType");
+                Class<?> cfgClass = Class.forName("android.bluetooth.BluetoothCodecConfig");
+                Object typeObj = resolveCodecTypeObj(codecStatus, CODEC_LDAC, 0x00aa012dffL, "LDAC");
+                Constructor<?> cfgCtor = cfgClass.getDeclaredConstructor(
+                        typeClass, int.class, int.class, int.class, int.class,
+                        long.class, long.class, long.class, long.class);
+                cfgCtor.setAccessible(true);
+                Object cfg = cfgCtor.newInstance(typeObj, 1_000_000, srMask, 2, 2, 1003L /* ABR */, 0L, 0L, 0L);
+                a2dp.getClass().getMethod("setCodecConfigPreference", BluetoothDevice.class, cfgClass)
+                        .invoke(a2dp, dev, cfg);
+                Log.i(TAG, "BtLowLatencyBridge LDAC sampleRate mask -> " + srMask);
+            } catch (Throwable t) {
+                Log.w(TAG, "switchLdacSampleRate warning", t);
             }
         }
     }

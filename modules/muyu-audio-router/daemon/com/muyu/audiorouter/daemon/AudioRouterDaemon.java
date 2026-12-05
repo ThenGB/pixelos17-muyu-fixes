@@ -74,8 +74,10 @@ public final class AudioRouterDaemon {
     private static final int CODEC_APTX_ADAPTIVE = 8;
     private static final long CODEC_ID_APTX_ADAPTIVE = 0x00ad00d7ffL;
 
-    // aptX Adaptive QTI mode flags (codecSpecific4)
+    // aptX Adaptive QTI mode flags (codecSpecific1 — matches A2dpAptxAdaptiveToHalConfig + WCN785x 0xFC0A)
+    private static final long APTX_MODE_HIGH_QUALITY = 0x1000L;
     private static final long APTX_MODE_LOW_LATENCY = 0x2000L;
+    private static final long APTX_MODE_ULTRA_LOW_LATENCY = 0x4000L;
 
     private static final int SHAPER_ID_PER_APP = 77;
     private static final int RULE_MATCH_UID = 4;
@@ -112,8 +114,10 @@ public final class AudioRouterDaemon {
 
     // Low-Latency Game Sync state
     private static volatile boolean sGameModeEngaged = false;
+    private static volatile String sActiveLlTier = "hq"; // "hq", "ll", "ull"
     private static volatile String sActiveGamePkg = "";
     private static volatile boolean sSwitchedAptxForGame = false;
+    private static volatile String sLastAppliedBtLlProp = "";
     private static volatile long sLastGameMgrProbeMs = 0L;
     private static final Set<String> sGameManagerPkgs = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private static volatile long sLastFocusProbeMs = 0L;
@@ -232,7 +236,7 @@ public final class AudioRouterDaemon {
                     if (profile == BluetoothProfile.A2DP) {
                         sA2dpProxy = proxy;
                         Log.i(TAG, "Connected to BluetoothA2dp proxy");
-                        applyLowLatencyState(sGameModeEngaged || "always".equals(getLowLatencyMode()));
+                        applyLowLatencyState(sGameModeEngaged, sActiveLlTier);
                     }
                 }
                 @Override
@@ -272,8 +276,8 @@ public final class AudioRouterDaemon {
                             rebuildDynamicPerAppPolicy(true);
                             JSONObject defOut = sConfig.optJSONObject("defaultOutput");
                             if (defOut != null) applyOutputProfile(defOut);
-                            if ("always".equals(getLowLatencyMode()) || sGameModeEngaged) {
-                                applyLowLatencyState(true);
+                            if ("always".equals(getLowLatencyMode()) || "always_ull".equals(getLowLatencyMode()) || sGameModeEngaged) {
+                                applyLowLatencyState(true, sActiveLlTier);
                             }
                         }
                     }, 450);
@@ -385,40 +389,42 @@ public final class AudioRouterDaemon {
 
     private static void evaluateLowLatencyGameSync(PackageManager pm) {
         String mode = getLowLatencyMode();
-        if ("off".equals(mode)) {
-            if (sGameModeEngaged) {
-                sGameModeEngaged = false;
-                sActiveGamePkg = "";
-                applyLowLatencyState(false);
-            }
-            return;
-        }
-        if ("always".equals(mode)) {
-            if (!sGameModeEngaged) {
-                sGameModeEngaged = true;
-                sActiveGamePkg = "Always-On Low Latency";
-                applyLowLatencyState(true);
-            }
-            return;
-        }
-
-        // "auto_game": engage low-latency when any playing app is USAGE_GAME or foreground app is CATEGORY_GAME!
+        boolean wantLowLat;
+        String wantTier;
         String detectedGame = "";
-        for (PlayingAppInfo info : sPlayingApps.values()) {
-            if (info.isGame) {
-                detectedGame = info.pkg;
-                break;
+
+        if ("off".equals(mode)) {
+            wantLowLat = false;
+            wantTier = "hq";
+        } else if ("always_ull".equals(mode)) {
+            wantLowLat = true;
+            wantTier = "ull";
+            detectedGame = "Always-On Ultra Low Latency";
+        } else if ("always".equals(mode)) {
+            wantLowLat = true;
+            wantTier = "ll";
+            detectedGame = "Always-On Low Latency";
+        } else {
+            // "auto_game" (ULL ~45ms) or "auto_game_ll" (LL ~60ms):
+            // engage when any playing app is USAGE_GAME or foreground app is CATEGORY_GAME / rhythm game!
+            for (PlayingAppInfo info : sPlayingApps.values()) {
+                if (info.isGame) {
+                    detectedGame = info.pkg;
+                    break;
+                }
             }
-        }
-        if (detectedGame.isEmpty()) {
-            detectedGame = findForegroundGamePkg(pm);
+            if (detectedGame.isEmpty()) {
+                detectedGame = findForegroundGamePkg(pm);
+            }
+            wantLowLat = !detectedGame.isEmpty();
+            wantTier = wantLowLat ? ("auto_game_ll".equals(mode) ? "ll" : "ull") : "hq";
         }
 
-        boolean wantLowLat = !detectedGame.isEmpty();
-        if (wantLowLat != sGameModeEngaged) {
+        if (wantLowLat != sGameModeEngaged || !wantTier.equals(sActiveLlTier)) {
             sGameModeEngaged = wantLowLat;
+            sActiveLlTier = wantTier;
             sActiveGamePkg = detectedGame;
-            applyLowLatencyState(wantLowLat);
+            applyLowLatencyState(wantLowLat, wantTier);
         }
     }
 
@@ -470,7 +476,7 @@ public final class AudioRouterDaemon {
 
     private static String probeCurrentFocusedPkg() {
         long now = System.currentTimeMillis();
-        if ((now - sLastFocusProbeMs) < 1500L) return sCachedFocusPkg;
+        if ((now - sLastFocusProbeMs) < 750L) return sCachedFocusPkg;
         sLastFocusProbeMs = now;
         try {
             Process proc = new ProcessBuilder("sh", "-c", "dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4")
@@ -500,11 +506,22 @@ public final class AudioRouterDaemon {
         if (pkg == null || pkg.isEmpty()) return false;
         if (sGameManagerPkgs.contains(pkg)) return true;
         String low = pkg.toLowerCase(Locale.US);
-        if (low.contains("sirius") || low.contains("bangdream") || low.contains("sekai")
+        if (low.contains("ournotes") || low.contains("our_notes")
+                || low.contains("sirius") || low.contains("bangdream") || low.contains("bang_dream")
+                || low.contains("bandori") || low.contains("bushiroad") || low.contains("craftegg")
+                || low.contains("girlsband") || low.contains("garupa") || low.contains("d4dj")
+                || low.contains("sekai") || low.contains("proseka") || low.contains("colorfulstage")
                 || low.contains("arcaea") || low.contains("phigros") || low.contains("sonolus")
                 || low.contains("cytus") || low.contains("deemo") || low.contains("rotaeno")
                 || low.contains("kalpa") || low.contains("hololive.dreams") || low.contains("rhythm")
-                || low.contains("perfectpiano") || low.startsWith("game.")) {
+                || low.contains("musedash") || low.contains("osu") || low.contains("malody")
+                || low.contains("lanota") || low.contains("takumi") || low.contains("rizline")
+                || low.contains("paradigm") || low.contains("vividstasis") || low.contains("dynamix")
+                || low.contains("voez") || low.contains("milthm") || low.contains("perfectpiano")
+                || low.contains("genshin") || low.contains("honkai") || low.contains("wuthering")
+                || low.contains("pubg") || low.contains("codm") || low.contains("mobilelegends")
+                || low.contains("wildrift") || low.contains("brawlstars") || low.contains("valorant")
+                || low.startsWith("game.")) {
             return true;
         }
         try {
@@ -516,20 +533,45 @@ public final class AudioRouterDaemon {
         return false;
     }
 
-    private static void applyLowLatencyState(boolean enable) {
+    private static void syncBtLlHardwareProp(String tier) {
+        String normalized = ("ull".equals(tier) || "ll".equals(tier)) ? tier : "hq";
+        if (normalized.equals(sLastAppliedBtLlProp)) return;
+        sLastAppliedBtLlProp = normalized;
         try {
-            // 1. Qualcomm audio.primary.pineapple.so PAL Game Low-Latency parameter
+            // Readable by com.android.bluetooth (bluetooth_config_prop SELinux policy)
+            Process p = new ProcessBuilder("sh", "-c",
+                    "setprop persist.bluetooth.muyu_ll_mode " + normalized
+                    + " 2>/dev/null || resetprop persist.bluetooth.muyu_ll_mode " + normalized + " 2>/dev/null; "
+                    + "setprop debug.muyu.bt_ll_mode " + normalized + " 2>/dev/null || true")
+                    .redirectErrorStream(true).start();
+            p.waitFor();
+            Log.i(TAG, "Synced WCN785x BT LL hardware property -> " + normalized);
+        } catch (Throwable t) {
+            Log.w(TAG, "syncBtLlHardwareProp warning: " + t.getMessage());
+        }
+    }
+
+    private static void applyLowLatencyState(boolean enable, String tier) {
+        try {
+            String hwTier = enable ? (("ll".equals(tier)) ? "ll" : "ull") : "hq";
+
+            // 1. IMMEDIATELY sync WCN785x QTI HCI engine property BEFORE any A2DP reconfigure!
+            //    Ensures com.android.bluetooth native hook rewrites ttp (45/60ms) + encoder_mode (0x4000/0x2000)
+            //    on offload start AND live-switches via 0xFC0A sub 0x13 without dropping audio!
+            syncBtLlHardwareProp(hwTier);
+
+            // 2. Qualcomm audio.primary.pineapple.so PAL Game Low-Latency parameter
             if (sAudio != null) {
                 sAudio.setParameters(enable
                         ? "game_mode=true;bt_a2dp_low_latency=true"
                         : "game_mode=false;bt_a2dp_low_latency=false");
             }
 
-            // 2. Keep a silent 0-gain PERFORMANCE_MODE_LOW_LATENCY USAGE_GAME AudioTrack alive ONLY during
-            //    active game / Always-LL so AudioFlinger keeps AudioOut_D (FAST) + astream_set_latency_mode(LOW_LATENCY) engaged!
+            // 3. Keep a silent 0-gain PERFORMANCE_MODE_LOW_LATENCY USAGE_GAME AudioTrack alive ONLY during
+            //    active game / Always-LL so AudioFlinger keeps FastMixer + LOW_LATENCY path engaged!
             setFastLowLatencyKeeper(enable);
 
-            // 3. Bluetooth proxy (fallback if available; primary BLUETOOTH_PRIVILEGED A2DP switch also runs in SystemUI bridge!)
+            // 4. Bluetooth proxy (fallback if available; primary BLUETOOTH_PRIVILEGED A2DP switch also runs in SystemUI bridge!)
             if (sA2dpProxy != null) {
                 List<BluetoothDevice> devs = sA2dpProxy.getConnectedDevices();
                 if (devs != null) {
@@ -564,8 +606,8 @@ public final class AudioRouterDaemon {
                             }
                         } catch (Throwable ignored) {}
 
-                        // Smart aptX Adaptive switch: during active game, drop 362ms Lossless buffer to
-                        // 24-bit / 48 kHz Low-Latency (~60-85ms), then restore Lossless when game exits!
+                        // Smart aptX Adaptive switch (ZERO quality loss):
+                        //   Lossless 44.1kHz (240-360ms ARQ) <-> 48kHz / 24-bit ULL (~45ms) / LL (~60ms)!
                         try {
                             Object st = callMethod(sA2dpProxy, "getCodecStatus",
                                     new Class<?>[]{BluetoothDevice.class}, new Object[]{d});
@@ -573,12 +615,10 @@ public final class AudioRouterDaemon {
                             if (cfg != null) {
                                 int ct = getIntNoArg(cfg, "getCodecType", -1);
                                 if (ct == CODEC_APTX_ADAPTIVE) {
-                                    if (enable && "auto_game".equals(getLowLatencyMode())) {
-                                        // Switch to 48kHz / 24-bit Low Latency (preserves full 24-bit studio quality!)
-                                        applyAptxAdaptiveLowLatency(d, true);
+                                    if (enable) {
+                                        applyAptxAdaptiveLowLatency(d, st, cfg, hwTier);
                                         sSwitchedAptxForGame = true;
-                                    } else if (!enable && sSwitchedAptxForGame) {
-                                        // Restore aptX Lossless (44.1kHz / 24-bit) or user's saved default!
+                                    } else if (sSwitchedAptxForGame) {
                                         sSwitchedAptxForGame = false;
                                         JSONObject defOut = sConfig.optJSONObject("defaultOutput");
                                         int savedCodec = defOut != null ? defOut.optInt("btCodec", -1) : -1;
@@ -588,7 +628,7 @@ public final class AudioRouterDaemon {
                                                     defOut.optInt("bitDepth", 0),
                                                     defOut.optInt("channelMode", 0));
                                         } else {
-                                            applyAptxAdaptiveLowLatency(d, false);
+                                            applyAptxAdaptiveLowLatency(d, st, cfg, "hq");
                                         }
                                     }
                                 }
@@ -597,7 +637,7 @@ public final class AudioRouterDaemon {
                     }
                 }
             }
-            Log.i(TAG, "Low-Latency Game Sync -> " + (enable ? "ENGAGED (" + sActiveGamePkg + ")" : "NORMAL"));
+            Log.i(TAG, "Low-Latency Game Sync -> " + (enable ? "ENGAGED [" + hwTier.toUpperCase(Locale.US) + "] (" + sActiveGamePkg + ")" : "NORMAL [HQ]"));
         } catch (Throwable t) {
             Log.w(TAG, "applyLowLatencyState warning", t);
         }
@@ -614,7 +654,7 @@ public final class AudioRouterDaemon {
                             int sr = 48000;
                             int minBuf = android.media.AudioTrack.getMinBufferSize(
                                     sr, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-                            if (minBuf <= 0) minBuf = 3840;
+                            if (minBuf <= 0) minBuf = 1920;
                             track = new android.media.AudioTrack.Builder()
                                     .setAudioAttributes(new android.media.AudioAttributes.Builder()
                                             .setUsage(android.media.AudioAttributes.USAGE_GAME)
@@ -631,7 +671,7 @@ public final class AudioRouterDaemon {
                                     .build();
                             track.setVolume(0.0f);
                             track.play();
-                            short[] silent = new short[960 * 2]; // 20ms zero PCM
+                            short[] silent = new short[480 * 2]; // 10ms zero PCM
                             Log.i(TAG, "FastMixer + BT LOW_LATENCY keeper started (minBuf=" + minBuf + ")");
                             while (sFastKeeperRun.get()) {
                                 int w = track.write(silent, 0, silent.length);
@@ -663,25 +703,61 @@ public final class AudioRouterDaemon {
         }
     }
 
-    private static void applyAptxAdaptiveLowLatency(BluetoothDevice dev, boolean lowLatency) {
+    private static Object resolveAptxAdaptiveCodecType(Object codecStatus) throws Exception {
+        if (codecStatus != null) {
+            List<?> caps = (List<?>) callNoArg(codecStatus, "getCodecsSelectableCapabilities");
+            if (caps != null) {
+                for (Object cap : caps) {
+                    if (getIntNoArg(cap, "getCodecType", -1) == CODEC_APTX_ADAPTIVE) {
+                        Object ext = callNoArg(cap, "getExtendedCodecType");
+                        if (ext != null) return ext;
+                    }
+                }
+            }
+        }
+        Class<?> typeClass = Class.forName("android.bluetooth.BluetoothCodecType");
+        Constructor<?> tc = typeClass.getDeclaredConstructor(int.class, long.class, String.class);
+        tc.setAccessible(true);
+        return tc.newInstance(CODEC_APTX_ADAPTIVE, CODEC_ID_APTX_ADAPTIVE, "aptX Adaptive");
+    }
+
+    private static void applyAptxAdaptiveLowLatency(BluetoothDevice dev, Object codecStatus, Object curCfg, String tier) {
         try {
             Class<?> typeClass = Class.forName("android.bluetooth.BluetoothCodecType");
             Class<?> cfgClass = Class.forName("android.bluetooth.BluetoothCodecConfig");
-            Constructor<?> tc = typeClass.getDeclaredConstructor(int.class, long.class, String.class);
-            tc.setAccessible(true);
-            Object typeObj = tc.newInstance(CODEC_APTX_ADAPTIVE, CODEC_ID_APTX_ADAPTIVE, "aptX Adaptive");
+            Object typeObj = resolveAptxAdaptiveCodecType(codecStatus);
             Constructor<?> cfgCtor = cfgClass.getDeclaredConstructor(
                     typeClass, int.class, int.class, int.class, int.class,
                     long.class, long.class, long.class, long.class);
             cfgCtor.setAccessible(true);
-            int srMask = lowLatency ? 2 /* 48000 Hz */ : 1 /* 44100 Hz Lossless */;
-            int bpsMask = 2; // 24-bit
+
+            boolean isLowLat = "ull".equals(tier) || "ll".equals(tier);
+            int srMask = isLowLat ? 2 /* 48000 Hz */ : 1 /* 44100 Hz Lossless */;
+            int bpsMask = 2; // 24-bit studio depth preserved in ALL modes!
             int chMask = 2;  // Stereo
-            long spec4 = lowLatency ? APTX_MODE_LOW_LATENCY : 0L;
-            Object cfg = cfgCtor.newInstance(typeObj, 1_000_000, srMask, bpsMask, chMask, 0L, 0L, 0L, spec4);
+            long spec1 = "ull".equals(tier) ? APTX_MODE_ULTRA_LOW_LATENCY
+                    : ("ll".equals(tier) ? APTX_MODE_LOW_LATENCY : APTX_MODE_HIGH_QUALITY);
+            long spec3 = isLowLat ? 0L : 0x2000L;
+
+            // If already on 48kHz with a different codec_specific_1, nudge sample rate briefly so
+            // A2dpCodecConfig::setCodecUserConfig sets p_restart_output=true and reconfigures ADSP!
+            int curSrMask = curCfg != null ? getIntNoArg(curCfg, "getSampleRate", 0) : 0;
+            long curSpec1 = curCfg != null ? getLongNoArg(curCfg, "getCodecSpecific1") : 0L;
+            if (isLowLat && curSrMask == 2 && curSpec1 != spec1) {
+                Object nudgeCfg = cfgCtor.newInstance(typeObj, 1_000_000, 1, bpsMask, chMask,
+                        spec1, 0L, 0L, 0L);
+                callMethod(sA2dpProxy, "setCodecConfigPreference",
+                        new Class<?>[]{BluetoothDevice.class, cfgClass}, new Object[]{dev, nudgeCfg});
+                try { Thread.sleep(160); } catch (InterruptedException ignored) {}
+            }
+
+            Object cfg = cfgCtor.newInstance(typeObj, 1_000_000, srMask, bpsMask, chMask,
+                    spec1, 0L, spec3, 0L);
             callMethod(sA2dpProxy, "setCodecConfigPreference",
                     new Class<?>[]{BluetoothDevice.class, cfgClass}, new Object[]{dev, cfg});
-            Log.i(TAG, "aptX Adaptive mode -> " + (lowLatency ? "48kHz/24-bit Low-Latency" : "44.1kHz/24-bit Lossless"));
+            Log.i(TAG, "aptX Adaptive mode -> " + (isLowLat
+                    ? ("48kHz/24-bit " + tier.toUpperCase(Locale.US) + " (spec1=0x" + Long.toHexString(spec1) + ")")
+                    : "44.1kHz/24-bit Lossless (spec1=0x1000)"));
         } catch (Throwable t) {
             Log.w(TAG, "applyAptxAdaptiveLowLatency warning", t);
         }
@@ -1172,6 +1248,7 @@ public final class AudioRouterDaemon {
             t.put("lowLatencyMode", getLowLatencyMode());
             t.put("gameModeEngaged", sGameModeEngaged);
             t.put("requestBtLowLatency", sGameModeEngaged);
+            t.put("desiredBtLlTier", sGameModeEngaged ? sActiveLlTier : "hq");
             t.put("activeGamePkg", sActiveGamePkg);
             t.put("statusBarRateNotif", sConfig.optBoolean("statusBarRateNotif", true));
             t.put("sidebarEnabled", sConfig.optBoolean("sidebarEnabled", true));
@@ -1606,31 +1683,45 @@ public final class AudioRouterDaemon {
             int srMask = sampleRateToA2dpMask(sampleRate);
             int bpsMask = bitDepthToA2dpMask(bitDepth);
             int chMask = (channelMode == 1) ? 1 : (channelMode == 2 ? 2 : 0);
-            long spec4 = 0L;
+            long spec1 = 0L;
+            long spec3 = 0L;
 
             if (btCodec == 100) {
                 resolvedType = CODEC_APTX_ADAPTIVE;
                 if (srMask == 0) srMask = 1;
                 if (bpsMask == 0) bpsMask = 2;
                 if (chMask == 0) chMask = 2;
+                spec1 = APTX_MODE_HIGH_QUALITY;
+                spec3 = 0x2000L;
+                if (!sGameModeEngaged) syncBtLlHardwareProp("hq");
             } else if (btCodec == 101) {
                 resolvedType = CODEC_APTX_ADAPTIVE;
                 if (srMask == 0) srMask = 8;
                 if (bpsMask == 0) bpsMask = 2;
                 if (chMask == 0) chMask = 2;
+                spec1 = APTX_MODE_HIGH_QUALITY;
+                if (!sGameModeEngaged) syncBtLlHardwareProp("hq");
             } else if (btCodec == 102) { // aptX Adaptive Low Latency (48 kHz / 24-bit)
                 resolvedType = CODEC_APTX_ADAPTIVE;
                 if (srMask == 0) srMask = 2;
                 if (bpsMask == 0) bpsMask = 2;
                 if (chMask == 0) chMask = 2;
-                spec4 = APTX_MODE_LOW_LATENCY;
+                spec1 = APTX_MODE_LOW_LATENCY;
+                syncBtLlHardwareProp("ll");
+            } else if (btCodec == 103) { // aptX Adaptive Ultra Low Latency (48 kHz / 24-bit)
+                resolvedType = CODEC_APTX_ADAPTIVE;
+                if (srMask == 0) srMask = 2;
+                if (bpsMask == 0) bpsMask = 2;
+                if (chMask == 0) chMask = 2;
+                spec1 = APTX_MODE_ULTRA_LOW_LATENCY;
+                syncBtLlHardwareProp("ull");
             }
 
             Constructor<?> cfgCtor = cfgClass.getDeclaredConstructor(
                     typeClass, int.class, int.class, int.class, int.class,
                     long.class, long.class, long.class, long.class);
             cfgCtor.setAccessible(true);
-            Object cfg = cfgCtor.newInstance(typeObj, 1_000_000, srMask, bpsMask, chMask, 0L, 0L, 0L, spec4);
+            Object cfg = cfgCtor.newInstance(typeObj, 1_000_000, srMask, bpsMask, chMask, spec1, 0L, spec3, 0L);
 
             callMethod(sA2dpProxy, "setCodecConfigPreference",
                     new Class<?>[]{BluetoothDevice.class, cfgClass}, new Object[]{targetDev, cfg});
@@ -2176,14 +2267,20 @@ public final class AudioRouterDaemon {
                         int ct = getIntNoArg(cfg, "getCodecType", -1);
                         int sr = getIntNoArg(cfg, "getSampleRate", 0);
                         int bps = getIntNoArg(cfg, "getBitsPerSample", 0);
+                        long spec1 = getLongNoArg(cfg, "getCodecSpecific1");
                         long spec3 = getLongNoArg(cfg, "getCodecSpecific3");
-                        long spec4 = getLongNoArg(cfg, "getCodecSpecific4");
-                        boolean isLossless = (ct == CODEC_APTX_ADAPTIVE && (spec3 & 0x3000L) == 0x2000L && sr == 1);
-                        boolean isLL = (ct == CODEC_APTX_ADAPTIVE && ((spec4 & APTX_MODE_LOW_LATENCY) != 0 || sSwitchedAptxForGame));
+                        boolean isUll = (ct == CODEC_APTX_ADAPTIVE && (spec1 == APTX_MODE_ULTRA_LOW_LATENCY
+                                || (sGameModeEngaged && "ull".equals(sActiveLlTier))));
+                        boolean isLl = (ct == CODEC_APTX_ADAPTIVE && (spec1 == APTX_MODE_LOW_LATENCY
+                                || (sGameModeEngaged && "ll".equals(sActiveLlTier))));
+                        boolean isLossless = (ct == CODEC_APTX_ADAPTIVE && !isUll && !isLl
+                                && (spec3 & 0x3000L) == 0x2000L && sr == 1);
                         info.put("deviceName", d.getName());
                         info.put("address", d.getAddress());
                         info.put("codecType", ct);
-                        info.put("codecName", isLossless ? "aptX Lossless" : (isLL ? "aptX Adaptive LL" : codecTypeName(ct)));
+                        info.put("codecName", isUll ? "aptX Adaptive ULL"
+                                : (isLl ? "aptX Adaptive LL"
+                                : (isLossless ? "aptX Lossless" : codecTypeName(ct))));
                         info.put("sampleRate", a2dpMaskToSampleRate(sr));
                         info.put("bitDepth", a2dpMaskToBitDepth(bps));
                         return info;
@@ -2240,11 +2337,16 @@ public final class AudioRouterDaemon {
                 long spec4 = extractLongRegex(lastCodecLine, "mCodecSpecific4:(\\d+)", 0L);
                 String rawName = extractStrRegex(lastCodecLine, "codecName:([^,}]+)", codecTypeName(ct));
 
-                boolean isLossless = (ct == CODEC_APTX_ADAPTIVE && (spec3 & 0x3000L) == 0x2000L && sr == 44100 && spec1 != APTX_MODE_LOW_LATENCY);
-                boolean isLL = (ct == CODEC_APTX_ADAPTIVE && (spec1 == APTX_MODE_LOW_LATENCY || (spec4 & APTX_MODE_LOW_LATENCY) != 0 || sGameModeEngaged));
-                String displayName = isLossless ? "aptX Lossless"
-                        : (isLL ? "aptX Adaptive LL"
-                        : (rawName != null && !rawName.isEmpty() ? rawName : codecTypeName(ct)));
+                boolean isUll = (ct == CODEC_APTX_ADAPTIVE && (spec1 == APTX_MODE_ULTRA_LOW_LATENCY
+                        || (sGameModeEngaged && "ull".equals(sActiveLlTier))));
+                boolean isLl = (ct == CODEC_APTX_ADAPTIVE && !isUll && (spec1 == APTX_MODE_LOW_LATENCY
+                        || (sGameModeEngaged && "ll".equals(sActiveLlTier))));
+                boolean isLossless = (ct == CODEC_APTX_ADAPTIVE && !isUll && !isLl
+                        && (spec3 & 0x3000L) == 0x2000L && sr == 44100);
+                String displayName = isUll ? "aptX Adaptive ULL"
+                        : (isLl ? "aptX Adaptive LL"
+                        : (isLossless ? "aptX Lossless"
+                        : (rawName != null && !rawName.isEmpty() ? rawName : codecTypeName(ct))));
 
                 res.put("deviceName", cleanShortDeviceName(btDev));
                 res.put("address", btDev.getAddress() != null ? btDev.getAddress() : "");

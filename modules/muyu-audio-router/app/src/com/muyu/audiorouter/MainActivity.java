@@ -504,11 +504,13 @@ public final class MainActivity extends Activity {
 
         // Low-Latency Game & Audio Sync Mode Selector
         final String[] llLabels = new String[]{
-                "Auto Game Sync (Recommended — Zero Quality Loss)",
-                "Always Low-Latency (Media & Games)",
-                "Off (Stock Buffering)"
+                "Auto Game ULL (~45ms · 48kHz/24-bit — Recommended)",
+                "Auto Game LL (~60ms · 48kHz/24-bit Balanced)",
+                "Always Ultra Low-Latency (ULL)",
+                "Always Low-Latency (LL)",
+                "Off (Lossless / Stock Buffering)"
         };
-        final String[] llVals = new String[]{"auto_game", "always", "off"};
+        final String[] llVals = new String[]{"auto_game", "auto_game_ll", "always_ull", "always", "off"};
         int llIdx = 0;
         for (int i = 0; i < llVals.length; i++) if (llVals[i].equals(mLowLatencyMode)) llIdx = i;
         final Spinner spLowLat = makeStyledSpinner(llLabels, llIdx);
@@ -624,6 +626,7 @@ public final class MainActivity extends Activity {
         final String[] codecLabels = new String[]{
                 "Auto (Device Default)",
                 "aptX Lossless (44.1 kHz / 24-bit)",
+                "aptX Adaptive Ultra Low-Latency (48 kHz / 24-bit)",
                 "aptX Adaptive Low-Latency (48 kHz / 24-bit)",
                 "aptX Adaptive (96 kHz / 24-bit)",
                 "aptX Adaptive (48 kHz / 24-bit)",
@@ -634,7 +637,7 @@ public final class MainActivity extends Activity {
                 "AAC",
                 "SBC"
         };
-        final int[] codecVals = new int[]{-1, 100, 102, 101, 8, 4, 7, 3, 2, 1, 0};
+        final int[] codecVals = new int[]{-1, 100, 103, 102, 101, 8, 4, 7, 3, 2, 1, 0};
 
         final String[] srLabels = new String[]{"Auto", "44.1 kHz", "48 kHz", "88.2 kHz", "96 kHz", "192 kHz"};
         final int[] srVals = new int[]{0, 44100, 48000, 88200, 96000, 192000};

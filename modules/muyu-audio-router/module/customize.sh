@@ -1,6 +1,6 @@
 #!/system/bin/sh
 ui_print "============================================================"
-ui_print " Audio Router, Per-App Volume & BT Game ULL Sync v2.3.0"
+ui_print " Audio Router, Per-App Volume & BT Game ULL Sync v2.3.1"
 ui_print " Multi-Audio • WCN785x ULL/LL • Live Codec/BP • Settings"
 ui_print "============================================================"
 

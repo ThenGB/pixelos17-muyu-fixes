@@ -3535,13 +3535,7 @@ public final class KbdOsdEntry {
                         List<BluetoothDevice> devs = a2dp.getConnectedDevices();
                         if (devs == null || devs.isEmpty()) return;
                         for (BluetoothDevice dev : devs) {
-                            // 1. Allow Bluetooth hardware low-latency audio path (BTA_AvSetLatency)
-                            try {
-                                Method setLl = dev.getClass().getMethod("setLowLatencyAudioAllowed", boolean.class);
-                                setLl.invoke(dev, enable);
-                            } catch (Throwable ignored) {}
-
-                            // 2. Query active codec status
+                            // 1. Query active codec status
                             Object st = null;
                             Object cfg = null;
                             int ct = -1;
@@ -3555,30 +3549,9 @@ public final class KbdOsdEntry {
                                 Log.w(TAG, "BtLowLatencyBridge getCodecStatus warning", t);
                             }
 
-                            // 3. Dynamic A2DP buffer length minimization (isolated try/catch)
-                            try {
-                                Object dynSup = a2dp.getClass().getMethod("getDynamicBufferSupport").invoke(a2dp);
-                                if (dynSup instanceof Integer && ((Integer) dynSup) > 0 && ct >= 0) {
-                                    Object bc = a2dp.getClass().getMethod("getBufferConstraints").invoke(a2dp);
-                                    Object c = bc != null ? bc.getClass().getMethod("forCodec", int.class).invoke(bc, ct) : null;
-                                    if (c != null) {
-                                        Method mMin = findMethod(c.getClass(), "getMinimumMillis");
-                                        if (mMin == null) mMin = findMethod(c.getClass(), "getMinMillis");
-                                        Method mDef = findMethod(c.getClass(), "getDefaultMillis");
-                                        Method pick = enable ? mMin : mDef;
-                                        if (pick != null) {
-                                            int targetMs = (Integer) pick.invoke(c);
-                                            if (targetMs > 0) {
-                                                a2dp.getClass().getMethod("setBufferLengthMillis", int.class, int.class)
-                                                        .invoke(a2dp, ct, targetMs);
-                                            }
-                                        }
-                                    }
-                                }
-                            } catch (Throwable ignored) {}
-
-                            // 4. Smart Qualcomm aptX Adaptive switch (ZERO quality loss!):
+                            // 2. Smart Qualcomm aptX Adaptive switch FIRST (ZERO quality loss!):
                             //    Lossless 44.1kHz (240-360ms ARQ) <-> 48kHz / 24-bit ULL (~45ms) or LL (~60ms)!
+                            boolean reconfigured = false;
                             try {
                                 if (ct == CODEC_APTX_ADAPTIVE && cfg != null) {
                                     long spec1Cur = (Long) cfg.getClass().getMethod("getCodecSpecific1").invoke(cfg);
@@ -3589,8 +3562,10 @@ public final class KbdOsdEntry {
                                             mSavedWasLossless = ((spec3Cur & 0x3000L) == 0x2000L && srMaskCur == 1);
                                         }
                                         switchAptxAdaptive(a2dp, dev, st, srMaskCur, spec1Cur, tier);
+                                        reconfigured = true;
                                     } else {
                                         switchAptxAdaptive(a2dp, dev, st, srMaskCur, spec1Cur, "hq");
+                                        reconfigured = true;
                                     }
                                 } else if (ct == CODEC_LDAC && cfg != null) {
                                     // For LDAC headphones: avoid 96kHz double-buffer overhead during games (48kHz/24-bit)
@@ -3598,13 +3573,48 @@ public final class KbdOsdEntry {
                                     if (enable && srMaskCur == 8 /* 96kHz */) {
                                         mSavedLdacSrMask = srMaskCur;
                                         switchLdacSampleRate(a2dp, dev, st, 2 /* 48kHz */);
+                                        reconfigured = true;
                                     } else if (!enable && mSavedLdacSrMask == 8) {
                                         mSavedLdacSrMask = 0;
                                         switchLdacSampleRate(a2dp, dev, st, 8 /* 96kHz */);
+                                        reconfigured = true;
                                     }
                                 }
                             } catch (Throwable t) {
                                 Log.w(TAG, "BtLowLatencyBridge codec switch warning", t);
+                            }
+
+                            // 3. Apply BTA_AvSetLatency / L2CA_UseLatencyMode + Dynamic Buffer AFTER codec switch!
+                            //    CRITICAL: AOSP A2dpService resets allow_low_latency_audio=false on CODEC_CONFIG_CHANGED
+                            //    (OnSessionStarted), so re-assert at +550ms and +1300ms after reconfiguration!
+                            applyLinkLowLatencyAndBuffer(a2dp, dev, ct, enable);
+                            if (enable && reconfigured) {
+                                final BluetoothDevice fDev = dev;
+                                final int fCt = ct;
+                                sMain.postDelayed(new Runnable() {
+                                    @Override public void run() {
+                                        if ("ull".equals(mLastAppliedTier) || "ll".equals(mLastAppliedTier)) {
+                                            sMixerIo.execute(new Runnable() {
+                                                @Override public void run() {
+                                                    BluetoothProfile p = mA2dpProxy;
+                                                    if (p != null) applyLinkLowLatencyAndBuffer(p, fDev, fCt, true);
+                                                }
+                                            });
+                                        }
+                                    }
+                                }, 550L);
+                                sMain.postDelayed(new Runnable() {
+                                    @Override public void run() {
+                                        if ("ull".equals(mLastAppliedTier) || "ll".equals(mLastAppliedTier)) {
+                                            sMixerIo.execute(new Runnable() {
+                                                @Override public void run() {
+                                                    BluetoothProfile p = mA2dpProxy;
+                                                    if (p != null) applyLinkLowLatencyAndBuffer(p, fDev, fCt, true);
+                                                }
+                                            });
+                                        }
+                                    }
+                                }, 1350L);
                             }
                         }
                         Log.i(TAG, "BtLowLatencyBridge applied tier=" + tier);
@@ -3613,6 +3623,35 @@ public final class KbdOsdEntry {
                     }
                 }
             });
+        }
+
+        private void applyLinkLowLatencyAndBuffer(BluetoothProfile a2dp, BluetoothDevice dev, int ct, boolean enable) {
+            try {
+                Method setLl = dev.getClass().getMethod("setLowLatencyAudioAllowed", boolean.class);
+                setLl.invoke(dev, enable);
+                Log.i(TAG, "BtLowLatencyBridge setLowLatencyAudioAllowed(" + enable + ")");
+            } catch (Throwable ignored) {}
+
+            try {
+                Object dynSup = a2dp.getClass().getMethod("getDynamicBufferSupport").invoke(a2dp);
+                if (dynSup instanceof Integer && ((Integer) dynSup) > 0 && ct >= 0) {
+                    Object bc = a2dp.getClass().getMethod("getBufferConstraints").invoke(a2dp);
+                    Object c = bc != null ? bc.getClass().getMethod("forCodec", int.class).invoke(bc, ct) : null;
+                    if (c != null) {
+                        Method mMin = findMethod(c.getClass(), "getMinimumMillis");
+                        if (mMin == null) mMin = findMethod(c.getClass(), "getMinMillis");
+                        Method mDef = findMethod(c.getClass(), "getDefaultMillis");
+                        Method pick = enable ? mMin : mDef;
+                        if (pick != null) {
+                            int targetMs = (Integer) pick.invoke(c);
+                            if (targetMs > 0) {
+                                a2dp.getClass().getMethod("setBufferLengthMillis", int.class, int.class)
+                                        .invoke(a2dp, ct, targetMs);
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
         }
 
         private Object resolveCodecTypeObj(Object codecStatus, int codecType, long fallbackId, String fallbackName) throws Exception {

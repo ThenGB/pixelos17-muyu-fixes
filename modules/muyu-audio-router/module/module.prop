@@ -1,6 +1,6 @@
 id=muyu_audio_router
 name=Audio Device Router, Per-App Volume, Multi-Audio & Low-Latency Sync
-version=v2.3.0
-versionCode=230
+version=v2.3.1
+versionCode=231
 author=ThenGB
 description=Windows-style Output & Mic selector, playing-only Per-App Volume, Multi Audio Focus, simultaneous multi-device output & volume, true multi-layer Bluetooth Game Low-Latency Engine (native Zygisk WCN785x QTI HCI 0xFC0A TTP 45ms + 0x4000 ULL / 0x2000 LL dynamic encoder switch + ADSP aptX Adaptive 48kHz/24-bit sync with zero quality loss + rhythm game detection), live Bit-Perfect & Codec monitor, Android Settings Sound integration, and Mic Test Studio.

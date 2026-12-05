@@ -568,8 +568,24 @@ public final class AudioRouterDaemon {
             }
 
             // 3. Keep a silent 0-gain PERFORMANCE_MODE_LOW_LATENCY USAGE_GAME AudioTrack alive ONLY during
-            //    active game / Always-LL so AudioFlinger keeps FastMixer + LOW_LATENCY path engaged!
+            //    active game / Always-LL so AudioFlinger keeps FastMixer + BTA_AvSetLatency(true) engaged!
+            //    Also bounce it at +1600ms after BT codec reconfigure so AudioFlinger re-applies
+            //    SetLatencyMode(LOW_LATENCY) once BtLowLatencyBridge re-enables setLowLatencyAudioAllowed(true)!
             setFastLowLatencyKeeper(enable);
+            if (enable && sMainHandler != null) {
+                sMainHandler.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        if (sGameModeEngaged) {
+                            setFastLowLatencyKeeper(false);
+                            sMainHandler.postDelayed(new Runnable() {
+                                @Override public void run() {
+                                    if (sGameModeEngaged) setFastLowLatencyKeeper(true);
+                                }
+                            }, 120L);
+                        }
+                    }
+                }, 1650L);
+            }
 
             // 4. Bluetooth proxy (fallback if available; primary BLUETOOTH_PRIVILEGED A2DP switch also runs in SystemUI bridge!)
             if (sA2dpProxy != null) {
@@ -2241,6 +2257,10 @@ public final class AudioRouterDaemon {
 
     private static boolean supportsBitPerfectMixer(AudioDeviceInfo device) {
         if (sAudio == null || device == null) return false;
+        int t = device.getType();
+        if (t != AudioDeviceInfo.TYPE_USB_DEVICE && t != AudioDeviceInfo.TYPE_USB_HEADSET) {
+            return false;
+        }
         try {
             Object supportedObj = callMethod(sAudio, "getSupportedMixerAttributes",
                     new Class<?>[]{AudioDeviceInfo.class}, new Object[]{device});

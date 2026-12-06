@@ -3907,6 +3907,7 @@ public final class KbdOsdEntry {
         private volatile int mSavedLdacSrMask = 0;
         private volatile int mLastAppliedMusicSr = 0;
         private volatile long mLastMusicSwitchMs = 0L;
+        private volatile String mLastMusicSwitchKey = "";
 
         BtLowLatencyBridge(Context ctx) {
             mCtx = ctx;
@@ -3940,23 +3941,25 @@ public final class KbdOsdEntry {
 
         void syncDesiredLowLatency(final String tier) {
             String norm = ("ull".equals(tier) || "ll".equals(tier)) ? tier : "hq";
-            if (norm.equals(mLastAppliedTier)) return;
+            String prev = mLastAppliedTier;
+            if (norm.equals(prev)) return;
             mLastAppliedTier = norm;
+            // On initial boot/bind when already in HQ mode, never trigger an unnecessary AVDTP reconfigure!
+            if (prev == null && "hq".equals(norm)) return;
             if (!"hq".equals(norm)) {
                 mLastAppliedMusicSr = 0;
+                mLastMusicSwitchKey = "";
             }
             applyOnWorker(norm);
         }
 
         void syncDesiredMusicSampleRate(final int srHz, final int bits) {
             if ("ull".equals(mLastAppliedTier) || "ll".equals(mLastAppliedTier)) return;
-            if (srHz <= 0) {
-                mLastAppliedMusicSr = 0;
-                return;
-            }
+            // Hold current BT sample rate seamlessly across pauses / gaps between songs!
+            if (srHz <= 0) return;
             long now = SystemClock.uptimeMillis();
-            if (srHz == mLastAppliedMusicSr && (now - mLastMusicSwitchMs) < 5000L) return;
-            if ((now - mLastMusicSwitchMs) < 900L) return;
+            if (srHz == mLastAppliedMusicSr) return;
+            if ((now - mLastMusicSwitchMs) < 2500L) return;
             mLastAppliedMusicSr = srHz;
             mLastMusicSwitchMs = now;
             applyMusicSampleRateOnWorker(srHz, bits);
@@ -3981,18 +3984,23 @@ public final class KbdOsdEntry {
                             if (cfg == null) continue;
                             int ct = (Integer) cfg.getClass().getMethod("getCodecType").invoke(cfg);
                             int curSrMask = (Integer) cfg.getClass().getMethod("getSampleRate").invoke(cfg);
-                            long curSpec3 = (Long) cfg.getClass().getMethod("getCodecSpecific3").invoke(cfg);
 
                             // Check selectable capability mask so we only pick rates supported by connected earbuds!
                             int selectableSrMask = findSelectableSrMask(st, ct);
                             int resolvedSrMask = pickBestSelectableMask(selectableSrMask, wantSrMask, targetSrHz);
                             if (resolvedSrMask == 0) continue;
 
-                            // Already matching? Skip!
+                            String devAddr = dev.getAddress() != null ? dev.getAddress() : "";
+                            String reqKey = devAddr + "|" + ct + "|" + resolvedSrMask;
+
+                            // Already matching live sample rate? NEVER reconfigure (zero audio dropout)!
                             if (curSrMask == resolvedSrMask) {
-                                if (ct != CODEC_APTX_ADAPTIVE || resolvedSrMask != 1 || (curSpec3 & 0x3000L) == 0x2000L) {
-                                    continue;
-                                }
+                                mLastMusicSwitchKey = reqKey;
+                                continue;
+                            }
+                            // Already requested this exact device+codec+rate? Avoid retry loops if sink clamped it!
+                            if (reqKey.equals(mLastMusicSwitchKey)) {
+                                continue;
                             }
 
                             Class<?> typeClass = Class.forName("android.bluetooth.BluetoothCodecType");
@@ -4021,11 +4029,25 @@ public final class KbdOsdEntry {
 
                             Object newCfg = cfgCtor.newInstance(typeObj, 1_000_000, resolvedSrMask, bpsMask, 2,
                                     spec1, 0L, spec3, 0L);
-                            a2dp.getClass().getMethod("setCodecConfigPreference", BluetoothDevice.class, cfgClass)
-                                    .invoke(a2dp, dev, newCfg);
-                            Log.i(TAG, "BtLowLatencyBridge Adaptive Music Rate -> ct=" + ct
-                                    + " srMask=0x" + Integer.toHexString(resolvedSrMask)
-                                    + " (target=" + targetSrHz + "Hz)");
+
+                            // Smooth micro-fade around genuine AVDTP rate transition so there is no harsh cut/pop!
+                            mLastMusicSwitchKey = reqKey;
+                            boolean fadedDown = false;
+                            try {
+                                routerHttpRequest("POST", "/bt/smooth-transition", "{\"phase\":\"down\",\"ms\":90}");
+                                fadedDown = true;
+                                Thread.sleep(95L);
+                                a2dp.getClass().getMethod("setCodecConfigPreference", BluetoothDevice.class, cfgClass)
+                                        .invoke(a2dp, dev, newCfg);
+                                Log.i(TAG, "BtLowLatencyBridge Smooth Adaptive Rate -> ct=" + ct
+                                        + " srMask=0x" + Integer.toHexString(resolvedSrMask)
+                                        + " (target=" + targetSrHz + "Hz)");
+                                Thread.sleep(230L);
+                            } finally {
+                                if (fadedDown) {
+                                    routerHttpRequest("POST", "/bt/smooth-transition", "{\"phase\":\"up\",\"ms\":180}");
+                                }
+                            }
                         }
                     } catch (Throwable t) {
                         Log.w(TAG, "applyMusicSampleRateOnWorker warning", t);
@@ -4149,7 +4171,7 @@ public final class KbdOsdEntry {
                                         }
                                         switchAptxAdaptive(a2dp, dev, st, srMaskCur, spec1Cur, tier);
                                         reconfigured = true;
-                                    } else {
+                                    } else if (spec1Cur == APTX_MODE_LOW_LATENCY || spec1Cur == APTX_MODE_ULTRA_LOW_LATENCY) {
                                         switchAptxAdaptive(a2dp, dev, st, srMaskCur, spec1Cur, "hq");
                                         reconfigured = true;
                                     }

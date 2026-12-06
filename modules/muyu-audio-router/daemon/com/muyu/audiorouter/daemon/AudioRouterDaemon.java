@@ -80,6 +80,7 @@ public final class AudioRouterDaemon {
     private static final long APTX_MODE_ULTRA_LOW_LATENCY = 0x4000L;
 
     private static final int SHAPER_ID_PER_APP = 77;
+    private static final int SHAPER_ID_BT_SMOOTH = 78;
     private static final int RULE_MATCH_UID = 4;
     private static final int MIX_ROLE_PLAYERS = 0;
     private static final int ROUTE_FLAG_RENDER = 1;
@@ -108,6 +109,8 @@ public final class AudioRouterDaemon {
     // Strict Playing-Only runtime tracking & Per-App / Per-Device Volumes
     private static final Map<Integer, Float> sPiidAppliedGain = new ConcurrentHashMap<>();
     private static final Set<Integer> sPiidHasShaper = Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
+    private static final Set<Integer> sPiidHasBtFadeShaper = Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
+    private static volatile Runnable sBtFadeRestoreTask = null;
     private static final Map<String, PlayingAppInfo> sPlayingApps = new ConcurrentHashMap<>();
     private static final Map<String, Integer> sDeviceVolumes = new ConcurrentHashMap<>();
     private static final Map<String, Boolean> sDeviceMutes = new ConcurrentHashMap<>();
@@ -153,6 +156,9 @@ public final class AudioRouterDaemon {
     private static volatile int sDesiredBtMusicBits = 0;
     private static volatile long sLastBtMusicSwitchMs = 0L;
     private static volatile int sLastDaemonBtMusicSr = 0;
+    private static volatile int sPendingBtTrackSr = 0;
+    private static volatile long sPendingBtTrackSinceMs = 0L;
+    private static volatile long sLastSidebarPollMs = 0L;
     private static volatile String sActiveSourcePkg = "";
     private static volatile String sActiveSourceLabel = "";
     private static volatile int sActiveSourceSr = 0;
@@ -1037,6 +1043,7 @@ public final class AudioRouterDaemon {
 
             sPiidAppliedGain.keySet().retainAll(livePiids);
             sPiidHasShaper.retainAll(livePiids);
+            sPiidHasBtFadeShaper.retainAll(livePiids);
 
             // Detect new AudioTrack / song creation immediately via active piid signature!
             StringBuilder piidSb = new StringBuilder();
@@ -1088,7 +1095,7 @@ public final class AudioRouterDaemon {
                 for (AudioDeviceInfo d : devs) {
                     int t = d.getType();
                     if (t == AudioDeviceInfo.TYPE_USB_DEVICE || t == AudioDeviceInfo.TYPE_USB_HEADSET) usb = d;
-                    else if (t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || t == 26 || t == 27) bt = d;
+                    else if (t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || isLeAudioDeviceType(t)) bt = d;
                     else if (t == AudioDeviceInfo.TYPE_WIRED_HEADSET || t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES) wired = d;
                     else if (t == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) spk = d;
                 }
@@ -1149,6 +1156,81 @@ public final class AudioRouterDaemon {
             sPiidAppliedGain.put(piid, targetGain);
         } catch (Throwable t) {
             Log.w(TAG, "applyGainToPlayer failed piid=" + piid, t);
+        }
+    }
+
+    private static boolean isLeAudioDeviceType(int type) {
+        return type == 26 /* TYPE_BLE_HEADSET */
+                || type == 27 /* TYPE_BLE_SPEAKER */
+                || type == 30 /* TYPE_BLE_BROADCAST */;
+    }
+
+    /**
+     * Applies an independent smooth VolumeShaper fade-down / fade-up (SHAPER_ID_BT_SMOOTH)
+     * across active media players around a genuine Bluetooth A2DP sample-rate transition,
+     * eliminating harsh clicks/pops and making rate adaptation sound like a studio micro-crossfade.
+     * Always arms a safety auto-restore timer so volume can NEVER remain ducked.
+     */
+    private static void applyBtSmoothFade(boolean fadeDown, int durationMs) {
+        if (sAudio == null) return;
+        final int dur = Math.max(40, Math.min(400, durationMs));
+        try {
+            if (sMainHandler != null && sBtFadeRestoreTask != null) {
+                sMainHandler.removeCallbacks(sBtFadeRestoreTask);
+                sBtFadeRestoreTask = null;
+            }
+            List<AudioPlaybackConfiguration> configs = sAudio.getActivePlaybackConfigurations();
+            if (configs == null || configs.isEmpty()) return;
+
+            Constructor<VolumeShaper.Configuration> ctor = VolumeShaper.Configuration.class.getDeclaredConstructor(
+                    int.class, int.class, int.class, double.class, int.class, float[].class, float[].class);
+            ctor.setAccessible(true);
+            float[] times = new float[]{0.0f, 0.5f, 1.0f};
+            float[] vols = fadeDown
+                    ? new float[]{1.0f, 0.36f, 0.06f}
+                    : new float[]{0.06f, 0.62f, 1.0f};
+            VolumeShaper.Configuration shaperCfg = ctor.newInstance(
+                    1, SHAPER_ID_BT_SMOOTH, 2, (double) dur, 1, times, vols);
+
+            for (AudioPlaybackConfiguration cfg : configs) {
+                if (cfg == null) continue;
+                Integer piidObj = (Integer) callNoArg(cfg, "getPlayerInterfaceId");
+                Integer stateObj = (Integer) callNoArg(cfg, "getPlayerState");
+                if (piidObj == null || stateObj == null || stateObj != 2) continue;
+                int piid = piidObj;
+                Object proxy = callNoArg(cfg, "getPlayerProxy");
+                if (proxy == null) continue;
+                try {
+                    VolumeShaper.Operation op;
+                    if (sPiidHasBtFadeShaper.contains(piid)) {
+                        Class<?> opBuilderCls = Class.forName("android.media.VolumeShaper$Operation$Builder");
+                        Object opBuilder = opBuilderCls.getConstructor(VolumeShaper.Operation.class)
+                                .newInstance(VolumeShaper.Operation.PLAY);
+                        callMethod(opBuilder, "replace",
+                                new Class<?>[]{int.class, boolean.class},
+                                new Object[]{SHAPER_ID_BT_SMOOTH, Boolean.TRUE});
+                        op = (VolumeShaper.Operation) callNoArg(opBuilder, "build");
+                    } else {
+                        op = VolumeShaper.Operation.PLAY;
+                    }
+                    Method applyShaper = proxy.getClass().getMethod("applyVolumeShaper",
+                            VolumeShaper.Configuration.class, VolumeShaper.Operation.class);
+                    applyShaper.invoke(proxy, shaperCfg, op);
+                    sPiidHasBtFadeShaper.add(piid);
+                } catch (Throwable ignored) {}
+            }
+
+            if (fadeDown && sMainHandler != null) {
+                sBtFadeRestoreTask = new Runnable() {
+                    @Override public void run() {
+                        sBtFadeRestoreTask = null;
+                        applyBtSmoothFade(false, 180);
+                    }
+                };
+                sMainHandler.postDelayed(sBtFadeRestoreTask, 700L);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "applyBtSmoothFade warning", t);
         }
     }
 
@@ -1515,13 +1597,25 @@ public final class AudioRouterDaemon {
                 if (devType == AudioDeviceInfo.TYPE_USB_DEVICE || devType == AudioDeviceInfo.TYPE_USB_HEADSET) {
                     sDesiredBtMusicSr = 0;
                     sDesiredBtMusicBits = 0;
+                    sPendingBtTrackSr = 0;
                     applyAdaptiveUsbBitPerfect(outDev, src.uid, src.label, trackSr, trackEnc, trackBits, trackCh, trackChanged);
                 } else if (devType == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) {
                     clearAdaptiveUsbBitPerfect();
-                    applyAdaptiveBtMusicSampleRate(outDev, src.label, trackSr, trackBits);
+                    // Only adapt A2DP rate for sustained media playback (ignore notification/alarm chimes!)
+                    if (src.usage == AudioAttributes.USAGE_MEDIA || src.usage == AudioAttributes.USAGE_UNKNOWN) {
+                        applyAdaptiveBtMusicSampleRate(outDev, src.label, trackSr, trackBits);
+                    }
+                } else if (isLeAudioDeviceType(devType)) {
+                    // LE Audio (LC3) is managed natively by LeAudioService + PAL offload; never send A2DP config!
+                    clearAdaptiveUsbBitPerfect();
+                    sDesiredBtMusicSr = 0;
+                    sDesiredBtMusicBits = 0;
+                    sPendingBtTrackSr = 0;
+                    sActiveBpPathLabel = "LC3";
                 } else {
                     sDesiredBtMusicSr = 0;
                     sDesiredBtMusicBits = 0;
+                    sPendingBtTrackSr = 0;
                     sActiveBpPathLabel = "";
                 }
             } catch (Throwable t) {
@@ -1781,31 +1875,76 @@ public final class AudioRouterDaemon {
         if (targetSr <= 0) {
             sDesiredBtMusicSr = 0;
             sDesiredBtMusicBits = 0;
+            sPendingBtTrackSr = 0;
+            return;
+        }
+
+        int targetBits = (ct == CODEC_APTX || ct == CODEC_AAC || ct == CODEC_SBC || ct == CODEC_OPUS) ? 16 : 24;
+
+        // Already matching live A2DP sample rate? Hold steady with ZERO interruption!
+        if (targetSr == curBtSr) {
+            sPendingBtTrackSr = targetSr;
+            sDesiredBtMusicSr = targetSr;
+            sDesiredBtMusicBits = targetBits;
+            sLastDaemonBtMusicSr = targetSr;
+            return;
+        }
+
+        // Stability debounce (550 ms): prevents audible drops during rapid track skipping
+        // or transient 48 kHz system sounds before switching AVDTP sample rate!
+        long now = System.currentTimeMillis();
+        if (targetSr != sPendingBtTrackSr) {
+            sPendingBtTrackSr = targetSr;
+            sPendingBtTrackSinceMs = now;
+            if (sMainHandler != null) {
+                sMainHandler.postDelayed(new Runnable() {
+                    @Override public void run() { scheduleAdaptiveBitPerfectCheck(true); }
+                }, 600L);
+            }
+            return;
+        }
+        if ((now - sPendingBtTrackSinceMs) < 550L) {
             return;
         }
 
         sDesiredBtMusicSr = targetSr;
-        sDesiredBtMusicBits = (ct == CODEC_APTX || ct == CODEC_AAC || ct == CODEC_SBC || ct == CODEC_OPUS) ? 16 : 24;
+        sDesiredBtMusicBits = targetBits;
 
-        // Also try switching directly if daemon has A2DP proxy (SystemUI BtLowLatencyBridge is primary privileged executor)
-        long now = System.currentTimeMillis();
-        if (targetSr != curBtSr && (targetSr != sLastDaemonBtMusicSr || (now - sLastBtMusicSwitchMs) > 3500L)) {
-            if ((now - sLastBtMusicSwitchMs) >= 800L) {
+        // SINGLE EXECUTOR RULE: When SystemUI BtLowLatencyBridge is actively polling /mixer,
+        // let BtLowLatencyBridge execute the SINGLE smooth micro-faded AVDTP switch so we NEVER
+        // trigger a double AVDTP reconfigure! Only fall back to daemon proxy if SystemUI bridge is absent.
+        boolean sidebarBridgeActive = (now - sLastSidebarPollMs) < 15000L;
+        if (!sidebarBridgeActive && sA2dpProxy != null
+                && (targetSr != sLastDaemonBtMusicSr || (now - sLastBtMusicSwitchMs) > 6000L)) {
+            if ((now - sLastBtMusicSwitchMs) >= 2500L) {
                 sLastBtMusicSwitchMs = now;
                 sLastDaemonBtMusicSr = targetSr;
-                if (sA2dpProxy != null) {
-                    int codecChoice = ct;
-                    if (ct == CODEC_APTX_ADAPTIVE) {
-                        if (targetSr == 44100) codecChoice = 100; // aptX Lossless 44.1 kHz
-                        else if (targetSr == 96000) codecChoice = 101; // aptX Adaptive 96 kHz Hi-Res
-                        else codecChoice = CODEC_APTX_ADAPTIVE; // aptX Adaptive 48 kHz HQ
-                    }
-                    applyBluetoothCodecConfig(btDev != null ? btDev.getAddress() : "",
-                            codecChoice, targetSr, sDesiredBtMusicBits, 2);
+                final int fCodecChoice;
+                if (ct == CODEC_APTX_ADAPTIVE) {
+                    if (targetSr == 44100) fCodecChoice = 100;
+                    else if (targetSr == 96000) fCodecChoice = 101;
+                    else fCodecChoice = CODEC_APTX_ADAPTIVE;
+                } else {
+                    fCodecChoice = ct;
                 }
-                Log.i(TAG, "Adaptive BT Rate requested: " + appLabel + " (" + trackSr + "Hz/" + trackBits
-                        + "b) -> " + codecTypeName(ct) + " " + targetSr + "Hz/" + sDesiredBtMusicBits
-                        + "b (capsMask=0x" + Integer.toHexString(selectableMask) + ")");
+                final String fAddr = btDev != null ? btDev.getAddress() : "";
+                final int fTargetSr = targetSr;
+                final int fTargetBits = targetBits;
+                sHttpPool.execute(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            applyBtSmoothFade(true, 90);
+                            Thread.sleep(95);
+                            applyBluetoothCodecConfig(fAddr, fCodecChoice, fTargetSr, fTargetBits, 2);
+                            Thread.sleep(230);
+                            applyBtSmoothFade(false, 180);
+                        } catch (Throwable ignored) {
+                            applyBtSmoothFade(false, 140);
+                        }
+                    }
+                });
+                Log.i(TAG, "Adaptive BT Smooth Rate (daemon fallback): " + appLabel + " (" + trackSr + "Hz/" + trackBits
+                        + "b) -> " + codecTypeName(ct) + " " + targetSr + "Hz/" + targetBits + "b");
             }
         }
     }
@@ -1919,9 +2058,10 @@ public final class AudioRouterDaemon {
             int liveBits = sCachedHalBitDepth > 0 ? sCachedHalBitDepth : 24;
             String codecName = "PCM";
 
-            // 1. If primary playback is Bluetooth A2DP, read exact active BT codec sample rate & bit depth!
+            // 1. If primary playback is Bluetooth A2DP or LE Audio (LC3), read exact active BT codec!
             JSONObject btInfo = getLiveBluetoothCodecInfoJson();
             boolean isBt = (devType == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP);
+            boolean isBle = isLeAudioDeviceType(devType);
             boolean isUsb = (devType == AudioDeviceInfo.TYPE_USB_DEVICE || devType == AudioDeviceInfo.TYPE_USB_HEADSET);
             if (isBt && btInfo.has("codecName")) {
                 codecName = btInfo.optString("codecName", "Bluetooth");
@@ -1929,6 +2069,11 @@ public final class AudioRouterDaemon {
                 int btBits = btInfo.optInt("bitDepth", 0);
                 if (btSr > 0) liveSr = btSr;
                 if (btBits > 0) liveBits = btBits;
+            } else if (isBle) {
+                codecName = "LC3 (LE Audio)";
+                if (sCachedHalSampleRate > 0) liveSr = sCachedHalSampleRate;
+                else liveSr = 48000;
+                if (liveBits <= 0) liveBits = 24;
             }
 
             // 2. Source music app & exact track sample rate / bit depth
@@ -1943,11 +2088,11 @@ public final class AudioRouterDaemon {
             if (liveSr <= 0) {
                 liveSr = sCachedHalSampleRate > 0 ? sCachedHalSampleRate : (trackSr > 0 ? trackSr : 48000);
             }
-            if (!isBt) {
+            if (!isBt && !isBle) {
                 codecName = "PCM " + liveBits + "-bit";
             }
 
-            // 3. Honest Adaptive Bit-Perfect status (USB Bypass / USB 1:1 Native / BT Lossless / BT 1:1 Native / Direct)
+            // 3. Honest Adaptive Bit-Perfect status (USB Bypass / USB 1:1 / BT Lossless / BT 1:1 / LC3 / Speaker / Direct)
             boolean autoBp = isAutoBitPerfectEnabled();
             boolean bpSupported = primaryDev != null && supportsBitPerfectMixer(primaryDev);
             boolean bpRequested = autoBp || (sConfig.optJSONObject("defaultOutput") != null
@@ -1966,12 +2111,15 @@ public final class AudioRouterDaemon {
                     : 0;
             boolean btMaxCapMatch = isPlaying && isBt && !sGameModeEngaged && autoBp
                     && btMaxSr > 0 && trackSr > btMaxSr && liveSr == btMaxSr;
-            boolean spkNativeExact = isPlaying && !isUsb && !isBt && autoBp && exactRateMatch;
-            boolean spkMaxCapMatch = isPlaying && !isUsb && !isBt && autoBp
+            boolean bleNativeExact = isPlaying && isBle && autoBp && exactRateMatch;
+            boolean bleMaxCapMatch = isPlaying && isBle && autoBp && trackSr > liveSr && liveSr >= 48000;
+            boolean spkNativeExact = isPlaying && !isUsb && !isBt && !isBle && autoBp && exactRateMatch;
+            boolean spkMaxCapMatch = isPlaying && !isUsb && !isBt && !isBle && autoBp
                     && trackSr > 48000 && liveSr == 48000;
 
             boolean bpActive = usbTrueBypass || directExact || (autoBp && usbNativeZeroResample)
                     || btLosslessExact || btNativeExact || btMaxCapMatch
+                    || bleNativeExact || bleMaxCapMatch
                     || spkNativeExact || spkMaxCapMatch;
 
             String bpMode;
@@ -1987,7 +2135,9 @@ public final class AudioRouterDaemon {
                             ? "Ready • USB Bit-Perfect Bypass (up to 384 kHz)"
                             : "Ready • USB Auto Native Sample-Rate";
                 } else if (isBt) {
-                    bpReason = "Ready • Adaptive BT (" + codecName + ") — auto-matches per song";
+                    bpReason = "Ready • Adaptive BT (" + codecName + ") — smooth per-song sync";
+                } else if (isBle) {
+                    bpReason = "Ready • LE Audio (LC3 " + formatKhz(liveSr) + ") HW Offload";
                 } else {
                     bpReason = "Ready • Adaptive Auto BP (Speaker max 48 kHz / 24-bit)";
                 }
@@ -2020,6 +2170,16 @@ public final class AudioRouterDaemon {
                 bpStatus = "MAX CODEC";
                 bpReason = "Highest BT Codec Rate • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
                         + " " + formatKhz(trackSr) + " → " + codecName + " max " + formatKhz(liveSr) + "/" + liveBits + "b";
+            } else if (bleNativeExact) {
+                bpMode = "NATIVE_BLE";
+                bpStatus = "1:1 LC3";
+                bpReason = "LE Audio LC3 Native 1:1 • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
+                        + " " + formatKhz(trackSr) + " → LC3 " + formatKhz(liveSr) + "/" + liveBits + "b";
+            } else if (bleMaxCapMatch) {
+                bpMode = "MAX_BLE";
+                bpStatus = "MAX LC3";
+                bpReason = "LE Audio LC3 Max Rate • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
+                        + " " + formatKhz(trackSr) + " → LC3 " + formatKhz(liveSr) + "/" + liveBits + "b";
             } else if (spkNativeExact) {
                 bpMode = "NATIVE_SPK";
                 bpStatus = "1:1 NATIVE";
@@ -2033,7 +2193,7 @@ public final class AudioRouterDaemon {
             } else if (!bpRequested) {
                 bpMode = "MIXER";
                 bpStatus = "OFF";
-                bpReason = isBt
+                bpReason = (isBt || isBle)
                         ? ("Auto Bit-Perfect OFF • " + codecName + " (" + formatKhz(liveSr) + " / " + liveBits + "-bit)")
                         : ("Auto Bit-Perfect OFF • Standard " + formatKhz(liveSr) + " / " + liveBits + "-bit Mixer");
             } else if (isUsb) {
@@ -2047,6 +2207,11 @@ public final class AudioRouterDaemon {
                 bpReason = sGameModeEngaged
                         ? ("Game Low-Latency Active • " + codecName + " 48 kHz / 24-bit (~45ms)")
                         : ("Adapting " + codecName + " (" + formatKhz(trackSr) + " → " + formatKhz(liveSr) + ")");
+            } else if (isBle) {
+                bpMode = "MIXER";
+                bpStatus = "LC3 DSP";
+                bpReason = "LE Audio LC3 " + formatKhz(liveSr)
+                        + (trackSr > 0 ? (" • Source: " + (srcLabel.isEmpty() ? "" : srcLabel + " ") + formatKhz(trackSr) + "/" + trackBits + "b") : "");
             } else {
                 bpMode = "MIXER";
                 bpStatus = "48k DSP";
@@ -2057,6 +2222,8 @@ public final class AudioRouterDaemon {
             String pipeline = isPlaying ? sCachedPipelineMode : "Idle";
             if (isPlaying && isBt && btInfo.has("codecName")) {
                 pipeline = codecName + " • " + pipeline;
+            } else if (isPlaying && isBle) {
+                pipeline = "LC3 HW Offload • " + pipeline;
             } else if (isPlaying && usbTrueBypass) {
                 pipeline = "USB Bit-Perfect Bypass";
             } else if (isPlaying && autoBp && usbNativeZeroResample) {
@@ -2388,7 +2555,7 @@ public final class AudioRouterDaemon {
                     }
                     if (target.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) {
                         applyBluetoothCodecConfig(target.getAddress(), btCodec, sampleRate, bitDepth, channelMode);
-                    } else {
+                    } else if (!isLeAudioDeviceType(target.getType())) {
                         applyMixerAttributes(target, sampleRate, bitDepth, mixerBehavior);
                     }
                 }
@@ -2774,6 +2941,7 @@ public final class AudioRouterDaemon {
         JSONObject out = new JSONObject();
         try {
             if ("/mixer".equals(path)) {
+                sLastSidebarPollMs = System.currentTimeMillis();
                 enforceAllPerAppVolumes(null);
                 out.put("ok", true);
                 out.put("multiAudioFocus", isMultiAudioFocusLive());
@@ -2850,6 +3018,13 @@ public final class AudioRouterDaemon {
                 out.put("ok", true);
                 out.put("lowLatencyMode", mode);
                 out.put("gameModeEngaged", sGameModeEngaged);
+            } else if ("/bt/smooth-transition".equals(path) && "POST".equals(method)) {
+                JSONObject req = new JSONObject(body != null && !body.isEmpty() ? body : "{}");
+                String phase = req.optString("phase", "up");
+                int durMs = req.optInt("ms", "down".equals(phase) ? 90 : 180);
+                applyBtSmoothFade("down".equals(phase), durMs);
+                out.put("ok", true);
+                out.put("phase", phase);
             } else if ("/set_statusbar_notif".equals(path) && "POST".equals(method)) {
                 JSONObject req = new JSONObject(body);
                 boolean enabled = req.optBoolean("enabled", true);
@@ -3400,7 +3575,8 @@ public final class AudioRouterDaemon {
             case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
             case 26:
             case 27:
-                return base.isEmpty() ? "Bluetooth Audio" : base;
+            case 30:
+                return base.isEmpty() ? "Bluetooth LE Audio" : base;
             case AudioDeviceInfo.TYPE_USB_DEVICE:
             case AudioDeviceInfo.TYPE_USB_HEADSET:
                 return base.isEmpty() ? "USB DAC" : base;
@@ -3428,7 +3604,11 @@ public final class AudioRouterDaemon {
             case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
                 return (base.isEmpty() ? "Bluetooth Hands-Free" : base) + (d.isSource() ? " Mic (SCO)" : " (SCO)");
             case 26:
-                return (base.isEmpty() ? "LE Audio" : base) + (d.isSource() ? " Mic (LC3)" : " (LE Audio)");
+                return (base.isEmpty() ? "LE Audio" : base) + (d.isSource() ? " Mic (LC3)" : " (LE Audio • LC3)");
+            case 27:
+                return (base.isEmpty() ? "LE Audio Speaker" : base) + " (LE Audio • LC3)";
+            case 30:
+                return (base.isEmpty() ? "LE Broadcast" : base) + " (Auracast • LC3)";
             case AudioDeviceInfo.TYPE_USB_DEVICE:
             case AudioDeviceInfo.TYPE_USB_HEADSET:
                 return (base.isEmpty() ? "USB Audio" : base) + (d.isSource() ? " Mic (USB)" : " (USB DAC)");
@@ -3446,7 +3626,9 @@ public final class AudioRouterDaemon {
             case AudioDeviceInfo.TYPE_BUILTIN_MIC: return "Built-in Mic";
             case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP: return "Bluetooth A2DP";
             case AudioDeviceInfo.TYPE_BLUETOOTH_SCO: return "Bluetooth SCO";
-            case 26: return "Bluetooth LE Audio";
+            case 26: return "Bluetooth LE Audio (LC3)";
+            case 27: return "LE Audio Speaker (LC3)";
+            case 30: return "LE Audio Broadcast (LC3)";
             case AudioDeviceInfo.TYPE_USB_HEADSET:
             case AudioDeviceInfo.TYPE_USB_DEVICE: return "USB Audio";
             case AudioDeviceInfo.TYPE_WIRED_HEADSET:

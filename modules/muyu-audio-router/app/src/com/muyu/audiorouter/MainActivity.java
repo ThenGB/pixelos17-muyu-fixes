@@ -38,6 +38,8 @@ import android.text.Editable;
 import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -483,6 +485,7 @@ public final class MainActivity extends Activity {
         boolean bpAct = mTelemetry.optBoolean("bitPerfectActive", false);
         String bpStatus = mTelemetry.optString("bitPerfectStatus", bpAct ? "ON" : "OFF");
         String bpReason = mTelemetry.optString("bitPerfectReason", "Bit-Perfect: OFF");
+        String activeFx = mTelemetry.optString("activeEffect", "");
 
         // Telemetry readout banner
         LinearLayout telBanner = new LinearLayout(this);
@@ -505,6 +508,18 @@ public final class MainActivity extends Activity {
         int bpBadgeFg = bpAct ? Color.BLACK : cTextSub;
         telTop.addView(makeChip(bpBadgeText, bpBadgeBg, bpBadgeFg));
         telBanner.addView(telTop);
+
+        if (!activeFx.isEmpty()) {
+            LinearLayout fxRow = new LinearLayout(this);
+            fxRow.setOrientation(LinearLayout.HORIZONTAL);
+            fxRow.setGravity(Gravity.CENTER_VERTICAL);
+            fxRow.setPadding(0, dp(6), 0, dp(1));
+            TextView fxChip = makeChip("✦ " + activeFx + " Active", cAccentSoft, cAccent);
+            fxRow.addView(fxChip);
+            TextView fxNote = makeText("  FX preserved in audio pipeline", 11f, false, cTextSub);
+            fxRow.addView(fxNote);
+            telBanner.addView(fxRow);
+        }
 
         if (isPlaying && trackSrHz > 0) {
             String chainTxt = "♫ " + (srcLabel.isEmpty() ? "Playing Source" : srcLabel)
@@ -805,12 +820,16 @@ public final class MainActivity extends Activity {
         top.addView(tvPct);
         box.addView(top);
 
-        SeekBar sb = new SeekBar(this);
+        ThickPillSlider sb = new ThickPillSlider(this, isPrimary ? cAccent : cGood, cCard, dp(18));
         sb.setMax(100);
         sb.setProgress(vol[0]);
-        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
+        sbLp.setMargins(0, dp(4), 0, 0);
+        sb.setLayoutParams(sbLp);
+        sb.setOnValueChangeListener(new ThickPillSlider.OnValueChangeListener() {
             @Override
-            public void onProgressChanged(SeekBar seekBar, final int progress, boolean fromUser) {
+            public void onValueChanged(final int progress, boolean fromUser) {
                 if (!fromUser) return;
                 vol[0] = progress;
                 tvPct.setText(progress + "%");
@@ -831,8 +850,6 @@ public final class MainActivity extends Activity {
                     });
                 }
             }
-            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
-            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
         });
         box.addView(sb);
         return box;
@@ -852,6 +869,7 @@ public final class MainActivity extends Activity {
                 svc.putExtra("pipeline", mTelemetry.optString("pipelineMode", "Mixer"));
                 svc.putExtra("bpAct", mTelemetry.optBoolean("bitPerfectActive", false));
                 svc.putExtra("bpStatus", mTelemetry.optString("bitPerfectStatus", "OFF"));
+                svc.putExtra("activeEffect", mTelemetry.optString("activeEffect", ""));
                 svc.putExtra("latMs", mTelemetry.optInt("latencyMs", 0));
                 svc.putExtra("gameMode", mTelemetry.optBoolean("gameModeEngaged", false));
                 startForegroundService(svc);
@@ -912,16 +930,16 @@ public final class MainActivity extends Activity {
         tvPct.setMinWidth(dp(40));
         tvPct.setGravity(Gravity.END);
 
-        final SeekBar sb = new SeekBar(this);
+        final ThickPillSlider sb = new ThickPillSlider(this, playing ? cAccent : blend(cAccent, cTextSub, 0.25f), cCard, dp(16));
         sb.setMax(100);
         sb.setProgress(curMuted[0] ? 0 : curVol[0]);
-        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        sbLp.setMargins(dp(8), 0, dp(8), 0);
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(0, dp(34), 1f);
+        sbLp.setMargins(dp(10), 0, dp(10), 0);
         sb.setLayoutParams(sbLp);
 
-        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+        sb.setOnValueChangeListener(new ThickPillSlider.OnValueChangeListener() {
             @Override
-            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+            public void onValueChanged(int progress, boolean fromUser) {
                 if (!fromUser) return;
                 curVol[0] = progress;
                 curMuted[0] = (progress == 0);
@@ -931,8 +949,6 @@ public final class MainActivity extends Activity {
                 btnMute.setTextColor(curMuted[0] ? Color.WHITE : cTextSub);
                 sendAppVolumeSilent(pkg, progress, curMuted[0]);
             }
-            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
-            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
         });
 
         btnMute.setOnClickListener(new View.OnClickListener() {
@@ -1161,16 +1177,18 @@ public final class MainActivity extends Activity {
         tvGain.setPadding(0, dp(8), 0, dp(4));
         propCard.addView(tvGain);
 
-        final SeekBar sbGain = new SeekBar(this);
+        final ThickPillSlider sbGain = new ThickPillSlider(this, cAccent, cCardAlt, dp(18));
         sbGain.setMax(18);
         sbGain.setProgress(mMicGainDb);
-        sbGain.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+        LinearLayout.LayoutParams sgLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
+        sgLp.setMargins(0, dp(2), 0, dp(4));
+        sbGain.setLayoutParams(sgLp);
+        sbGain.setOnValueChangeListener(new ThickPillSlider.OnValueChangeListener() {
+            @Override public void onValueChanged(int p, boolean fromUser) {
                 mMicGainDb = p;
                 tvGain.setText("Input Gain Boost: +" + p + " dB");
             }
-            @Override public void onStartTrackingTouch(SeekBar s) {}
-            @Override public void onStopTrackingTouch(SeekBar s) {}
         });
         propCard.addView(sbGain);
 
@@ -2355,5 +2373,168 @@ public final class MainActivity extends Activity {
         int g = Math.round(Color.green(a) * (1f - ratio) + Color.green(b) * ratio);
         int bl = Math.round(Color.blue(a) * (1f - ratio) + Color.blue(b) * ratio);
         return Color.rgb(r, g, bl);
+    }
+
+    /**
+     * High-craft thick expressive pill slider (Material 3 / iPadOS-inspired) with
+     * Monet gradient fill, glass top specular highlight, subtle edge border,
+     * embedded capsule thumb handle, and smooth tactile scrubbing.
+     */
+    private static final class ThickPillSlider extends View {
+        interface OnValueChangeListener {
+            void onValueChanged(int value, boolean fromUser);
+        }
+
+        private final Paint mTrackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mGlossPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mThumbPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF mTrackRect = new RectF();
+        private final RectF mFillRect = new RectF();
+        private final RectF mThumbRect = new RectF();
+        private final Path mClipPath = new Path();
+        private final float mDensity;
+        private final float mBaseTrackH;
+        private final int mAccent;
+        private final int mAccentHi;
+        private final int mTrackBg;
+
+        private int mMax = 100;
+        private int mProgress = 0;
+        private float mVisualFrac = 0f;
+        private boolean mDragging = false;
+        private OnValueChangeListener mListener;
+
+        ThickPillSlider(Context ctx, int accentColor, int trackBgColor, int trackHeightPx) {
+            super(ctx);
+            mDensity = ctx.getResources().getDisplayMetrics().density;
+            mBaseTrackH = Math.max(12f * mDensity, trackHeightPx);
+            mAccent = accentColor;
+            mAccentHi = blend(accentColor, Color.WHITE, 0.30f);
+            mTrackBg = trackBgColor;
+
+            mTrackPaint.setStyle(Paint.Style.FILL);
+            mTrackPaint.setColor(blend(trackBgColor, Color.BLACK, 0.14f));
+            mBorderPaint.setStyle(Paint.Style.STROKE);
+            mBorderPaint.setStrokeWidth(Math.max(1f, 0.9f * mDensity));
+            mBorderPaint.setColor(withAlpha(Color.WHITE, 26));
+            mFillPaint.setStyle(Paint.Style.FILL);
+            mGlossPaint.setStyle(Paint.Style.FILL);
+            mThumbPaint.setStyle(Paint.Style.FILL);
+            mThumbPaint.setColor(withAlpha(Color.WHITE, 232));
+        }
+
+        void setMax(int max) {
+            mMax = Math.max(1, max);
+            mVisualFrac = Math.max(0f, Math.min(1f, mProgress / (float) mMax));
+            invalidate();
+        }
+
+        void setProgress(int p) {
+            mProgress = Math.max(0, Math.min(mMax, p));
+            mVisualFrac = mProgress / (float) mMax;
+            invalidate();
+        }
+
+        void setOnValueChangeListener(OnValueChangeListener l) {
+            mListener = l;
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            if (!isEnabled()) return false;
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                mDragging = true;
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                updateFromTouchX(ev.getX());
+                return true;
+            } else if (action == MotionEvent.ACTION_MOVE) {
+                if (mDragging) {
+                    updateFromTouchX(ev.getX());
+                    return true;
+                }
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                if (mDragging) {
+                    updateFromTouchX(ev.getX());
+                    mDragging = false;
+                    if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+                    invalidate();
+                    return true;
+                }
+            }
+            return super.onTouchEvent(ev);
+        }
+
+        private void updateFromTouchX(float x) {
+            float pad = 2f * mDensity;
+            float w = Math.max(1f, getWidth() - pad * 2f);
+            float frac = Math.max(0f, Math.min(1f, (x - pad) / w));
+            mVisualFrac = frac;
+            int next = Math.round(frac * mMax);
+            if (next != mProgress) {
+                boolean hitEdge = (next == 0 || next == mMax);
+                mProgress = next;
+                if (hitEdge) {
+                    try { performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); } catch (Throwable ignored) {}
+                }
+                if (mListener != null) mListener.onValueChanged(mProgress, true);
+            }
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 4 || h <= 4) return;
+
+            float padX = 2f * mDensity;
+            float th = mBaseTrackH + (mDragging ? 2.5f * mDensity : 0f);
+            th = Math.min(th, h - 4f * mDensity);
+            float top = (h - th) * 0.5f;
+            float r = th * 0.5f;
+
+            mTrackRect.set(padX, top, w - padX, top + th);
+            c.drawRoundRect(mTrackRect, r, r, mTrackPaint);
+
+            float trackW = mTrackRect.width();
+            float fillW = trackW * mVisualFrac;
+            if (fillW > 1f) {
+                c.save();
+                mClipPath.reset();
+                mClipPath.addRoundRect(mTrackRect, r, r, Path.Direction.CW);
+                c.clipPath(mClipPath);
+
+                float visW = Math.max(th, fillW);
+                float left = mTrackRect.left + fillW - visW;
+                mFillRect.set(left, top, mTrackRect.left + fillW, top + th);
+                mFillPaint.setShader(new LinearGradient(
+                        mTrackRect.left, top, mTrackRect.left + Math.max(th, fillW), top + th,
+                        mAccent, mAccentHi, Shader.TileMode.CLAMP));
+                c.drawRoundRect(mFillRect, r, r, mFillPaint);
+
+                // Subtle upper glass sheen along filled bar
+                mGlossPaint.setShader(new LinearGradient(
+                        0f, top, 0f, top + th * 0.52f,
+                        withAlpha(Color.WHITE, mDragging ? 76 : 52),
+                        Color.TRANSPARENT, Shader.TileMode.CLAMP));
+                c.drawRect(mTrackRect.left, top, mTrackRect.left + fillW, top + th * 0.52f, mGlossPaint);
+
+                // Crisp embedded vertical capsule handle near fill tip
+                if (fillW >= th * 0.72f) {
+                    float handleW = (mDragging ? 3.8f : 3.0f) * mDensity;
+                    float handleH = th * 0.54f;
+                    float hx = mTrackRect.left + fillW - Math.max(handleW * 2.0f, th * 0.34f);
+                    float hy = top + (th - handleH) * 0.5f;
+                    mThumbRect.set(hx - handleW * 0.5f, hy, hx + handleW * 0.5f, hy + handleH);
+                    c.drawRoundRect(mThumbRect, handleW * 0.5f, handleW * 0.5f, mThumbPaint);
+                }
+                c.restore();
+            }
+
+            c.drawRoundRect(mTrackRect, r, r, mBorderPaint);
+        }
     }
 }

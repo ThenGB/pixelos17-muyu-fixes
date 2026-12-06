@@ -1007,7 +1007,7 @@ public final class KbdOsdEntry {
         private boolean mSysDockOnly = false;
         private boolean mCurrentAnchorSide = false;
         private int mLastAppliedVolIndex = -1;
-        private SeekBar mPrimaryMasterSeekBar = null;
+        private ThickPillSliderView mPrimaryMasterSeekBar = null;
         private TextView mPrimaryMasterPctTv = null;
 
         private final Runnable mHideRunnable = new Runnable() {
@@ -1224,7 +1224,7 @@ public final class KbdOsdEntry {
 
         void syncMasterSeekBarFromSystem() {
             if (!mSysDockOnly || !mMixerExpanded || mDragging) return;
-            SeekBar sb = mPrimaryMasterSeekBar;
+            ThickPillSliderView sb = mPrimaryMasterSeekBar;
             TextView tv = mPrimaryMasterPctTv;
             if (sb == null || tv == null) return;
             AudioManager am = (AudioManager) mCtx.getSystemService(Context.AUDIO_SERVICE);
@@ -1232,7 +1232,7 @@ public final class KbdOsdEntry {
             int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
             int max = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
             sb.setMax(max);
-            sb.setProgress(cur);
+            sb.setProgress(cur, true);
             tv.setText("  " + Math.round(cur * 100f / max) + "%");
         }
 
@@ -1506,12 +1506,12 @@ public final class KbdOsdEntry {
             top.addView(tvPct);
             box.addView(top);
 
-            SeekBar sb = new SeekBar(mCtx);
+            ThickPillSliderView sb = new ThickPillSliderView(mCtx, 15f);
             sb.setMax(100);
-            sb.setProgress(muted[0] ? 0 : vol[0]);
-            sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            sb.setProgress(muted[0] ? 0 : vol[0], false);
+            sb.setListener(new ThickPillSliderView.Listener() {
                 @Override
-                public void onProgressChanged(SeekBar seekBar, final int progress, boolean fromUser) {
+                public void onProgressChanged(int progress, boolean fromUser) {
                     if (!fromUser) return;
                     vol[0] = progress;
                     muted[0] = (progress == 0);
@@ -1530,19 +1530,21 @@ public final class KbdOsdEntry {
                     });
                 }
                 @Override
-                public void onStartTrackingTouch(SeekBar seekBar) {
+                public void onStartTracking() {
                     mDragging = true;
                     sMain.removeCallbacks(mHideRunnable);
                     if (mSysDockOnly) startStockKeepAlive();
                 }
                 @Override
-                public void onStopTrackingTouch(SeekBar seekBar) {
+                public void onStopTracking() {
                     mDragging = false;
                     resetAutoHide(MIXER_AUTO_HIDE_MS);
                 }
             });
-            box.addView(sb, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(mCtx, 32));
+            sbLp.topMargin = dp(mCtx, 4);
+            box.addView(sb, sbLp);
             return box;
         }
 
@@ -1824,31 +1826,34 @@ public final class KbdOsdEntry {
             top.addView(tvPct);
             box.addView(top);
 
-            SeekBar sb = new SeekBar(mCtx);
+            ThickPillSliderView sb = new ThickPillSliderView(mCtx, 16f);
             sb.setMax(max);
-            sb.setProgress(cur);
+            sb.setProgress(cur, false);
             mPrimaryMasterSeekBar = sb;
             mPrimaryMasterPctTv = tvPct;
-            sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            sb.setListener(new ThickPillSliderView.Listener() {
                 @Override
-                public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                public void onProgressChanged(int progress, boolean fromUser) {
                     if (!fromUser || am == null) return;
                     tvPct.setText("  " + Math.round(progress * 100f / max) + "%");
                     try { am.setStreamVolume(AudioManager.STREAM_MUSIC, progress, 0); } catch (Throwable ignored) {}
                 }
                 @Override
-                public void onStartTrackingTouch(SeekBar seekBar) {
+                public void onStartTracking() {
                     mDragging = true;
                     sMain.removeCallbacks(mHideRunnable);
                     if (mSysDockOnly) startStockKeepAlive();
                 }
                 @Override
-                public void onStopTrackingTouch(SeekBar seekBar) {
+                public void onStopTracking() {
                     mDragging = false;
                     resetAutoHide(MIXER_AUTO_HIDE_MS);
                 }
             });
-            box.addView(sb);
+            LinearLayout.LayoutParams msLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(mCtx, 34));
+            msLp.topMargin = dp(mCtx, 4);
+            box.addView(sb, msLp);
             return box;
         }
 
@@ -1923,12 +1928,12 @@ public final class KbdOsdEntry {
             tvPct.setMinWidth(dp(mCtx, 38));
             tvPct.setGravity(Gravity.END);
 
-            SeekBar sb = new SeekBar(mCtx);
+            ThickPillSliderView sb = new ThickPillSliderView(mCtx, 15f);
             sb.setMax(100);
-            sb.setProgress(muted[0] ? 0 : vol[0]);
-            sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            sb.setProgress(muted[0] ? 0 : vol[0], false);
+            sb.setListener(new ThickPillSliderView.Listener() {
                 @Override
-                public void onProgressChanged(SeekBar seekBar, final int progress, boolean fromUser) {
+                public void onProgressChanged(final int progress, boolean fromUser) {
                     if (!fromUser) return;
                     vol[0] = progress;
                     muted[0] = (progress == 0);
@@ -1947,19 +1952,21 @@ public final class KbdOsdEntry {
                     });
                 }
                 @Override
-                public void onStartTrackingTouch(SeekBar seekBar) {
+                public void onStartTracking() {
                     mDragging = true;
                     sMain.removeCallbacks(mHideRunnable);
                     if (mSysDockOnly) startStockKeepAlive();
                 }
                 @Override
-                public void onStopTrackingTouch(SeekBar seekBar) {
+                public void onStopTracking() {
                     mDragging = false;
                     resetAutoHide(MIXER_AUTO_HIDE_MS);
                 }
             });
 
-            bot.addView(sb, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            LinearLayout.LayoutParams appSbLp = new LinearLayout.LayoutParams(0, dp(mCtx, 32), 1f);
+            appSbLp.rightMargin = dp(mCtx, 6);
+            bot.addView(sb, appSbLp);
             bot.addView(tvPct);
             row.addView(bot);
             return row;
@@ -2244,18 +2251,18 @@ public final class KbdOsdEntry {
             if (!mShowing) {
                 mShowing = true;
                 mRoot.setAlpha(0f);
-                mRoot.setTranslationX(mCurrentAnchorSide ? dp(mCtx, 18) : 0f);
-                mRoot.setTranslationY(mCurrentAnchorSide ? 0f : dp(mCtx, 16));
-                mRoot.setScaleX(0.94f);
-                mRoot.setScaleY(0.94f);
+                mRoot.setTranslationX(mCurrentAnchorSide ? dp(mCtx, 26) : 0f);
+                mRoot.setTranslationY(mCurrentAnchorSide ? 0f : dp(mCtx, 24));
+                mRoot.setScaleX(0.86f);
+                mRoot.setScaleY(0.86f);
                 mRoot.animate()
                         .alpha(1f)
                         .translationX(0f)
                         .translationY(0f)
                         .scaleX(1f)
                         .scaleY(1f)
-                        .setDuration(240)
-                        .setInterpolator(new PathInterpolator(0.2f, 0f, 0f, 1f))
+                        .setDuration(300)
+                        .setInterpolator(new PathInterpolator(0.20f, 1.18f, 0.34f, 1f))
                         .setListener(null)
                         .start();
             } else {
@@ -2351,6 +2358,255 @@ public final class KbdOsdEntry {
         }
     }
 
+    // =========================================================================
+    // HIGH-CRAFT THICK EXPRESSIVE PILL SLIDER (MATERIAL YOU + SPECULAR GLASS)
+    // =========================================================================
+
+    private static final class ThickPillSliderView extends View {
+        interface Listener {
+            void onProgressChanged(int progress, boolean fromUser);
+            void onStartTracking();
+            void onStopTracking();
+        }
+
+        private final float mDensity;
+        private final float mBaseTrackDp;
+        private int mMax = 100;
+        private int mProgress = 100;
+        private float mDisplayFrac = 1f;
+        private float mTargetFrac = 1f;
+        private float mVel = 0f;
+        private float mExpandAnim = 0f; // 0 = rest, 1 = active drag swell
+        private boolean mDragging = false;
+        private boolean mSpringRunning = false;
+        private long mLastFrameNs = 0L;
+        private int mLastHapticEdge = -1;
+        private Listener mListener;
+
+        private int mTrackBg;
+        private int mTrackBorder;
+        private int mFillStart;
+        private int mFillEnd;
+        private int mHandleCol;
+
+        private final Paint mTrackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mSheenPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mHandlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF mRect = new RectF();
+
+        private final Choreographer.FrameCallback mTick = new Choreographer.FrameCallback() {
+            @Override
+            public void doFrame(long frameTimeNanos) {
+                if (!mSpringRunning) return;
+                float dt = (mLastFrameNs == 0L) ? (1f / 120f)
+                        : Math.max(0.001f, Math.min(0.032f, (frameTimeNanos - mLastFrameNs) * 1e-9f));
+                mLastFrameNs = frameTimeNanos;
+                boolean keep = false;
+
+                float diff = mTargetFrac - mDisplayFrac;
+                if (Math.abs(diff) > 0.001f || Math.abs(mVel) > 0.005f) {
+                    float acc = diff * 420f - mVel * 36f;
+                    mVel += acc * dt;
+                    mDisplayFrac += mVel * dt;
+                    if (mDisplayFrac < 0f) { mDisplayFrac = 0f; mVel = 0f; }
+                    if (mDisplayFrac > 1f) { mDisplayFrac = 1f; mVel = 0f; }
+                    keep = true;
+                } else {
+                    mDisplayFrac = mTargetFrac;
+                    mVel = 0f;
+                }
+
+                float wantExp = mDragging ? 1f : 0f;
+                float de = wantExp - mExpandAnim;
+                if (Math.abs(de) > 0.005f) {
+                    mExpandAnim += de * Math.min(1f, dt * 18f);
+                    keep = true;
+                } else {
+                    mExpandAnim = wantExp;
+                }
+
+                invalidate();
+                if (keep && isAttachedToWindow()) {
+                    Choreographer.getInstance().postFrameCallback(this);
+                } else {
+                    mSpringRunning = false;
+                    mLastFrameNs = 0L;
+                }
+            }
+        };
+
+        ThickPillSliderView(Context ctx, float baseTrackDp) {
+            super(ctx);
+            mDensity = ctx.getResources().getDisplayMetrics().density;
+            mBaseTrackDp = baseTrackDp;
+            setLayerType(LAYER_TYPE_NONE, null);
+            mBorderPaint.setStyle(Paint.Style.STROKE);
+            mBorderPaint.setStrokeWidth(1f * mDensity);
+            refreshPalette();
+        }
+
+        void refreshPalette() {
+            Resources res = getContext().getResources();
+            boolean dark = (res.getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                    == Configuration.UI_MODE_NIGHT_YES;
+            int a100 = sysColor(res, "system_accent1_100", 0xFFD3E3FD);
+            int a300 = sysColor(res, "system_accent1_300", 0xFF7CACF8);
+            int a400 = sysColor(res, "system_accent1_400", 0xFF4C8DF6);
+            int a600 = sysColor(res, "system_accent1_600", 0xFF1B6EF3);
+            if (dark) {
+                mTrackBg = 0x992D3342;
+                mTrackBorder = 0x33FFFFFF;
+                mFillStart = a300;
+                mFillEnd = a100;
+                mHandleCol = 0xEE111520;
+            } else {
+                mTrackBg = 0xFFDCE4F2;
+                mTrackBorder = 0x24000000;
+                mFillStart = a600;
+                mFillEnd = a400;
+                mHandleCol = 0xF5FFFFFF;
+            }
+        }
+
+        void setMax(int max) {
+            mMax = Math.max(1, max);
+            if (mProgress > mMax) mProgress = mMax;
+            mTargetFrac = mProgress / (float) mMax;
+        }
+
+        void setProgress(int progress, boolean animate) {
+            int clamped = Math.max(0, Math.min(mMax, progress));
+            mProgress = clamped;
+            mTargetFrac = clamped / (float) mMax;
+            if (!animate) {
+                mDisplayFrac = mTargetFrac;
+                mVel = 0f;
+                invalidate();
+            } else {
+                ensureSpring();
+            }
+        }
+
+        void setListener(Listener l) {
+            mListener = l;
+        }
+
+        private void ensureSpring() {
+            if (!mSpringRunning) {
+                mSpringRunning = true;
+                mLastFrameNs = 0L;
+                Choreographer.getInstance().postFrameCallback(mTick);
+            }
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            mSpringRunning = false;
+            mLastFrameNs = 0L;
+            super.onDetachedFromWindow();
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            int act = ev.getActionMasked();
+            float pad = 4f * mDensity;
+            float span = Math.max(1f, getWidth() - pad * 2f);
+            switch (act) {
+                case MotionEvent.ACTION_DOWN:
+                    if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                    mDragging = true;
+                    mLastHapticEdge = -1;
+                    if (mListener != null) mListener.onStartTracking();
+                    updateFromX(ev.getX(), pad, span);
+                    ensureSpring();
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    updateFromX(ev.getX(), pad, span);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    mDragging = false;
+                    if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+                    if (mListener != null) mListener.onStopTracking();
+                    ensureSpring();
+                    return true;
+            }
+            return super.onTouchEvent(ev);
+        }
+
+        private void updateFromX(float x, float pad, float span) {
+            float frac = Math.max(0f, Math.min(1f, (x - pad) / span));
+            int val = Math.round(frac * mMax);
+            mDisplayFrac = frac;
+            mTargetFrac = frac;
+            mVel = 0f;
+            if (val != mProgress) {
+                mProgress = val;
+                if ((val == 0 || val == mMax) && mLastHapticEdge != val) {
+                    mLastHapticEdge = val;
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                }
+                if (mListener != null) mListener.onProgressChanged(val, true);
+            }
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 4f || h <= 4f) return;
+
+            float pad = 2f * mDensity;
+            float trackH = (mBaseTrackDp + 3.2f * mExpandAnim) * mDensity;
+            float cy = h / 2f;
+            float top = cy - trackH / 2f;
+            float bot = cy + trackH / 2f;
+            float r = trackH / 2f;
+
+            // 1. Recessed rounded pill track + delicate rim border
+            mTrackPaint.setColor(mTrackBg);
+            mRect.set(pad, top, w - pad, bot);
+            canvas.drawRoundRect(mRect, r, r, mTrackPaint);
+
+            mBorderPaint.setColor(mTrackBorder);
+            canvas.drawRoundRect(mRect, r, r, mBorderPaint);
+
+            // 2. Lush Monet gradient fill + top specular sheen + integrated capsule handle
+            float availW = (w - pad * 2f);
+            if (mDisplayFrac > 0.008f) {
+                float fillW = Math.max(trackH, availW * mDisplayFrac);
+                float fillRight = Math.min(w - pad, pad + fillW);
+
+                LinearGradient grad = new LinearGradient(
+                        pad, top, fillRight, top, mFillStart, mFillEnd, Shader.TileMode.CLAMP);
+                mFillPaint.setShader(grad);
+                mRect.set(pad, top, fillRight, bot);
+                canvas.drawRoundRect(mRect, r, r, mFillPaint);
+                mFillPaint.setShader(null);
+
+                // Subtle top glass specular highlight along filled bar
+                mSheenPaint.setColor(0x36FFFFFF);
+                float sheenH = Math.max(2f * mDensity, trackH * 0.24f);
+                mRect.set(pad + r * 0.45f, top + 1.5f * mDensity,
+                        Math.max(pad + r * 0.6f, fillRight - r * 0.45f), top + 1.5f * mDensity + sheenH);
+                canvas.drawRoundRect(mRect, sheenH / 2f, sheenH / 2f, mSheenPaint);
+
+                // Crisp vertical capsule thumb handle embedded at trailing edge
+                float capW = (3.2f + 0.8f * mExpandAnim) * mDensity;
+                float capH = trackH * (0.50f + 0.12f * mExpandAnim);
+                float capCx = fillRight - r * 0.85f;
+                if (capCx > pad + capW) {
+                    mHandlePaint.setColor(mHandleCol);
+                    mRect.set(capCx - capW / 2f, cy - capH / 2f, capCx + capW / 2f, cy + capH / 2f);
+                    canvas.drawRoundRect(mRect, capW / 2f, capW / 2f, mHandlePaint);
+                }
+            }
+        }
+    }
+
     private static final class OsdPillView extends View {
         private final float mDensity;
         private final TouchCallback mCallback;
@@ -2366,6 +2622,12 @@ public final class KbdOsdEntry {
         private float mCapsTarget = 0f;
         private float mCapsVel = 0f;
         private float mIconBounce = 0f;
+        private float mNudgeX = 0f;         // Elastic directional nudge (+right on increase, -left on decrease)
+        private float mNudgeVel = 0f;
+        private float mFillGlow = 0f;       // Luminous bloom along fill tip when increasing/decreasing
+        private float mTrackSwell = 0f;     // Smooth thickness expansion during change/scrub
+        private float mValuePop = 0f;       // Subtle tabular % scale pop on change
+        private int mLastDir = 0;           // +1 increasing, -1 decreasing
         private boolean mIsScrubbing = false;
         private boolean mTouchStartedOnIcon = false;
         private boolean mSpringRunning = false;
@@ -2381,10 +2643,10 @@ public final class KbdOsdEntry {
 
                 boolean keepGoing = false;
 
-                // 1. Critically-damped spring for Volume / Brightness progress bar (preserves velocity across rapid steps!)
+                // 1. Expressive spring for Volume / Brightness progress bar (preserves velocity across rapid steps!)
                 float dp = mTargetProgress - mDisplayProgress;
-                if (Math.abs(dp) > 0.0008f || Math.abs(mVelProgress) > 0.004f) {
-                    float acc = dp * 380f - mVelProgress * 37f;
+                if (Math.abs(dp) > 0.0006f || Math.abs(mVelProgress) > 0.003f) {
+                    float acc = dp * 340f - mVelProgress * 30f;
                     mVelProgress += acc * dt;
                     mDisplayProgress += mVelProgress * dt;
                     if (mDisplayProgress < 0f) { mDisplayProgress = 0f; mVelProgress = 0f; }
@@ -2395,10 +2657,21 @@ public final class KbdOsdEntry {
                     mVelProgress = 0f;
                 }
 
-                // 2. Smooth tactile spring for Caps Lock ON/OFF morph (chip, icon, glow, bounce)
+                // 2. Elastic directional micro-nudge spring back to 0
+                if (Math.abs(mNudgeX) > 0.02f || Math.abs(mNudgeVel) > 0.1f) {
+                    float acc = -mNudgeX * 290f - mNudgeVel * 22f;
+                    mNudgeVel += acc * dt;
+                    mNudgeX += mNudgeVel * dt;
+                    keepGoing = true;
+                } else {
+                    mNudgeX = 0f;
+                    mNudgeVel = 0f;
+                }
+
+                // 3. Smooth tactile spring for Caps Lock ON/OFF morph (chip, icon, glow, bounce)
                 float dc = mCapsTarget - mCapsAnim;
                 if (Math.abs(dc) > 0.001f || Math.abs(mCapsVel) > 0.005f) {
-                    float acc = dc * 310f - mCapsVel * 26f;
+                    float acc = dc * 310f - mCapsVel * 25f;
                     mCapsVel += acc * dt;
                     mCapsAnim += mCapsVel * dt;
                     keepGoing = true;
@@ -2407,12 +2680,32 @@ public final class KbdOsdEntry {
                     mCapsVel = 0f;
                 }
 
-                // 3. Subtle icon bounce decay
-                if (mIconBounce > 0.002f) {
-                    mIconBounce *= (float) Math.exp(-16.0 * dt);
+                // 4. Icon bounce, fill tip glow, track thickness swell & value pop decay
+                if (Math.abs(mIconBounce) > 0.002f) {
+                    mIconBounce *= (float) Math.exp(-13.5 * dt);
                     keepGoing = true;
                 } else {
                     mIconBounce = 0f;
+                }
+                if (mFillGlow > 0.005f) {
+                    mFillGlow *= (float) Math.exp(-6.5 * dt);
+                    keepGoing = true;
+                } else {
+                    mFillGlow = 0f;
+                }
+                float wantSwell = mIsScrubbing ? 1f : Math.min(1f, mFillGlow * 0.85f);
+                float ds = wantSwell - mTrackSwell;
+                if (Math.abs(ds) > 0.004f) {
+                    mTrackSwell += ds * Math.min(1f, dt * 16f);
+                    keepGoing = true;
+                } else {
+                    mTrackSwell = wantSwell;
+                }
+                if (mValuePop > 0.003f) {
+                    mValuePop *= (float) Math.exp(-12.0 * dt);
+                    keepGoing = true;
+                } else {
+                    mValuePop = 0f;
                 }
 
                 invalidate();
@@ -2430,6 +2723,18 @@ public final class KbdOsdEntry {
                 mSpringRunning = true;
                 mLastFrameNs = 0L;
                 Choreographer.getInstance().postFrameCallback(mSpringTick);
+            }
+        }
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            if (Math.abs(mTargetProgress - mDisplayProgress) > 0.0006f
+                    || Math.abs(mCapsTarget - mCapsAnim) > 0.001f
+                    || Math.abs(mIconBounce) > 0.002f
+                    || mFillGlow > 0.005f
+                    || Math.abs(mNudgeX) > 0.02f) {
+                ensureSpringRunning();
             }
         }
 
@@ -2627,6 +2932,7 @@ public final class KbdOsdEntry {
 
         void setSliderState(int mode, String title, float progress, boolean muted, boolean immediate) {
             boolean modeChanged = (mMode != mode);
+            float prevTarget = mTargetProgress;
             mMode = mode;
             mTitle = title;
             mMuted = muted;
@@ -2636,10 +2942,35 @@ public final class KbdOsdEntry {
             if (modeChanged || immediate) {
                 mDisplayProgress = clamped;
                 mVelProgress = 0f;
-                if (modeChanged) requestLayout();
+                mNudgeX = 0f;
+                mNudgeVel = 0f;
+                mFillGlow = modeChanged ? 0.55f : 0f;
+                if (modeChanged) {
+                    mIconBounce = 0.12f;
+                    requestLayout();
+                    ensureSpringRunning();
+                }
                 invalidate();
             } else {
-                mIconBounce = 0.10f;
+                float delta = clamped - prevTarget;
+                if (delta > 0.002f) {
+                    // Increasing: elastic rightward impulse, luminous fill bloom, icon pop up!
+                    mLastDir = 1;
+                    mNudgeVel = Math.min(80f, mNudgeVel + 36f * mDensity);
+                    mIconBounce = 0.15f;
+                    mFillGlow = 1.0f;
+                    mValuePop = 0.09f;
+                } else if (delta < -0.002f) {
+                    // Decreasing: elastic leftward compress, smooth icon contract!
+                    mLastDir = -1;
+                    mNudgeVel = Math.max(-80f, mNudgeVel - 32f * mDensity);
+                    mIconBounce = -0.10f;
+                    mFillGlow = 0.72f;
+                    mValuePop = 0.07f;
+                } else {
+                    mIconBounce = 0.08f;
+                    mFillGlow = 0.45f;
+                }
                 ensureSpringRunning();
             }
         }
@@ -2652,13 +2983,14 @@ public final class KbdOsdEntry {
             mCapsOn = on;
             mCapsTarget = on ? 1f : 0f;
             if (modeChanged) {
-                // Start slightly offset so even first-appearance Caps Lock has a crisp spring settle!
-                mCapsAnim = on ? 0.15f : 0.85f;
+                // Start at exact target ON/OFF color immediately (never show OFF when ON!),
+                // and animate the crisp icon spring pop + pill overshoot entrance.
+                mCapsAnim = mCapsTarget;
                 mCapsVel = 0f;
                 requestLayout();
             }
             if (stateChanged || modeChanged) {
-                mIconBounce = 0.16f;
+                mIconBounce = on ? 0.22f : -0.14f;
                 ensureSpringRunning();
             } else {
                 invalidate();
@@ -2667,8 +2999,8 @@ public final class KbdOsdEntry {
 
         @Override
         protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-            int wDp = (mMode == MODE_CAPS) ? 222 : 324;
-            int hDp = (mMode == MODE_CAPS) ? 58 : 70;
+            int wDp = (mMode == MODE_CAPS) ? 226 : 334;
+            int hDp = (mMode == MODE_CAPS) ? 60 : 76;
             setMeasuredDimension(Math.round(wDp * mDensity), Math.round(hDp * mDensity));
         }
 
@@ -2737,35 +3069,45 @@ public final class KbdOsdEntry {
         }
 
         private void drawSliderContent(Canvas canvas, float left, float right, float h) {
+            float nudge = Math.max(-4.5f * mDensity, Math.min(4.5f * mDensity, mNudgeX));
             mTitlePaint.setColor(mColorTitle);
             mTitlePaint.setTextAlign(Paint.Align.LEFT);
-            float topBaseline = 27.5f * mDensity;
+            float topBaseline = 26.5f * mDensity;
             canvas.drawText(mTitle, left, topBaseline, mTitlePaint);
 
             String valStr = (mMode == MODE_VOLUME && mMuted)
                     ? "Muted"
                     : (Math.round(mDisplayProgress * 100f) + "%");
-            mValuePaint.setColor(mMuted ? mColorIconFgMuted : mColorValue);
+            mValuePaint.setColor(mMuted ? mColorIconFgMuted : blendColors(mColorValue, mColorAccentEnd, mFillGlow * 0.35f));
             mValuePaint.setTextAlign(Paint.Align.RIGHT);
-            canvas.drawText(valStr, right, topBaseline, mValuePaint);
+            canvas.save();
+            float vScale = 1f + mValuePop;
+            canvas.scale(vScale, vScale, right, topBaseline - 4f * mDensity);
+            canvas.drawText(valStr, right + nudge * 0.35f, topBaseline, mValuePaint);
+            canvas.restore();
 
-            // Thick expressive progress track (expands slightly during touch scrubbing!)
-            float trackH = (mIsScrubbing ? 11f : 9.5f) * mDensity;
-            float trackCy = h - 19.2f * mDensity;
+            // Thick, lush Material-You Expressive pill progress track (15dp resting -> 18dp moving/scrubbing!)
+            float trackH = (15f + 3.0f * mTrackSwell) * mDensity;
+            float trackCy = h - 22.5f * mDensity;
             float trackTop = trackCy - trackH / 2f;
             float trackBottom = trackCy + trackH / 2f;
             float trackR = trackH / 2f;
 
+            // Recessed pill background + delicate hairline rim
             mTrackBgPaint.setColor(mColorTrackBg);
             mRect.set(left, trackTop, right, trackBottom);
             canvas.drawRoundRect(mRect, trackR, trackR, mTrackBgPaint);
 
+            mBorderPaint.setColor(withAlpha(mColorBorder, 90));
+            canvas.drawRoundRect(mRect, trackR, trackR, mBorderPaint);
+
             float fillFrac = mMuted ? 0f : mDisplayProgress;
             if (fillFrac > 0.005f) {
                 float trackW = right - left;
-                float fillW = Math.max(trackH, trackW * fillFrac);
-                float fillRight = Math.min(right, left + fillW);
+                float fillW = Math.max(trackH, trackW * fillFrac + nudge * 0.55f);
+                float fillRight = Math.max(left + trackH, Math.min(right, left + fillW));
 
+                // Luminous accent gradient fill
                 LinearGradient grad = new LinearGradient(
                         left, trackTop, fillRight, trackTop,
                         mColorAccentStart, mColorAccentEnd, Shader.TileMode.CLAMP);
@@ -2774,10 +3116,30 @@ public final class KbdOsdEntry {
                 canvas.drawRoundRect(mRect, trackR, trackR, mTrackFillPaint);
                 mTrackFillPaint.setShader(null);
 
-                // Tactile pill thumb dot while scrubbing
-                if (mIsScrubbing) {
-                    mThumbPaint.setColor(mColorValue);
-                    canvas.drawCircle(fillRight - trackR, trackCy, trackR * 0.72f, mThumbPaint);
+                // Subtle top glass specular highlight along filled bar
+                mThumbPaint.setColor(withAlpha(Color.WHITE, Math.round(52 + 44 * mFillGlow)));
+                float sheenH = Math.max(2.2f * mDensity, trackH * 0.24f);
+                float sLeft = left + trackR * 0.45f;
+                float sRight = Math.max(sLeft + 2f, fillRight - trackR * 0.45f);
+                mRect.set(sLeft, trackTop + 1.6f * mDensity, sRight, trackTop + 1.6f * mDensity + sheenH);
+                canvas.drawRoundRect(mRect, sheenH / 2f, sheenH / 2f, mThumbPaint);
+
+                // Dynamic leading-edge directional bloom when increasing/decreasing
+                if (mFillGlow > 0.04f) {
+                    int glowCol = (mLastDir >= 0) ? withAlpha(Color.WHITE, Math.round(95 * mFillGlow))
+                            : withAlpha(mColorAccentEnd, Math.round(70 * mFillGlow));
+                    mThumbPaint.setColor(glowCol);
+                    canvas.drawCircle(fillRight - trackR, trackCy, trackR * (0.68f + 0.16f * mFillGlow), mThumbPaint);
+                }
+
+                // Crisp embedded vertical capsule handle (subtle at rest, prominent on scrub)
+                float capW = (mIsScrubbing ? 3.8f : 2.8f) * mDensity;
+                float capH = trackH * (mIsScrubbing ? 0.58f : 0.44f);
+                float capCx = fillRight - trackR * 0.85f;
+                if (capCx > left + capW) {
+                    mThumbPaint.setColor(withAlpha(mColorSurface, mIsScrubbing ? 235 : 175));
+                    mRect.set(capCx - capW / 2f, trackCy - capH / 2f, capCx + capW / 2f, trackCy + capH / 2f);
+                    canvas.drawRoundRect(mRect, capW / 2f, capW / 2f, mThumbPaint);
                 }
             }
         }
@@ -2803,7 +3165,7 @@ public final class KbdOsdEntry {
             mChipTextPaint.setColor(blendColors(mColorChipOffFg, mColorChipOnFg, t));
             Paint.FontMetrics cfm = mChipTextPaint.getFontMetrics();
             float chipTextY = cy - (cfm.ascent + cfm.descent) / 2f;
-            canvas.drawText(t >= 0.5f ? "ON" : "OFF", chipLeft + chipW / 2f, chipTextY, mChipTextPaint);
+            canvas.drawText(mCapsOn ? "ON" : "OFF", chipLeft + chipW / 2f, chipTextY, mChipTextPaint);
         }
 
         private void drawVolumeIcon(Canvas c, float cx, float cy, float r, int color, float level, boolean muted) {
@@ -2888,6 +3250,150 @@ public final class KbdOsdEntry {
     }
 
     // =========================================================================
+    // HIGH-CRAFT MINIMIZED SIDEBAR HANDLE (SCULPTED FROSTED GLASS + LIGHT BAR)
+    // =========================================================================
+
+    private static final class EdgeHandleView extends View {
+        private final float mDensity;
+        private boolean mDockedLeft = false;
+        private boolean mFloating = false;
+        private boolean mPlaying = false;
+        private boolean mBpOn = false;
+        private boolean mGameLl = false;
+        private int mSrHz = 0;
+
+        private final Paint mBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mBarPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mGlowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mUnitPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path mPath = new Path();
+        private final RectF mRect = new RectF();
+
+        EdgeHandleView(Context ctx) {
+            super(ctx);
+            mDensity = ctx.getResources().getDisplayMetrics().density;
+            setLayerType(LAYER_TYPE_NONE, null);
+            mBorderPaint.setStyle(Paint.Style.STROKE);
+            mBorderPaint.setStrokeWidth(1.1f * mDensity);
+
+            mTextPaint.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+            mTextPaint.setTextAlign(Paint.Align.CENTER);
+            mTextPaint.setFontFeatureSettings("tnum");
+
+            mUnitPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            mUnitPaint.setTextAlign(Paint.Align.CENTER);
+        }
+
+        void updateState(boolean dockedLeft, boolean floating, boolean playing, boolean bpOn, boolean gameLl, int srHz) {
+            mDockedLeft = dockedLeft;
+            mFloating = floating;
+            mPlaying = playing;
+            mBpOn = bpOn;
+            mGameLl = gameLl;
+            mSrHz = srHz;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 2f || h <= 2f) return;
+
+            Resources res = getContext().getResources();
+            boolean dark = (res.getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                    == Configuration.UI_MODE_NIGHT_YES;
+            int monetAcc = sysColor(res, dark ? "system_accent1_200" : "system_accent1_600",
+                    dark ? 0xFFA8C7FA : 0xFF1B6EF3);
+
+            int accentCol = mBpOn ? (dark ? 0xFF34D399 : 0xFF0F8A5F)
+                    : (mGameLl ? (dark ? 0xFF38BDF8 : 0xFF0284C7)
+                    : monetAcc);
+
+            // 1. Organic flush-edge frosted glass capsule (zero clunky boxy rectangle or ugly arrow!)
+            float rOut = Math.min(w * 0.72f, 15f * mDensity);
+            float[] radii;
+            if (mFloating) {
+                radii = new float[]{rOut, rOut, rOut, rOut, rOut, rOut, rOut, rOut};
+            } else if (mDockedLeft) {
+                radii = new float[]{0f, 0f, rOut, rOut, rOut, rOut, 0f, 0f};
+            } else {
+                radii = new float[]{rOut, rOut, 0f, 0f, 0f, 0f, rOut, rOut};
+            }
+
+            float inset = 0.75f * mDensity;
+            mRect.set(
+                    (!mFloating && mDockedLeft) ? -2f * mDensity : inset,
+                    inset,
+                    (!mFloating && !mDockedLeft) ? w + 2f * mDensity : w - inset,
+                    h - inset);
+
+            int topCol = dark ? 0xE81C212E : 0xF2F7FAFF;
+            int botCol = dark ? 0xDC11151E : 0xE8E7EEF9;
+            mBgPaint.setShader(new LinearGradient(0f, 0f, 0f, h, topCol, botCol, Shader.TileMode.CLAMP));
+            mPath.reset();
+            mPath.addRoundRect(mRect, radii, Path.Direction.CW);
+            canvas.drawPath(mPath, mBgPaint);
+            mBgPaint.setShader(null);
+
+            // Delicate luminous edge hairline
+            int borderCol = mBpOn ? withAlpha(accentCol, 165)
+                    : (mGameLl ? withAlpha(accentCol, 165)
+                    : (mPlaying ? withAlpha(accentCol, 125) : (dark ? 0x3DFFFFFF : 0x26000000)));
+            mBorderPaint.setColor(borderCol);
+            canvas.drawPath(mPath, mBorderPaint);
+
+            // 2. Signature glowing vertical accent light-bar (clean tactile grip indicator!)
+            float cy = h / 2f;
+            if (!mPlaying || mSrHz <= 0) {
+                float barW = 3.6f * mDensity;
+                float barH = Math.min(h * 0.50f, 30f * mDensity);
+                float bx = mFloating ? (w / 2f)
+                        : (mDockedLeft ? (w * 0.56f) : (w * 0.44f));
+
+                // Soft outer ambient halo behind pill bar
+                mGlowPaint.setColor(withAlpha(accentCol, dark ? 52 : 36));
+                mRect.set(bx - barW * 1.15f, cy - barH / 2f - 2.5f * mDensity,
+                        bx + barW * 1.15f, cy + barH / 2f + 2.5f * mDensity);
+                canvas.drawRoundRect(mRect, barW * 1.15f, barW * 1.15f, mGlowPaint);
+
+                // Crisp luminous pill bar
+                mBarPaint.setColor(withAlpha(accentCol, dark ? 235 : 220));
+                mRect.set(bx - barW / 2f, cy - barH / 2f, bx + barW / 2f, cy + barH / 2f);
+                canvas.drawRoundRect(mRect, barW / 2f, barW / 2f, mBarPaint);
+            } else {
+                // Playing mode: crisp slim vertical accent bar on top + ultra-legible kHz rate badge below!
+                float topBarW = 3.2f * mDensity;
+                float topBarH = 16f * mDensity;
+                float cx = mFloating ? (w / 2f) : (mDockedLeft ? (w * 0.48f) : (w * 0.52f));
+                float barCy = h * 0.27f;
+
+                mGlowPaint.setColor(withAlpha(accentCol, dark ? 62 : 42));
+                mRect.set(cx - topBarW * 1.3f, barCy - topBarH / 2f - 2f * mDensity,
+                        cx + topBarW * 1.3f, barCy + topBarH / 2f + 2f * mDensity);
+                canvas.drawRoundRect(mRect, topBarW * 1.3f, topBarW * 1.3f, mGlowPaint);
+
+                mBarPaint.setColor(accentCol);
+                mRect.set(cx - topBarW / 2f, barCy - topBarH / 2f, cx + topBarW / 2f, barCy + topBarH / 2f);
+                canvas.drawRoundRect(mRect, topBarW / 2f, topBarW / 2f, mBarPaint);
+
+                String shortSr = (mSrHz == 44100) ? "44.1"
+                        : (mSrHz == 88200 ? "88.2"
+                        : (mSrHz == 176400 ? "176" : String.valueOf(mSrHz / 1000)));
+                mTextPaint.setTextSize((shortSr.length() >= 4 ? 8.2f : 9.6f) * mDensity);
+                mTextPaint.setColor(mBpOn ? accentCol : (dark ? 0xFFF4F7FF : 0xFF141822));
+                canvas.drawText(shortSr, cx, h * 0.65f, mTextPaint);
+
+                mUnitPaint.setTextSize(6.6f * mDensity);
+                mUnitPaint.setColor(withAlpha(mBpOn ? accentCol : (dark ? 0xFFA5B0C4 : 0xFF5A6374), 220));
+                canvas.drawText(mBpOn ? "BP" : "kHz", cx, h * 0.83f, mUnitPaint);
+            }
+        }
+    }
+
+    // =========================================================================
     // REFINED DOCKABLE LEFT/RIGHT AUDIO SIDEBAR (2D DRAG + ANCHORED SPAWN!)
     // =========================================================================
 
@@ -2903,16 +3409,14 @@ public final class KbdOsdEntry {
         private final KeyguardManager mKm;
         private final SharedPreferences mPrefs;
 
-        // 1. Collapsed 2D-draggable edge pill (supports Left or Right edge docking + inward swipe!)
-        private final LinearLayout mEdgeTab;
-        private final View mEdgeDot;
-        private final TextView mEdgeRate;
-        private final TextView mEdgeArrow;
+        // 1. High-craft sculpted minimized edge handle (Left/Right 2D draggable + inward swipe!)
+        private final EdgeHandleView mEdgeTab;
         private final WindowManager.LayoutParams mEdgeLp;
         private boolean mEdgeAttached = false;
         private boolean mDockedLeft = false;
         private float mEdgeYFrac = 0.28f;
         private boolean mIsDraggingEdge = false;
+        private boolean mDraggingSlider = false;
         private ValueAnimator mEdgeSnapAnim = null;
 
         // 2. Expanded frosted-glass Side Audio Sidebar panel (spawns anchored right at edge tab!)
@@ -2947,11 +3451,9 @@ public final class KbdOsdEntry {
             mDockedLeft = mPrefs.getBoolean(KEY_DOCKED_LEFT, false);
             mEdgeYFrac = Math.max(0.08f, Math.min(0.86f, mPrefs.getFloat(KEY_EDGE_Y_FRAC, 0.28f)));
 
-            // Build refined floating edge handle pill
-            mEdgeTab = new LinearLayout(ctx);
-            mEdgeTab.setOrientation(LinearLayout.VERTICAL);
-            mEdgeTab.setGravity(Gravity.CENTER);
-            mEdgeTab.setElevation(dp(ctx, 6));
+            // Build high-craft sculpted frosted-glass edge handle
+            mEdgeTab = new EdgeHandleView(ctx);
+            mEdgeTab.setElevation(dp(ctx, 8));
             // Exclude our edge handle from Android System Edge Back Gesture so horizontal
             // dragging from the right/left edge is NEVER stolen by Back Gesture!
             mEdgeTab.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
@@ -2970,40 +3472,14 @@ public final class KbdOsdEntry {
                 }
             });
 
-            mEdgeDot = new View(ctx);
-            int dSz = dp(ctx, 6.5f);
-            LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(dSz, dSz);
-            dLp.setMargins(0, 0, 0, dp(ctx, 4));
-            mEdgeTab.addView(mEdgeDot, dLp);
-
-            mEdgeRate = new TextView(ctx);
-            mEdgeRate.setText("");
-            mEdgeRate.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f);
-            mEdgeRate.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
-            mEdgeRate.setIncludeFontPadding(false);
-            mEdgeRate.setGravity(Gravity.CENTER);
-            mEdgeRate.setVisibility(View.GONE);
-            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rLp.setMargins(0, 0, 0, dp(ctx, 3));
-            mEdgeTab.addView(mEdgeRate, rLp);
-
-            mEdgeArrow = new TextView(ctx);
-            mEdgeArrow.setText(mDockedLeft ? "▸" : "◂");
-            mEdgeArrow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-            mEdgeArrow.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-            mEdgeArrow.setTextColor(Color.WHITE);
-            mEdgeArrow.setIncludeFontPadding(false);
-            mEdgeTab.addView(mEdgeArrow);
-
             int edgeFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                     | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                     | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                     | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
 
             DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
-            int edgeW = dp(ctx, 24);
-            int edgeH = dp(ctx, 56);
+            int edgeW = dp(ctx, 16);
+            int edgeH = dp(ctx, 66);
 
             mEdgeLp = new WindowManager.LayoutParams(
                     edgeW,
@@ -3173,8 +3649,8 @@ public final class KbdOsdEntry {
             DisplayMetrics dm = mCtx.getResources().getDisplayMetrics();
             int scrW = Math.max(320, dm.widthPixels);
             int scrH = Math.max(320, dm.heightPixels);
-            int tabW = dp(mCtx, 24);
-            int tabH = mLastPlaying ? dp(mCtx, 68) : dp(mCtx, 54);
+            int tabW = mLastPlaying ? dp(mCtx, 23) : dp(mCtx, 16);
+            int tabH = mLastPlaying ? dp(mCtx, 74) : dp(mCtx, 64);
             int newX = mDockedLeft ? 0 : Math.max(0, scrW - tabW);
             int newY = clampEdgeY(Math.round(scrH * mEdgeYFrac), scrH, tabH);
             boolean changed = (mEdgeLp.width != tabW || mEdgeLp.height != tabH
@@ -3291,8 +3767,10 @@ public final class KbdOsdEntry {
 
             if (mPanelOpen) {
                 detachEdge();
-                rebuildSidebarContent(json);
-                positionPanelAnchoredToEdge();
+                if (!mDraggingSlider) {
+                    rebuildSidebarContent(json);
+                    positionPanelAnchoredToEdge();
+                }
             } else if (!mIsDraggingEdge) {
                 syncEdgeBoundsForCurrentScreen();
                 styleEdgeTab(false);
@@ -3301,61 +3779,14 @@ public final class KbdOsdEntry {
         }
 
         private void styleEdgeTab(boolean floating) {
-            Resources res = mCtx.getResources();
-            boolean dark = (res.getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
-                    == Configuration.UI_MODE_NIGHT_YES;
-            int acc = sysColor(res, dark ? "system_accent1_200" : "system_accent1_600",
-                    dark ? 0xFFA8C7FA : 0xFF1B6EF3);
-
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(dark ? 0xDD151922 : 0xEBEEF4FC);
-            float r = dp(mCtx, 14);
-            if (floating) {
-                bg.setCornerRadius(r);
-            } else if (mDockedLeft) {
-                bg.setCornerRadii(new float[]{0f, 0f, r, r, r, r, 0f, 0f});
-            } else {
-                bg.setCornerRadii(new float[]{r, r, 0f, 0f, 0f, 0f, r, r});
-            }
-            int strokeCol = mLastBpOn ? 0xDD34D399
-                    : (mLastGameLl ? 0xDD38BDF8
-                    : (mLastPlaying ? withAlpha(acc, 165) : withAlpha(acc, 90)));
-            bg.setStroke(dp(mCtx, 1.15f), strokeCol);
-            mEdgeTab.setBackground(bg);
-
-            int padEdge = dp(mCtx, 4);
-            int padIn = dp(mCtx, 6);
-            mEdgeTab.setPadding(mDockedLeft ? padEdge : padIn, dp(mCtx, 8),
-                    mDockedLeft ? padIn : padEdge, dp(mCtx, 8));
-
-            int dotCol = mLastBpOn ? 0xFF34D399
-                    : (mLastGameLl ? 0xFF38BDF8
-                    : (mLastPlaying ? acc : 0xFF8A93A2));
-            GradientDrawable dBg = new GradientDrawable();
-            dBg.setShape(GradientDrawable.OVAL);
-            dBg.setColor(dotCol);
-            mEdgeDot.setBackground(dBg);
-
-            if (mLastPlaying && mLastSrHz > 0) {
-                String shortSr = (mLastSrHz == 44100) ? "44.1"
-                        : (mLastSrHz == 88200 ? "88.2"
-                        : (mLastSrHz == 176400 ? "176" : String.valueOf(mLastSrHz / 1000)));
-                mEdgeRate.setText(shortSr);
-                mEdgeRate.setTextColor(mLastBpOn ? 0xFF34D399 : (mLastGameLl ? 0xFF38BDF8 : (dark ? Color.WHITE : 0xFF1A1D23)));
-                mEdgeRate.setVisibility(View.VISIBLE);
-            } else {
-                mEdgeRate.setVisibility(View.GONE);
-            }
-
-            mEdgeArrow.setText(mDockedLeft ? "▸" : "◂");
-            mEdgeArrow.setTextColor(dark ? 0xDDE2E8F0 : 0xDD1A1D23);
+            mEdgeTab.updateState(mDockedLeft, floating, mLastPlaying, mLastBpOn, mLastGameLl, mLastSrHz);
         }
 
         private void positionPanelAnchoredToEdge() {
             DisplayMetrics dm = mCtx.getResources().getDisplayMetrics();
             int scrW = Math.max(320, dm.widthPixels);
             int scrH = Math.max(320, dm.heightPixels);
-            int panelW = Math.min(dp(mCtx, 278), scrW - dp(mCtx, 24));
+            int panelW = Math.min(dp(mCtx, 296), scrW - dp(mCtx, 24));
             int maxH = Math.max(dp(mCtx, 220), scrH - dp(mCtx, 92));
 
             mPanelRoot.measure(
@@ -3730,38 +4161,180 @@ public final class KbdOsdEntry {
             ctrlRow.addView(btnMaf, mLp);
             mPanelRoot.addView(ctrlRow);
 
-            // 4. Compact Now Playing Apps Strip (only when playing)
-            JSONArray apps = json != null ? json.optJSONArray("apps") : null;
-            if (apps != null && apps.length() > 0) {
-                LinearLayout appCard = makeSidebarCard(cCard);
-                for (int i = 0; i < Math.min(apps.length(), 2); i++) {
-                    JSONObject a = apps.optJSONObject(i);
-                    if (a == null) continue;
-                    LinearLayout r = new LinearLayout(mCtx);
-                    r.setOrientation(LinearLayout.HORIZONTAL);
-                    r.setGravity(Gravity.CENTER_VERTICAL);
-                    if (i > 0) r.setPadding(0, dp(mCtx, 4), 0, 0);
+            // 4. Interactive Per-App Volume Mixer directly inside Audio Sidebar!
+            String activeEffect = tel != null ? tel.optString("activeEffect", "") : "";
+            if (!activeEffect.isEmpty()) {
+                TextView fxPill = makeSmallPill("✦ " + activeEffect + " Active", cSkyBg, cSky);
+                fxPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+                LinearLayout.LayoutParams fxLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                fxLp.topMargin = dp(mCtx, 7);
+                fxPill.setGravity(Gravity.CENTER);
+                mPanelRoot.addView(fxPill, fxLp);
+            }
 
-                    TextView tvName = new TextView(mCtx);
-                    int aSr = a.optInt("sampleRate", 0);
-                    int aBits = a.optInt("bitDepth", 16);
-                    String fmtPart = aSr > 0 ? (" · " + formatKhzLabel(aSr) + "/" + aBits + "b") : "";
-                    tvName.setText(a.optString("label", a.optString("pkg", "")) + fmtPart);
-                    tvName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-                    tvName.setTextColor(cTxt);
-                    tvName.setSingleLine(true);
-                    tvName.setEllipsize(TextUtils.TruncateAt.END);
-                    r.addView(tvName, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            // Quick Volume Control Card (Master Output Volume + Per-App Live Volume Sliders)
+            {
+                LinearLayout volCard = makeSidebarCard(cCard);
+                AudioManager am = (AudioManager) mCtx.getSystemService(Context.AUDIO_SERVICE);
+                final int maxVol = am != null ? Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)) : 15;
+                int curStreamVol = am != null ? am.getStreamVolume(AudioManager.STREAM_MUSIC) : 8;
+                int curMasterPct = Math.round(curStreamVol * 100f / maxVol);
 
-                    TextView tvVol = new TextView(mCtx);
-                    tvVol.setText(a.optInt("volumePct", 100) + "%");
-                    tvVol.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-                    tvVol.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-                    tvVol.setTextColor(cSub);
-                    r.addView(tvVol);
-                    appCard.addView(r);
+                LinearLayout mTop = new LinearLayout(mCtx);
+                mTop.setOrientation(LinearLayout.HORIZONTAL);
+                mTop.setGravity(Gravity.CENTER_VERTICAL);
+                TextView tvMaster = new TextView(mCtx);
+                tvMaster.setText("OUTPUT VOLUME");
+                tvMaster.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.2f);
+                tvMaster.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                tvMaster.setTextColor(cSub);
+                mTop.addView(tvMaster, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                final TextView tvMasterPct = new TextView(mCtx);
+                tvMasterPct.setText(curMasterPct + "%");
+                tvMasterPct.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+                tvMasterPct.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                tvMasterPct.setTextColor(cTxt);
+                mTop.addView(tvMasterPct);
+                volCard.addView(mTop);
+
+                final ThickPillSliderView masterSlider = new ThickPillSliderView(mCtx, 16.5f);
+                masterSlider.setMax(100);
+                masterSlider.setProgress(curMasterPct, false);
+                masterSlider.setListener(new ThickPillSliderView.Listener() {
+                    @Override
+                    public void onProgressChanged(int progress, boolean fromUser) {
+                        if (!fromUser) return;
+                        tvMasterPct.setText(progress + "%");
+                        AudioManager am2 = (AudioManager) mCtx.getSystemService(Context.AUDIO_SERVICE);
+                        if (am2 != null) {
+                            int target = Math.round(progress * maxVol / 100f);
+                            am2.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0);
+                        }
+                    }
+                    @Override public void onStartTracking() { mDraggingSlider = true; }
+                    @Override public void onStopTracking() { mDraggingSlider = false; }
+                });
+                LinearLayout.LayoutParams msLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(mCtx, 30));
+                msLp.topMargin = dp(mCtx, 3);
+                volCard.addView(masterSlider, msLp);
+
+                JSONArray apps = json != null ? json.optJSONArray("apps") : null;
+                if (apps != null && apps.length() > 0) {
+                    TextView tvSec = new TextView(mCtx);
+                    tvSec.setText("NOW PLAYING VOLUME");
+                    tvSec.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.2f);
+                    tvSec.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                    tvSec.setTextColor(cSub);
+                    tvSec.setPadding(0, dp(mCtx, 8), 0, dp(mCtx, 3));
+                    volCard.addView(tvSec);
+
+                    for (int i = 0; i < Math.min(apps.length(), 3); i++) {
+                        JSONObject a = apps.optJSONObject(i);
+                        if (a == null) continue;
+                        final String pkg = a.optString("pkg", "");
+                        final String appLabel = a.optString("label", pkg);
+                        final int[] vol = new int[]{a.optInt("volumePct", 100)};
+                        final boolean[] muted = new boolean[]{a.optBoolean("muted", false)};
+                        int aSr = a.optInt("sampleRate", 0);
+                        int aBits = a.optInt("bitDepth", 16);
+
+                        LinearLayout item = new LinearLayout(mCtx);
+                        item.setOrientation(LinearLayout.VERTICAL);
+                        if (i > 0) item.setPadding(0, dp(mCtx, 7), 0, 0);
+
+                        LinearLayout topR = new LinearLayout(mCtx);
+                        topR.setOrientation(LinearLayout.HORIZONTAL);
+                        topR.setGravity(Gravity.CENTER_VERTICAL);
+
+                        TextView tvName = new TextView(mCtx);
+                        String fmtPart = aSr > 0 ? (" · " + formatKhzLabel(aSr) + "/" + aBits + "b") : "";
+                        tvName.setText("● " + appLabel + fmtPart);
+                        tvName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
+                        tvName.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                        tvName.setTextColor(cTxt);
+                        tvName.setSingleLine(true);
+                        tvName.setEllipsize(TextUtils.TruncateAt.END);
+                        topR.addView(tvName, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                        final TextView btnMute = makeSmallPill(
+                                muted[0] ? "Muted" : (vol[0] + "%"),
+                                muted[0] ? 0x44EF4444 : cPillOff,
+                                muted[0] ? 0xFFEF4444 : cTxt);
+                        btnMute.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.8f);
+                        btnMute.setPadding(dp(mCtx, 8), dp(mCtx, 2.5f), dp(mCtx, 8), dp(mCtx, 2.5f));
+                        topR.addView(btnMute);
+                        item.addView(topR);
+
+                        final ThickPillSliderView slider = new ThickPillSliderView(mCtx, 16.5f);
+                        slider.setMax(100);
+                        slider.setProgress(muted[0] ? 0 : vol[0], false);
+                        slider.setListener(new ThickPillSliderView.Listener() {
+                            @Override
+                            public void onProgressChanged(final int progress, boolean fromUser) {
+                                if (!fromUser) return;
+                                vol[0] = progress;
+                                muted[0] = (progress == 0);
+                                btnMute.setText(muted[0] ? "Muted" : (progress + "%"));
+                                GradientDrawable bgM = new GradientDrawable();
+                                bgM.setColor(muted[0] ? 0x44EF4444 : cPillOff);
+                                bgM.setCornerRadius(dp(mCtx, 13));
+                                btnMute.setBackground(bgM);
+                                btnMute.setTextColor(muted[0] ? 0xFFEF4444 : cTxt);
+                                sMixerIo.execute(new Runnable() {
+                                    @Override public void run() {
+                                        try {
+                                            JSONObject req = new JSONObject();
+                                            req.put("pkg", pkg);
+                                            req.put("volumePct", progress);
+                                            req.put("muted", progress == 0);
+                                            routerHttpRequest("POST", "/set_app_volume", req.toString());
+                                        } catch (Throwable ignored) {}
+                                    }
+                                });
+                            }
+                            @Override public void onStartTracking() { mDraggingSlider = true; }
+                            @Override public void onStopTracking() { mDraggingSlider = false; }
+                        });
+
+                        btnMute.setOnClickListener(new View.OnClickListener() {
+                            @Override public void onClick(View v) {
+                                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                                muted[0] = !muted[0];
+                                if (!muted[0] && vol[0] == 0) vol[0] = 80;
+                                slider.setProgress(muted[0] ? 0 : vol[0], true);
+                                btnMute.setText(muted[0] ? "Muted" : (vol[0] + "%"));
+                                GradientDrawable bgM = new GradientDrawable();
+                                bgM.setColor(muted[0] ? 0x44EF4444 : cPillOff);
+                                bgM.setCornerRadius(dp(mCtx, 13));
+                                btnMute.setBackground(bgM);
+                                btnMute.setTextColor(muted[0] ? 0xFFEF4444 : cTxt);
+                                final int sendVol = vol[0];
+                                final boolean sendMute = muted[0];
+                                sMixerIo.execute(new Runnable() {
+                                    @Override public void run() {
+                                        try {
+                                            JSONObject req = new JSONObject();
+                                            req.put("pkg", pkg);
+                                            req.put("volumePct", sendVol);
+                                            req.put("muted", sendMute);
+                                            routerHttpRequest("POST", "/set_app_volume", req.toString());
+                                        } catch (Throwable ignored) {}
+                                    }
+                                });
+                            }
+                        });
+
+                        LinearLayout.LayoutParams slLp = new LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, dp(mCtx, 30));
+                        slLp.topMargin = dp(mCtx, 3);
+                        item.addView(slider, slLp);
+                        volCard.addView(item);
+                    }
                 }
-                mPanelRoot.addView(appCard);
+                mPanelRoot.addView(volCard);
             }
 
             // 5. Sleek Footer Action Pill

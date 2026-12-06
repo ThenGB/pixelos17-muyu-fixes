@@ -80,6 +80,7 @@ public final class AudioTelemetryService extends Service {
         String pipeline = intent != null ? intent.getStringExtra("pipeline") : "Audio";
         boolean bpAct = intent != null && intent.getBooleanExtra("bpAct", false);
         String bpStatus = intent != null ? intent.getStringExtra("bpStatus") : (bpAct ? "ON" : "OFF");
+        String activeFx = intent != null ? intent.getStringExtra("activeEffect") : "";
         int latMs = intent != null ? intent.getIntExtra("latMs", 0) : 0;
         boolean gameMode = intent != null && intent.getBooleanExtra("gameMode", false);
 
@@ -87,12 +88,13 @@ public final class AudioTelemetryService extends Service {
         if (codec == null || codec.isEmpty()) codec = "PCM";
         if (pipeline == null || pipeline.isEmpty()) pipeline = "Audio";
         if (bpStatus == null || bpStatus.isEmpty()) bpStatus = bpAct ? "ON" : "OFF";
+        if (activeFx == null) activeFx = "";
 
         Notification initial = buildLiveNotification(sr, trackSr, srcLabel, bits, dev, codec,
-                pipeline, bpAct, bpStatus, latMs, gameMode);
+                pipeline, bpAct, bpStatus, activeFx, latMs, gameMode);
         startForeground(NOTIF_ID_LIVE, initial);
         mLastLiveSig = sr + "|" + trackSr + "|" + (srcLabel != null ? srcLabel : "") + "|" + bits
-                + "|" + dev + "|" + codec + "|" + bpStatus + "|" + latMs + "|" + gameMode;
+                + "|" + dev + "|" + codec + "|" + bpStatus + "|" + activeFx + "|" + latMs + "|" + gameMode;
 
         mHandler.removeCallbacks(mPollTask);
         mHandler.postDelayed(mPollTask, 450);
@@ -188,11 +190,12 @@ public final class AudioTelemetryService extends Service {
             final String pipeline = tel.optString("pipelineMode", "Mixer");
             final boolean bpAct = tel.optBoolean("bitPerfectActive", false);
             final String bpStatus = tel.optString("bitPerfectStatus", bpAct ? "ON" : "OFF");
+            final String activeFx = tel.optString("activeEffect", "");
             final int latMs = tel.optInt("latencyMs", 0);
             final boolean gameMode = tel.optBoolean("gameModeEngaged", false);
 
             final String sig = sr + "|" + trackSr + "|" + srcLabel + "|" + bits + "|" + dev
-                    + "|" + codec + "|" + bpStatus + "|" + latMs + "|" + gameMode;
+                    + "|" + codec + "|" + bpStatus + "|" + activeFx + "|" + latMs + "|" + gameMode;
             if (sig.equals(mLastLiveSig)) return;
             mLastLiveSig = sig;
 
@@ -201,7 +204,7 @@ public final class AudioTelemetryService extends Service {
                 public void run() {
                     if (!mRunning || mNm == null) return;
                     mNm.notify(NOTIF_ID_LIVE, buildLiveNotification(sr, trackSr, srcLabel, bits,
-                            dev, codec, pipeline, bpAct, bpStatus, latMs, gameMode));
+                            dev, codec, pipeline, bpAct, bpStatus, activeFx, latMs, gameMode));
                 }
             });
         } catch (Throwable ignored) {
@@ -212,7 +215,7 @@ public final class AudioTelemetryService extends Service {
 
     private Notification buildLiveNotification(int sr, int trackSr, String srcLabel, int bits, String dev,
                                                String codec, String pipeline, boolean bpAct, String bpStatus,
-                                               int latMs, boolean gameMode) {
+                                               String activeFx, int latMs, boolean gameMode) {
         String badgeText;
         if (sr == 44100) badgeText = "44.1";
         else if (sr == 88200) badgeText = "88.2";
@@ -228,8 +231,10 @@ public final class AudioTelemetryService extends Service {
                 ? ("Source " + ((trackSr % 1000 == 0) ? (trackSr / 1000) + "k"
                 : String.format(Locale.US, "%.1fk", trackSr / 1000.0)) + " → " + srFull + " • ")
                 : "";
+        String fxPart = (activeFx != null && !activeFx.isEmpty()) ? (" • ✦ " + activeFx) : "";
         String text = dev + " • " + chainPart + bpStatus
                 + " • " + pipeline
+                + fxPart
                 + (latMs > 0 ? (" • ~" + latMs + "ms") : "")
                 + (gameMode ? " • Game LL" : "");
 

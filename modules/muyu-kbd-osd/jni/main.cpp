@@ -42,10 +42,66 @@ struct EvdevNode {
     char path[64];
     uint16_t vendor;
     uint16_t product;
+    bool hasCapsLed;
 };
 
 static bool testBit(const uint8_t *bits, int bit) {
     return (bits[bit / 8] & (1u << (bit % 8))) != 0;
+}
+
+static bool nodeSupportsCapsLed(int fd) {
+    uint8_t evBits[(EV_MAX / 8) + 1] = {0};
+    if (ioctl(fd, EVIOCGBIT(0, sizeof(evBits)), evBits) < 0) return false;
+    if (!testBit(evBits, EV_LED)) return false;
+    uint8_t ledBits[(LED_MAX / 8) + 1] = {0};
+    if (ioctl(fd, EVIOCGBIT(EV_LED, sizeof(ledBits)), ledBits) < 0) return false;
+    return testBit(ledBits, LED_CAPSL);
+}
+
+static int readSysfsCapsLed() {
+    DIR *dir = opendir("/sys/class/leds");
+    if (!dir) return -1;
+    int found = -1;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (strstr(ent->d_name, "capslock") == nullptr) continue;
+        char p[192];
+        snprintf(p, sizeof(p), "/sys/class/leds/%s/brightness", ent->d_name);
+        int fd = open(p, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        char buf[16] = {0};
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n > 0) {
+            int v = atoi(buf) > 0 ? 1 : 0;
+            if (v == 1) {
+                closedir(dir);
+                return 1;
+            }
+            found = 0;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
+static int readAuthoritativeCapsLed(const EvdevNode *nodes, int nodeCount) {
+    // 1. Live kernel LED sysfs updates immediately when Android InputReader toggles LED_CAPSL
+    int sysfsVal = readSysfsCapsLed();
+    if (sysfsVal >= 0) return sysfsVal;
+
+    // 2. Fallback: EVIOCGLED strictly on nodes that expose LED_CAPSL
+    int found = -1;
+    for (int i = 0; i < nodeCount; ++i) {
+        if (nodes[i].fd < 0 || !nodes[i].hasCapsLed) continue;
+        uint8_t leds[(LED_MAX / 8) + 1] = {0};
+        if (ioctl(nodes[i].fd, EVIOCGLED(sizeof(leds)), leds) >= 0) {
+            int val = (leds[LED_CAPSL / 8] & (1u << (LED_CAPSL % 8))) ? 1 : 0;
+            if (val == 1) return 1;
+            found = 0;
+        }
+    }
+    return found;
 }
 
 static bool isTargetKeyboardNode(int fd, struct input_id *outId) {
@@ -114,7 +170,9 @@ static void scanKeyboardNodes(EvdevNode *nodes, int *count) {
             nodes[*count].path[sizeof(nodes[*count].path) - 1] = '\0';
             nodes[*count].vendor = id.vendor;
             nodes[*count].product = id.product;
-            LOGI("Companion watching %s (vid=%04x pid=%04x)", path, id.vendor, id.product);
+            nodes[*count].hasCapsLed = nodeSupportsCapsLed(fd);
+            LOGI("Companion watching %s (vid=%04x pid=%04x capsLed=%d)",
+                 path, id.vendor, id.product, nodes[*count].hasCapsLed ? 1 : 0);
             (*count)++;
         } else {
             close(fd);
@@ -137,17 +195,11 @@ static void companionHandler(int clientFd) {
 
     scanKeyboardNodes(nodes, &nodeCount);
 
-    int lastCapsLed = -1;
-    bool sawCapsKeyRecently = false;
-    struct timespec lastCapsKeyTs = {0, 0};
-
-    // Seed initial LED_CAPSL state without triggering OSD
-    for (int i = 0; i < nodeCount; ++i) {
-        uint8_t leds[(LED_MAX / 8) + 1] = {0};
-        if (ioctl(nodes[i].fd, EVIOCGLED(sizeof(leds)), leds) >= 0) {
-            lastCapsLed = (leds[LED_CAPSL / 8] & (1u << (LED_CAPSL % 8))) ? 1 : 0;
-        }
-    }
+    int lastCapsLed = readAuthoritativeCapsLed(nodes, nodeCount);
+    if (lastCapsLed < 0) lastCapsLed = 0;
+    bool capsEmittedForPress = false;
+    bool checkCapsOnDown = false;
+    bool checkCapsOnUp = false;
 
     while (true) {
         struct pollfd pfds[MAX_EVDEVS + 1];
@@ -182,7 +234,12 @@ static void companionHandler(int clientFd) {
         }
 
         if (rc == 0) {
+            int prevCount = nodeCount;
             scanKeyboardNodes(nodes, &nodeCount);
+            if (nodeCount > prevCount) {
+                int seeded = readAuthoritativeCapsLed(nodes, nodeCount);
+                if (seeded >= 0) lastCapsLed = seeded;
+            }
             continue;
         }
 
@@ -207,15 +264,11 @@ static void companionHandler(int clientFd) {
 
                 uint8_t outEvt = 0;
 
-                // Authoritative Caps Lock state directly from kernel EV_LED (never inverted!)
-                if (ev.type == EV_LED && ev.code == LED_CAPSL) {
-                    int val = ev.value ? 1 : 0;
-                    if (val != lastCapsLed) {
-                        lastCapsLed = val;
-                        outEvt = val ? EVT_CAPS_ON : EVT_CAPS_OFF;
-                        sawCapsKeyRecently = false;
-                    }
-                } else if (ev.type == EV_KEY) {
+                // NOTE: Deliberately ignore ev.type == EV_LED from the evdev read stream!
+                // Linux evdev queues EV_LED without a SYN_REPORT on xiaomi_keyboard, so EV_LED
+                // only flushes on the *next* keypress (always delivering the stale/inverted state).
+                // Instead, we read the live authoritative LED state directly from sysfs/EVIOCGLED.
+                if (ev.type == EV_KEY) {
                     if (ev.code == KEY_VOLUMEUP && (ev.value == 1 || ev.value == 2)) {
                         outEvt = EVT_VOL_UP;
                     } else if (ev.code == KEY_VOLUMEDOWN && (ev.value == 1 || ev.value == 2)) {
@@ -226,10 +279,15 @@ static void companionHandler(int clientFd) {
                         outEvt = EVT_BRI_UP;
                     } else if (ev.code == KEY_BRIGHTNESSDOWN && (ev.value == 1 || ev.value == 2)) {
                         outEvt = EVT_BRI_DOWN;
+                    } else if (ev.code == KEY_CAPSLOCK && ev.value == 1) {
+                        int pre = readAuthoritativeCapsLed(nodes, nodeCount);
+                        if (pre >= 0) lastCapsLed = pre;
+                        capsEmittedForPress = false;
+                        checkCapsOnDown = true;
                     } else if (ev.code == KEY_CAPSLOCK && ev.value == 0) {
-                        // Fallback ONLY for keyboards that don't emit EV_LED back to evdev
-                        clock_gettime(CLOCK_MONOTONIC, &lastCapsKeyTs);
-                        sawCapsKeyRecently = true;
+                        if (!capsEmittedForPress) {
+                            checkCapsOnUp = true;
+                        }
                     }
                 }
 
@@ -243,30 +301,50 @@ static void companionHandler(int clientFd) {
             }
         }
 
-        // If KEY_CAPSLOCK was released on a keyboard without EV_LED echo, read EVIOCGLED after 60ms
-        if (sawCapsKeyRecently) {
-            usleep(60 * 1000);
-            for (int i = 0; i < nodeCount; ++i) {
-                uint8_t leds[(LED_MAX / 8) + 1] = {0};
-                if (ioctl(nodes[i].fd, EVIOCGLED(sizeof(leds)), leds) >= 0) {
-                    int val = (leds[LED_CAPSL / 8] & (1u << (LED_CAPSL % 8))) ? 1 : 0;
-                    if (val != lastCapsLed) {
-                        lastCapsLed = val;
-                        if (!sendEvent(clientFd, val ? EVT_CAPS_ON : EVT_CAPS_OFF)) {
-                            closeAllNodes(nodes, &nodeCount);
-                            close(clientFd);
-                            return;
-                        }
-                    }
+        // Check keyboards that toggle Caps Lock LED immediately on key DOWN (~20ms)
+        if (checkCapsOnDown) {
+            checkCapsOnDown = false;
+            usleep(20 * 1000);
+            int cur = readAuthoritativeCapsLed(nodes, nodeCount);
+            if (cur >= 0 && cur != lastCapsLed) {
+                LOGI("CapsLock DOWN transition: %d -> %d", lastCapsLed, cur);
+                lastCapsLed = cur;
+                capsEmittedForPress = true;
+                if (!sendEvent(clientFd, cur ? EVT_CAPS_ON : EVT_CAPS_OFF)) {
+                    closeAllNodes(nodes, &nodeCount);
+                    close(clientFd);
+                    return;
                 }
             }
-            sawCapsKeyRecently = false;
+        }
+
+        // Android InputFlinger toggles Caps Lock LED on key UP (e.g. Xiaomi Magnetic Keyboard ~15-35ms after UP).
+        // Poll live sysfs/EVIOCGLED every 10ms (up to 160ms) until the true new LED state lands!
+        if (checkCapsOnUp) {
+            checkCapsOnUp = false;
+            for (int attempt = 0; attempt < 16 && !capsEmittedForPress; ++attempt) {
+                usleep(10 * 1000);
+                int cur = readAuthoritativeCapsLed(nodes, nodeCount);
+                if (cur >= 0 && cur != lastCapsLed) {
+                    LOGI("CapsLock UP transition: %d -> %d (after %dms)", lastCapsLed, cur, (attempt + 1) * 10);
+                    lastCapsLed = cur;
+                    capsEmittedForPress = true;
+                    if (!sendEvent(clientFd, cur ? EVT_CAPS_ON : EVT_CAPS_OFF)) {
+                        closeAllNodes(nodes, &nodeCount);
+                        close(clientFd);
+                        return;
+                    }
+                    break;
+                }
+            }
         }
 
         if (needRescan) {
             closeAllNodes(nodes, &nodeCount);
             usleep(200 * 1000);
             scanKeyboardNodes(nodes, &nodeCount);
+            int seeded = readAuthoritativeCapsLed(nodes, nodeCount);
+            if (seeded >= 0) lastCapsLed = seeded;
         }
     }
 

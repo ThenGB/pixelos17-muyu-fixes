@@ -143,6 +143,7 @@ public final class AudioRouterDaemon {
     private static volatile int sCachedTrackSampleRate = 0;
     private static volatile int sCachedTrackBitDepth = 0;
     private static volatile int sCachedLatencyMs = 0;
+    private static volatile String sActiveAudioEffectName = "";
     private static volatile long sLastBtDumpProbeMs = 0L;
     private static volatile JSONObject sCachedBtDumpCodec = new JSONObject();
 
@@ -1306,6 +1307,10 @@ public final class AudioRouterDaemon {
             boolean bestBp = false;
             boolean bestDirect = false;
             int bestPriority = -1;
+            String detectedEffect = "";
+            boolean inEffectBlock = false;
+            boolean curEffectEnabled = false;
+            boolean curEffectInternal = false;
 
             Map<Integer, TrackFlingerInfo> freshTracks = new HashMap<>();
 
@@ -1350,6 +1355,41 @@ public final class AudioRouterDaemon {
                     curDirect = line.contains("DIRECT") || line.contains("OFFLOAD");
                 } else if (inActiveThread) {
                     String t = line.trim();
+                    if (t.startsWith("Effect ID ")) {
+                        inEffectBlock = true;
+                        curEffectEnabled = false;
+                        curEffectInternal = false;
+                        continue;
+                    }
+                    if (inEffectBlock) {
+                        // Session State Registered Internal Enabled Suspended:
+                        // 00000   000   y          n        y       n
+                        if (t.matches("^\\d{5}\\s+\\d{3}\\s+[yn]\\s+[yn]\\s+[yn]\\s+[yn].*")) {
+                            String[] cols = t.split("\\s+");
+                            if (cols.length >= 6) {
+                                curEffectInternal = "y".equals(cols[3]);
+                                curEffectEnabled = "y".equals(cols[4]) && !"y".equals(cols[5]);
+                            }
+                        } else if (t.startsWith("- name:")) {
+                            String eName = t.substring(7).trim();
+                            if (curEffectEnabled && !curEffectInternal) {
+                                String lowE = eName.toLowerCase(Locale.US);
+                                if (lowE.contains("dap") || lowE.contains("dolby")) {
+                                    detectedEffect = "Dolby Atmos";
+                                } else if (!lowE.contains("volume") && !lowE.contains("helper")
+                                        && !lowE.contains("listener") && !lowE.contains("visualizer")
+                                        && detectedEffect.isEmpty()) {
+                                    if (lowE.contains("dynamics")) detectedEffect = "Dynamics EQ";
+                                    else if (lowE.contains("equalizer")) detectedEffect = "Equalizer";
+                                    else if (lowE.contains("misound")) detectedEffect = "Mi Sound";
+                                    else if (lowE.contains("james")) detectedEffect = "JamesDSP";
+                                    else detectedEffect = eName;
+                                }
+                            }
+                        } else if (t.startsWith("Local log:")) {
+                            inEffectBlock = false;
+                        }
+                    }
                     if (t.startsWith("Local log:")) {
                         inLocalLog = true;
                         continue;
@@ -1442,6 +1482,7 @@ public final class AudioRouterDaemon {
             sCachedDirectOrOffload = bestDirect;
             sCachedTrackSampleRate = bestTrackSr;
             sCachedTrackBitDepth = bestTrackBits;
+            sActiveAudioEffectName = detectedEffect;
             if (bestLat > 0) sCachedLatencyMs = bestLat;
             } catch (Throwable ignored) {}
         }
@@ -1706,7 +1747,8 @@ public final class AudioRouterDaemon {
                 if (outDev == null) return;
 
                 int devType = outDev.getType();
-                String trackSig = src.uid + "|" + devType + "|" + outDev.getId() + "|" + trackSr + "|" + trackEnc + "|" + trackCh;
+                String fxSig = sActiveAudioEffectName != null ? sActiveAudioEffectName : "";
+                String trackSig = src.uid + "|" + devType + "|" + outDev.getId() + "|" + trackSr + "|" + trackEnc + "|" + trackCh + "|" + fxSig;
                 boolean trackChanged = !trackSig.equals(sLastTrackSig);
                 sLastTrackSig = trackSig;
 
@@ -1803,8 +1845,13 @@ public final class AudioRouterDaemon {
             //   Tier 2: MIXER_BEHAVIOR_DEFAULT (0) with EXACT trackSr + highest lossless PCM bit-depth -> 0% resampling!
             //   Tier 3: If trackSr > DAC max supported rate -> pick HIGHEST supported rate on DAC;
             //           else pick cleanest integer multiple or smallest supported rate >= trackSr!
-            // Safety: if Tier 1 BIT_PERFECT was tried once and HAL did not switch to trackSr, fall back cleanly to Tier 2!
-            boolean allowTier1 = !(sUsbBpRetryCount >= 1 && sLastUsbBpBeh == 1);
+            // Safety & Audio Effects Compatibility:
+            //   - When Dolby Atmos / Audio Effects are ACTIVE (e.g. DAP_offload Enabled=y), use Tier 2
+            //     (MIXER_BEHAVIOR_DEFAULT at EXACT 1:1 native sample rate & highest PCM bit-depth) so
+            //     Dolby Atmos & EQ process cleanly with ZERO resampling instead of being hard-bypassed!
+            //   - When Audio Effects are OFF, engage Tier 1 (MIXER_BEHAVIOR_BIT_PERFECT) pure bypass!
+            boolean fxActive = (sActiveAudioEffectName != null && !sActiveAudioEffectName.isEmpty());
+            boolean allowTier1 = !fxActive && !(sUsbBpRetryCount >= 1 && sLastUsbBpBeh == 1);
             int maxDacSr = 0;
             for (Object cand : supported) {
                 Object fmtObj = callNoArg(cand, "getFormat");
@@ -2142,6 +2189,7 @@ public final class AudioRouterDaemon {
                                     "--es", "pipeline", tel.optString("pipelineMode", "Mixer"),
                                     "--ez", "bpAct", String.valueOf(tel.optBoolean("bitPerfectActive", false)),
                                     "--es", "bpStatus", tel.optString("bitPerfectStatus", "OFF"),
+                                    "--es", "activeEffect", tel.optString("activeEffect", ""),
                                     "--ei", "latMs", String.valueOf(tel.optInt("latencyMs", 0)),
                                     "--ez", "gameMode", String.valueOf(tel.optBoolean("gameModeEngaged", false))
                             ).redirectErrorStream(true).start();
@@ -2174,7 +2222,13 @@ public final class AudioRouterDaemon {
         JSONObject t = new JSONObject();
         try {
             boolean isPlaying = !sPlayingApps.isEmpty() || !sFlingerTracksByUid.isEmpty();
-            if (isPlaying) probeAudioFlingerTelemetryIfNeeded(false);
+            if (isPlaying) {
+                probeAudioFlingerTelemetryIfNeeded(false);
+            } else if ((System.currentTimeMillis() - sLastTelemetryProbeMs) >= 2500L) {
+                sHttpPool.execute(new Runnable() {
+                    @Override public void run() { probeAudioFlingerTelemetryIfNeeded(false); }
+                });
+            }
 
             AudioDeviceInfo primaryDev = resolveActivePrimaryDevice();
             String devName = primaryDev != null ? cleanShortDeviceName(primaryDev) : "Built-in Speaker";
@@ -2249,24 +2303,31 @@ public final class AudioRouterDaemon {
                     || bleNativeExact || bleMaxCapMatch
                     || spkNativeExact || spkMaxCapMatch;
 
+            String activeFx = sActiveAudioEffectName != null ? sActiveAudioEffectName : "";
+            boolean hasFx = !activeFx.isEmpty();
+            String fxShort = "Dolby Atmos".equals(activeFx) ? "Dolby" : (hasFx ? "FX" : "");
+            String fxSuffix = hasFx ? (" + " + activeFx) : "";
+
             String bpMode;
             String bpStatus;
             String bpReason;
             if (!isPlaying) {
                 bpMode = "IDLE";
-                bpStatus = autoBp ? "READY" : "OFF";
+                bpStatus = autoBp ? (hasFx ? "READY · " + fxShort : "READY") : "OFF";
                 if (!autoBp) {
-                    bpReason = "Auto Bit-Perfect OFF • Standard " + formatKhz(liveSr) + " / " + liveBits + "-bit";
+                    bpReason = "Auto Bit-Perfect OFF • Standard " + formatKhz(liveSr) + " / " + liveBits + "-bit" + fxSuffix;
                 } else if (isUsb) {
-                    bpReason = bpSupported
-                            ? "Ready • USB Bit-Perfect Bypass (up to 384 kHz)"
-                            : "Ready • USB Auto Native Sample-Rate";
+                    bpReason = hasFx
+                            ? ("Ready • USB 1:1 Native Rate + " + activeFx + " (up to 384 kHz)")
+                            : (bpSupported
+                                ? "Ready • USB Bit-Perfect Bypass (up to 384 kHz)"
+                                : "Ready • USB Auto Native Sample-Rate");
                 } else if (isBt) {
-                    bpReason = "Ready • Adaptive BT (" + codecName + ") — smooth per-song sync";
+                    bpReason = "Ready • Adaptive BT (" + codecName + ")" + fxSuffix + " — smooth per-song sync";
                 } else if (isBle) {
-                    bpReason = "Ready • LE Audio (LC3 " + formatKhz(liveSr) + ") HW Offload";
+                    bpReason = "Ready • LE Audio (LC3 " + formatKhz(liveSr) + ")" + fxSuffix;
                 } else {
-                    bpReason = "Ready • Adaptive Auto BP (Speaker max 48 kHz / 24-bit)";
+                    bpReason = "Ready • Adaptive Auto BP (Speaker max 48 kHz / 24-bit)" + fxSuffix;
                 }
             } else if (usbTrueBypass) {
                 bpMode = "BIT_PERFECT";
@@ -2275,47 +2336,47 @@ public final class AudioRouterDaemon {
                         + " " + formatKhz(trackSr) + "/" + trackBits + "b → DAC " + formatKhz(liveSr) + "/" + liveBits + "b";
             } else if (directExact) {
                 bpMode = "DIRECT";
-                bpStatus = "DIRECT 1:1";
-                bpReason = "Direct / HW Offload 1:1 • " + formatKhz(liveSr) + " / " + liveBits + "-bit";
+                bpStatus = hasFx ? ("DIRECT · " + fxShort) : "DIRECT 1:1";
+                bpReason = "Direct / HW Offload 1:1" + fxSuffix + " • " + formatKhz(liveSr) + " / " + liveBits + "-bit";
             } else if (autoBp && usbNativeZeroResample) {
                 bpMode = "NATIVE_USB";
-                bpStatus = "1:1 NATIVE";
-                bpReason = "Zero-Resample USB Native Rate • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
+                bpStatus = hasFx ? ("1:1 · " + fxShort) : "1:1 NATIVE";
+                bpReason = "Zero-Resample USB Native Rate" + fxSuffix + " • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
                         + " " + formatKhz(trackSr) + "/" + trackBits + "b → DAC " + formatKhz(liveSr) + "/" + liveBits + "b";
             } else if (btLosslessExact) {
                 bpMode = "LOSSLESS_BT";
-                bpStatus = "LOSSLESS";
-                bpReason = "Adaptive BT aptX Lossless 1:1 • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
+                bpStatus = hasFx ? ("LOSSLESS · " + fxShort) : "LOSSLESS";
+                bpReason = "Adaptive BT aptX Lossless 1:1" + fxSuffix + " • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
                         + " " + formatKhz(trackSr) + " → " + codecName + " " + formatKhz(liveSr) + "/" + liveBits + "b";
             } else if (btNativeExact) {
                 bpMode = "NATIVE_BT";
-                bpStatus = "1:1 BT";
-                bpReason = "Adaptive BT Native Rate • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
+                bpStatus = hasFx ? ("1:1 · " + fxShort) : "1:1 BT";
+                bpReason = "Adaptive BT Native Rate" + fxSuffix + " • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
                         + " " + formatKhz(trackSr) + " → " + codecName + " " + formatKhz(liveSr) + "/" + liveBits + "b";
             } else if (btMaxCapMatch) {
                 bpMode = "MAX_BT";
-                bpStatus = "MAX CODEC";
-                bpReason = "Highest BT Codec Rate • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
+                bpStatus = hasFx ? ("MAX · " + fxShort) : "MAX CODEC";
+                bpReason = "Highest BT Codec Rate" + fxSuffix + " • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
                         + " " + formatKhz(trackSr) + " → " + codecName + " max " + formatKhz(liveSr) + "/" + liveBits + "b";
             } else if (bleNativeExact) {
                 bpMode = "NATIVE_BLE";
-                bpStatus = "1:1 LC3";
-                bpReason = "LE Audio LC3 Native 1:1 • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
+                bpStatus = hasFx ? ("LC3 · " + fxShort) : "1:1 LC3";
+                bpReason = "LE Audio LC3 Native 1:1" + fxSuffix + " • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
                         + " " + formatKhz(trackSr) + " → LC3 " + formatKhz(liveSr) + "/" + liveBits + "b";
             } else if (bleMaxCapMatch) {
                 bpMode = "MAX_BLE";
-                bpStatus = "MAX LC3";
-                bpReason = "LE Audio LC3 Max Rate • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
+                bpStatus = hasFx ? ("LC3 · " + fxShort) : "MAX LC3";
+                bpReason = "LE Audio LC3 Max Rate" + fxSuffix + " • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
                         + " " + formatKhz(trackSr) + " → LC3 " + formatKhz(liveSr) + "/" + liveBits + "b";
             } else if (spkNativeExact) {
                 bpMode = "NATIVE_SPK";
-                bpStatus = "1:1 NATIVE";
-                bpReason = "Zero-Resample Speaker 1:1 • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
+                bpStatus = hasFx ? ("1:1 · " + fxShort) : "1:1 NATIVE";
+                bpReason = "Zero-Resample Speaker 1:1" + fxSuffix + " • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
                         + " " + formatKhz(trackSr) + " → " + formatKhz(liveSr) + "/" + liveBits + "b";
             } else if (spkMaxCapMatch) {
                 bpMode = "MAX_SPK";
-                bpStatus = "MAX HW";
-                bpReason = "Speaker Hardware Max Rate • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
+                bpStatus = hasFx ? ("MAX · " + fxShort) : "MAX HW";
+                bpReason = "Speaker Hardware Max Rate" + fxSuffix + " • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
                         + " " + formatKhz(trackSr) + " → max " + formatKhz(liveSr) + "/" + liveBits + "b";
             } else if (!bpRequested) {
                 bpMode = "MIXER";
@@ -2375,6 +2436,7 @@ public final class AudioRouterDaemon {
             t.put("bitPerfectMode", bpMode);
             t.put("bitPerfectStatus", bpStatus);
             t.put("bitPerfectReason", bpReason);
+            t.put("activeEffect", activeFx);
             t.put("latencyMs", sCachedLatencyMs);
             t.put("lowLatencyMode", getLowLatencyMode());
             t.put("gameModeEngaged", sGameModeEngaged);
@@ -2883,7 +2945,8 @@ public final class AudioRouterDaemon {
             try {
                 Thread.sleep(550);
                 enforceAllPerAppVolumes(null);
-                if (!sPlayingApps.isEmpty()) {
+                if (!sPlayingApps.isEmpty()
+                        || (System.currentTimeMillis() - sLastTelemetryProbeMs) >= 2500L) {
                     probeAudioFlingerTelemetryIfNeeded(false);
                 }
                 evaluateLowLatencyGameSync(pm);

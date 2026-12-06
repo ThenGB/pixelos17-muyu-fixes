@@ -142,8 +142,13 @@ public final class AudioRouterDaemon {
     private static volatile JSONObject sCachedBtDumpCodec = new JSONObject();
 
     // Adaptive True Bit-Perfect Engine (Dynamic Per-Song Sample Rate & Format Matching)
-    private static final Map<Integer, TrackFlingerInfo> sFlingerTracksByUid = new ConcurrentHashMap<>();
+    private static volatile Map<Integer, TrackFlingerInfo> sFlingerTracksByUid = Collections.emptyMap();
+    private static final Object sFlingerProbeLock = new Object();
     private static final Object sAdaptiveBpLock = new Object();
+    private static final Object sBtEventLock = new Object();
+    private static volatile long sBtEventSeq = 1L;
+    private static volatile long sLastBtEventBridgeMs = 0L;
+    private static volatile String sLastBtEventSig = "";
     private static volatile int sLastUsbBpPortId = -1;
     private static volatile int sLastUsbBpUid = -1;
     private static volatile int sLastUsbBpSr = 0;
@@ -207,7 +212,7 @@ public final class AudioRouterDaemon {
     private static volatile String sActiveProfileStatus = "Default Profile";
     private static volatile String sLastError = "";
 
-    private static final ExecutorService sHttpPool = Executors.newFixedThreadPool(6);
+    private static final ExecutorService sHttpPool = Executors.newFixedThreadPool(10);
 
     private static final class PlayingAppInfo {
         final String pkg;
@@ -278,7 +283,7 @@ public final class AudioRouterDaemon {
             watcherThread.setDaemon(true);
             watcherThread.start();
 
-            Log.i(TAG, "MuyuAudioRouterd v2.4.2 (Universal Adaptive True Bit-Perfect + Playing-Only Telemetry) started on 127.0.0.1:" + PORT);
+            Log.i(TAG, "MuyuAudioRouterd v2.4.4 (Instant Event-Driven True Bit-Perfect + LC3 + Smooth BT) started on 127.0.0.1:" + PORT);
             Looper.loop();
         } catch (Throwable t) {
             Log.e(TAG, "Fatal error in AudioRouterDaemon", t);
@@ -356,9 +361,12 @@ public final class AudioRouterDaemon {
                             sLastUsbBpBeh = -1;
                             sLastLoggedUsbPortId = -1;
                             sUsbBpRetryCount = 0;
+                            sLastBtDumpProbeMs = 0L;
+                            sPendingBtTrackSr = 0;
+                            notifyBtBridgeEvent(true);
                             scheduleAdaptiveBitPerfectCheck(true);
                         }
-                    }, 450);
+                    }, 200);
                 }
 
                 @Override
@@ -375,8 +383,11 @@ public final class AudioRouterDaemon {
                             sDesiredBtMusicSr = 0;
                             sDesiredBtMusicBits = 0;
                             sLastDaemonBtMusicSr = 0;
+                            sPendingBtTrackSr = 0;
+                            sLastBtDumpProbeMs = 0L;
+                            notifyBtBridgeEvent(true);
                         }
-                    }, 300);
+                    }, 200);
                 }
             }, sMainHandler);
             Log.i(TAG, "Registered live AudioDeviceCallback");
@@ -647,6 +658,7 @@ public final class AudioRouterDaemon {
             //    Ensures com.android.bluetooth native hook rewrites ttp (45/60ms) + encoder_mode (0x4000/0x2000)
             //    on offload start AND live-switches via 0xFC0A sub 0x13 without dropping audio!
             syncBtLlHardwareProp(hwTier);
+            notifyBtBridgeEvent(true);
 
             // 2. Qualcomm audio.primary.pineapple.so PAL Game Low-Latency parameter
             if (sAudio != null) {
@@ -1239,11 +1251,13 @@ public final class AudioRouterDaemon {
     // =========================================================================
 
     private static void probeAudioFlingerTelemetryIfNeeded(boolean force) {
-        long now = System.currentTimeMillis();
-        if (!force && (now - sLastTelemetryProbeMs) < 650L) return;
-        sLastTelemetryProbeMs = now;
-        try {
-            Process proc = new ProcessBuilder("dumpsys", "media.audio_flinger").redirectErrorStream(true).start();
+        synchronized (sFlingerProbeLock) {
+            long now = System.currentTimeMillis();
+            long minInterval = force ? 75L : 550L;
+            if ((now - sLastTelemetryProbeMs) < minInterval) return;
+            sLastTelemetryProbeMs = now;
+            try {
+                Process proc = new ProcessBuilder("dumpsys", "media.audio_flinger").redirectErrorStream(true).start();
             BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
             String line;
             boolean inActiveThread = false;
@@ -1378,8 +1392,7 @@ public final class AudioRouterDaemon {
             br.close();
             try { proc.waitFor(); } catch (Throwable ignored) {}
 
-            sFlingerTracksByUid.clear();
-            sFlingerTracksByUid.putAll(freshTracks);
+            sFlingerTracksByUid = Collections.unmodifiableMap(freshTracks);
 
             // Sync fresh AudioFlinger track formats back into live PlayingAppInfo entries
             for (PlayingAppInfo app : sPlayingApps.values()) {
@@ -1401,7 +1414,8 @@ public final class AudioRouterDaemon {
             sCachedTrackSampleRate = bestTrackSr;
             sCachedTrackBitDepth = bestTrackBits;
             if (bestLat > 0) sCachedLatencyMs = bestLat;
-        } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static int nativeFormatHexToJavaEncoding(String hex) {
@@ -1461,12 +1475,23 @@ public final class AudioRouterDaemon {
         return sConfig.optBoolean("autoBitPerfect", true);
     }
 
+    private static void notifyBtBridgeEvent(boolean force) {
+        String tier = sGameModeEngaged ? sActiveLlTier : "hq";
+        String sig = tier + "|" + sDesiredBtMusicSr + "|" + sDesiredBtMusicBits;
+        if (!force && sig.equals(sLastBtEventSig)) return;
+        sLastBtEventSig = sig;
+        synchronized (sBtEventLock) {
+            sBtEventSeq++;
+            sBtEventLock.notifyAll();
+        }
+    }
+
     private static void scheduleAdaptiveBitPerfectCheck(final boolean forceProbe) {
         sHttpPool.execute(new Runnable() {
             @Override
             public void run() {
                 if (forceProbe) {
-                    try { Thread.sleep(160); } catch (InterruptedException ignored) {}
+                    try { Thread.sleep(35); } catch (InterruptedException ignored) {}
                     probeAudioFlingerTelemetryIfNeeded(true);
                 }
                 evaluateAdaptiveBitPerfect();
@@ -1642,7 +1667,14 @@ public final class AudioRouterDaemon {
                 if (!trackChanged && (System.currentTimeMillis() - sLastUsbSwitchMs) < 1800L) return;
             }
             long now = System.currentTimeMillis();
-            if ((now - sLastUsbSwitchMs) < 350L) return;
+            if ((now - sLastUsbSwitchMs) < 120L) {
+                if (sMainHandler != null) {
+                    sMainHandler.postDelayed(new Runnable() {
+                        @Override public void run() { scheduleAdaptiveBitPerfectCheck(true); }
+                    }, 140L);
+                }
+                return;
+            }
 
             Object supportedObj = callMethod(sAudio, "getSupportedMixerAttributes",
                     new Class<?>[]{AudioDeviceInfo.class}, new Object[]{usbDev});
@@ -1890,8 +1922,8 @@ public final class AudioRouterDaemon {
             return;
         }
 
-        // Stability debounce (550 ms): prevents audible drops during rapid track skipping
-        // or transient 48 kHz system sounds before switching AVDTP sample rate!
+        // Ultra-snappy stability debounce (110 ms): filters instant 0ms seek/scrub bursts
+        // while delivering near-instant sample-rate switching on real track transitions!
         long now = System.currentTimeMillis();
         if (targetSr != sPendingBtTrackSr) {
             sPendingBtTrackSr = targetSr;
@@ -1899,24 +1931,27 @@ public final class AudioRouterDaemon {
             if (sMainHandler != null) {
                 sMainHandler.postDelayed(new Runnable() {
                     @Override public void run() { scheduleAdaptiveBitPerfectCheck(true); }
-                }, 600L);
+                }, 120L);
             }
             return;
         }
-        if ((now - sPendingBtTrackSinceMs) < 550L) {
+        if ((now - sPendingBtTrackSinceMs) < 110L) {
             return;
         }
 
+        boolean changedDesired = (sDesiredBtMusicSr != targetSr || sDesiredBtMusicBits != targetBits);
         sDesiredBtMusicSr = targetSr;
         sDesiredBtMusicBits = targetBits;
+        // Wake SystemUI BtLowLatencyBridge in < 1 ms via /bt/events long-poll push (works even with screen OFF!)
+        notifyBtBridgeEvent(changedDesired || (targetSr != curBtSr));
 
-        // SINGLE EXECUTOR RULE: When SystemUI BtLowLatencyBridge is actively polling /mixer,
+        // SINGLE EXECUTOR RULE: When SystemUI BtLowLatencyBridge is connected via /bt/events or /mixer,
         // let BtLowLatencyBridge execute the SINGLE smooth micro-faded AVDTP switch so we NEVER
         // trigger a double AVDTP reconfigure! Only fall back to daemon proxy if SystemUI bridge is absent.
-        boolean sidebarBridgeActive = (now - sLastSidebarPollMs) < 15000L;
+        boolean sidebarBridgeActive = (now - sLastBtEventBridgeMs) < 35000L || (now - sLastSidebarPollMs) < 15000L;
         if (!sidebarBridgeActive && sA2dpProxy != null
-                && (targetSr != sLastDaemonBtMusicSr || (now - sLastBtMusicSwitchMs) > 6000L)) {
-            if ((now - sLastBtMusicSwitchMs) >= 2500L) {
+                && (targetSr != sLastDaemonBtMusicSr || (now - sLastBtMusicSwitchMs) > 3500L)) {
+            if ((now - sLastBtMusicSwitchMs) >= 800L) {
                 sLastBtMusicSwitchMs = now;
                 sLastDaemonBtMusicSr = targetSr;
                 final int fCodecChoice;
@@ -1933,17 +1968,18 @@ public final class AudioRouterDaemon {
                 sHttpPool.execute(new Runnable() {
                     @Override public void run() {
                         try {
-                            applyBtSmoothFade(true, 90);
-                            Thread.sleep(95);
+                            applyBtSmoothFade(true, 55);
+                            Thread.sleep(60);
                             applyBluetoothCodecConfig(fAddr, fCodecChoice, fTargetSr, fTargetBits, 2);
-                            Thread.sleep(230);
-                            applyBtSmoothFade(false, 180);
+                            Thread.sleep(160);
+                            sLastBtDumpProbeMs = 0L;
+                            applyBtSmoothFade(false, 130);
                         } catch (Throwable ignored) {
-                            applyBtSmoothFade(false, 140);
+                            applyBtSmoothFade(false, 120);
                         }
                     }
                 });
-                Log.i(TAG, "Adaptive BT Smooth Rate (daemon fallback): " + appLabel + " (" + trackSr + "Hz/" + trackBits
+                Log.i(TAG, "Adaptive BT Instant Rate (daemon fallback): " + appLabel + " (" + trackSr + "Hz/" + trackBits
                         + "b) -> " + codecTypeName(ct) + " " + targetSr + "Hz/" + targetBits + "b");
             }
         }
@@ -2923,6 +2959,9 @@ public final class AudioRouterDaemon {
                 body = new String(cb, 0, read);
             }
 
+            if (path.startsWith("/bt/events")) {
+                sock.setSoTimeout(30000);
+            }
             JSONObject resp = dispatchApi(method, path, body);
             byte[] respBytes = resp.toString().getBytes(StandardCharsets.UTF_8);
             String hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
@@ -2940,7 +2979,35 @@ public final class AudioRouterDaemon {
     private static JSONObject dispatchApi(String method, String path, String body) {
         JSONObject out = new JSONObject();
         try {
-            if ("/mixer".equals(path)) {
+            if (path.startsWith("/bt/events")) {
+                sLastBtEventBridgeMs = System.currentTimeMillis();
+                long clientSeq = 0L;
+                int qIdx = path.indexOf("seq=");
+                if (qIdx >= 0) {
+                    try {
+                        String tail = path.substring(qIdx + 4);
+                        int amp = tail.indexOf('&');
+                        if (amp >= 0) tail = tail.substring(0, amp);
+                        clientSeq = Long.parseLong(tail.trim());
+                    } catch (Throwable ignored) {}
+                }
+                synchronized (sBtEventLock) {
+                    if (clientSeq > 0 && clientSeq == sBtEventSeq) {
+                        try { sBtEventLock.wait(22000L); } catch (InterruptedException ignored) {}
+                    }
+                    sLastBtEventBridgeMs = System.currentTimeMillis();
+                    out.put("ok", true);
+                    out.put("seq", sBtEventSeq);
+                    out.put("desiredBtLlTier", sGameModeEngaged ? sActiveLlTier : "hq");
+                    out.put("requestBtLowLatency", sGameModeEngaged);
+                    out.put("desiredBtMusicSr", sDesiredBtMusicSr);
+                    out.put("desiredBtMusicBits", sDesiredBtMusicBits);
+                    out.put("isPlaying", !sPlayingApps.isEmpty());
+                }
+            } else if ("/telemetry".equals(path)) {
+                out.put("ok", true);
+                out.put("telemetry", buildAudioTelemetryJson());
+            } else if ("/mixer".equals(path)) {
                 sLastSidebarPollMs = System.currentTimeMillis();
                 enforceAllPerAppVolumes(null);
                 out.put("ok", true);
@@ -3021,7 +3088,11 @@ public final class AudioRouterDaemon {
             } else if ("/bt/smooth-transition".equals(path) && "POST".equals(method)) {
                 JSONObject req = new JSONObject(body != null && !body.isEmpty() ? body : "{}");
                 String phase = req.optString("phase", "up");
-                int durMs = req.optInt("ms", "down".equals(phase) ? 90 : 180);
+                int durMs = req.optInt("ms", "down".equals(phase) ? 55 : 130);
+                if (!"down".equals(phase)) {
+                    // Immediately invalidate stale BT dumpsys cache so telemetry/notification reflects new rate!
+                    sLastBtDumpProbeMs = 0L;
+                }
                 applyBtSmoothFade("down".equals(phase), durMs);
                 out.put("ok", true);
                 out.put("phase", phase);

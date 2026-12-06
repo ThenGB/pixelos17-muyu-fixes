@@ -32,7 +32,7 @@ import java.util.Locale;
  * itself cleanly (zero lingering idle notification) as soon as playback stops.
  */
 public final class AudioTelemetryService extends Service {
-    private static final String DAEMON_URL = "http://127.0.0.1:47621/mixer";
+    private static final String DAEMON_URL = "http://127.0.0.1:47621/telemetry";
     private static final String CH_LIVE = "muyu_audio_live_rate_v2";
     private static final int NOTIF_ID_LIVE = 4702;
 
@@ -52,7 +52,7 @@ public final class AudioTelemetryService extends Service {
                     pollOnce();
                 }
             }).start();
-            mHandler.postDelayed(this, 1400);
+            mHandler.postDelayed(this, 750);
         }
     };
 
@@ -95,7 +95,7 @@ public final class AudioTelemetryService extends Service {
                 + "|" + dev + "|" + codec + "|" + bpStatus + "|" + latMs + "|" + gameMode;
 
         mHandler.removeCallbacks(mPollTask);
-        mHandler.postDelayed(mPollTask, 700);
+        mHandler.postDelayed(mPollTask, 450);
         return START_NOT_STICKY;
     }
 
@@ -169,8 +169,8 @@ public final class AudioTelemetryService extends Service {
             }
             if (!playing) {
                 mIdleTicks++;
-                // ~2.8s grace period so quick song changes don't flicker, then disappear completely!
-                if (mIdleTicks >= 2) {
+                // ~2.25s grace period so quick song changes don't flicker, then disappear completely!
+                if (mIdleTicks >= 3) {
                     mHandler.post(new Runnable() {
                         @Override public void run() { stopAndDismiss(); }
                     });

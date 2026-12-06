@@ -3908,6 +3908,8 @@ public final class KbdOsdEntry {
         private volatile int mLastAppliedMusicSr = 0;
         private volatile long mLastMusicSwitchMs = 0L;
         private volatile String mLastMusicSwitchKey = "";
+        private volatile boolean mEventLoopStarted = false;
+        private volatile Runnable mDeferredMusicRetry = null;
 
         BtLowLatencyBridge(Context ctx) {
             mCtx = ctx;
@@ -3924,7 +3926,7 @@ public final class KbdOsdEntry {
                         if (profile == BluetoothProfile.A2DP) {
                             mA2dpProxy = proxy;
                             Log.i(TAG, "BtLowLatencyBridge: Bound privileged BluetoothA2dp proxy!");
-                            if (mLastAppliedTier != null) {
+                            if (mLastAppliedTier != null && !"hq".equals(mLastAppliedTier)) {
                                 applyOnWorker(mLastAppliedTier);
                             }
                         }
@@ -3934,9 +3936,66 @@ public final class KbdOsdEntry {
                         if (profile == BluetoothProfile.A2DP) mA2dpProxy = null;
                     }
                 }, BluetoothProfile.A2DP);
+                startEventPushLoop();
             } catch (Throwable t) {
                 Log.w(TAG, "BtLowLatencyBridge start warning", t);
             }
+        }
+
+        /**
+         * Real-time zero-polling HTTP long-poll event receiver (GET /bt/events?seq=N).
+         * Wakes up in <2ms on track sample-rate changes or Game ULL switches — even when
+         * the screen is OFF or locked!
+         */
+        private void startEventPushLoop() {
+            if (mEventLoopStarted) return;
+            mEventLoopStarted = true;
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    long seq = 0L;
+                    while (true) {
+                        HttpURLConnection conn = null;
+                        try {
+                            URL url = new URL("http://127.0.0.1:47621/bt/events?seq=" + seq);
+                            conn = (HttpURLConnection) url.openConnection();
+                            conn.setRequestMethod("GET");
+                            conn.setConnectTimeout(1500);
+                            conn.setReadTimeout(28000);
+                            int code = conn.getResponseCode();
+                            if (code == 200) {
+                                InputStream is = conn.getInputStream();
+                                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                                byte[] buf = new byte[1024];
+                                int n;
+                                while ((n = is.read(buf)) > 0) baos.write(buf, 0, n);
+                                is.close();
+                                JSONObject ev = new JSONObject(new String(baos.toByteArray(), StandardCharsets.UTF_8));
+                                if (ev.optBoolean("ok", false)) {
+                                    long newSeq = ev.optLong("seq", seq);
+                                    boolean changed = (newSeq != seq);
+                                    seq = newSeq;
+                                    String tier = ev.optString("desiredBtLlTier", "hq");
+                                    syncDesiredLowLatency(tier);
+                                    int sr = ev.optInt("desiredBtMusicSr", 0);
+                                    int bits = ev.optInt("desiredBtMusicBits", 24);
+                                    if (sr > 0) {
+                                        syncDesiredMusicSampleRate(sr, bits, changed);
+                                    }
+                                }
+                            } else {
+                                Thread.sleep(1500L);
+                            }
+                        } catch (Throwable ignored) {
+                            try { Thread.sleep(1500L); } catch (InterruptedException ie) { break; }
+                        } finally {
+                            if (conn != null) conn.disconnect();
+                        }
+                    }
+                }
+            }, "MuyuBtEventPush");
+            t.setDaemon(true);
+            t.start();
         }
 
         void syncDesiredLowLatency(final String tier) {
@@ -3954,18 +4013,39 @@ public final class KbdOsdEntry {
         }
 
         void syncDesiredMusicSampleRate(final int srHz, final int bits) {
+            syncDesiredMusicSampleRate(srHz, bits, false);
+        }
+
+        void syncDesiredMusicSampleRate(final int srHz, final int bits, final boolean forceVerify) {
             if ("ull".equals(mLastAppliedTier) || "ll".equals(mLastAppliedTier)) return;
             // Hold current BT sample rate seamlessly across pauses / gaps between songs!
             if (srHz <= 0) return;
             long now = SystemClock.uptimeMillis();
-            if (srHz == mLastAppliedMusicSr) return;
-            if ((now - mLastMusicSwitchMs) < 2500L) return;
+            if (!forceVerify && srHz == mLastAppliedMusicSr) return;
+            long elapsed = now - mLastMusicSwitchMs;
+            if (elapsed < 650L) {
+                // Never silently drop a rapid track switch — retry automatically right after cooldown!
+                long delay = Math.max(80L, 670L - elapsed);
+                if (mDeferredMusicRetry != null) sMain.removeCallbacks(mDeferredMusicRetry);
+                mDeferredMusicRetry = new Runnable() {
+                    @Override public void run() {
+                        mDeferredMusicRetry = null;
+                        syncDesiredMusicSampleRate(srHz, bits, true);
+                    }
+                };
+                sMain.postDelayed(mDeferredMusicRetry, delay);
+                return;
+            }
+            if (mDeferredMusicRetry != null) {
+                sMain.removeCallbacks(mDeferredMusicRetry);
+                mDeferredMusicRetry = null;
+            }
             mLastAppliedMusicSr = srHz;
             mLastMusicSwitchMs = now;
-            applyMusicSampleRateOnWorker(srHz, bits);
+            applyMusicSampleRateOnWorker(srHz, bits, forceVerify);
         }
 
-        private void applyMusicSampleRateOnWorker(final int targetSrHz, final int targetBits) {
+        private void applyMusicSampleRateOnWorker(final int targetSrHz, final int targetBits, final boolean forceVerify) {
             sMixerIo.execute(new Runnable() {
                 @Override
                 public void run() {
@@ -3998,8 +4078,8 @@ public final class KbdOsdEntry {
                                 mLastMusicSwitchKey = reqKey;
                                 continue;
                             }
-                            // Already requested this exact device+codec+rate? Avoid retry loops if sink clamped it!
-                            if (reqKey.equals(mLastMusicSwitchKey)) {
+                            // Already requested this exact device+codec+rate without a new event? Avoid retry loops!
+                            if (!forceVerify && reqKey.equals(mLastMusicSwitchKey)) {
                                 continue;
                             }
 
@@ -4030,22 +4110,22 @@ public final class KbdOsdEntry {
                             Object newCfg = cfgCtor.newInstance(typeObj, 1_000_000, resolvedSrMask, bpsMask, 2,
                                     spec1, 0L, spec3, 0L);
 
-                            // Smooth micro-fade around genuine AVDTP rate transition so there is no harsh cut/pop!
+                            // Ultra-fast smooth micro-fade around genuine AVDTP rate transition!
                             mLastMusicSwitchKey = reqKey;
                             boolean fadedDown = false;
                             try {
-                                routerHttpRequest("POST", "/bt/smooth-transition", "{\"phase\":\"down\",\"ms\":90}");
+                                routerHttpRequest("POST", "/bt/smooth-transition", "{\"phase\":\"down\",\"ms\":55}");
                                 fadedDown = true;
-                                Thread.sleep(95L);
+                                Thread.sleep(60L);
                                 a2dp.getClass().getMethod("setCodecConfigPreference", BluetoothDevice.class, cfgClass)
                                         .invoke(a2dp, dev, newCfg);
-                                Log.i(TAG, "BtLowLatencyBridge Smooth Adaptive Rate -> ct=" + ct
+                                Log.i(TAG, "BtLowLatencyBridge Instant Adaptive Rate -> ct=" + ct
                                         + " srMask=0x" + Integer.toHexString(resolvedSrMask)
                                         + " (target=" + targetSrHz + "Hz)");
-                                Thread.sleep(230L);
+                                Thread.sleep(160L);
                             } finally {
                                 if (fadedDown) {
-                                    routerHttpRequest("POST", "/bt/smooth-transition", "{\"phase\":\"up\",\"ms\":180}");
+                                    routerHttpRequest("POST", "/bt/smooth-transition", "{\"phase\":\"up\",\"ms\":130}");
                                 }
                             }
                         }

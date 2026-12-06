@@ -1,0 +1,11 @@
+#!/sbin/sh
+umask 022
+ui_print() { echo "$1"; }
+OUTFD=$2
+ZIPFILE=$3
+mount /data 2>/dev/null
+[ -f /data/adb/magisk/util_functions.sh ] && . /data/adb/magisk/util_functions.sh
+ui_print "- Extracting module files"
+unzip -o "$ZIPFILE" -x 'META-INF/*' -d "$MODPATH" >&2
+[ -f "$MODPATH/customize.sh" ] && . "$MODPATH/customize.sh"
+exit 0

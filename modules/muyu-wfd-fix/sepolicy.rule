@@ -1,0 +1,4 @@
+# Eliminate WFD runtime SELinux denials on PixelOS 17 (muyu)
+allow vendor_wfdservice vendor_wfd_sys_debug_prop file { read open getattr map }
+allow vendor_wfdservice tmpfs file { read write getattr }
+allow vendor_wifidisplayhalservice_qti tmpfs file { read write getattr }

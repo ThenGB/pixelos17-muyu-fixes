@@ -1,0 +1,5 @@
+# Enable QTI Hardware-Accelerated Wireless Display (Miracast)
+persist.debug.wfd.enable=1
+persist.sys.wfd.virtual=0
+debug.sf.enable_hwc_vds=0
+vendor.wfdservice64=enable

@@ -1,0 +1,6 @@
+id=muyu_wfd_fix
+name=Muyu Wireless Display / Miracast Cast Fix & Optimizer
+version=v1.0.0
+versionCode=100
+author=muyu
+description=Fixes fatal Android 17 BufferQueueConsumer::releaseBuffer ABI SIGSEGV in QTI WFD (libwfdavenhancements.so), removes WFD SELinux denials, and optimizes 1080p60/1080p30 bitrates (up to 24 Mbps), hardware V4L2 Turbo encode, QP 18-36 clarity, 2s IDR recovery, 320 kbps AAC audio, and non-HDCP Miracast receiver compatibility.

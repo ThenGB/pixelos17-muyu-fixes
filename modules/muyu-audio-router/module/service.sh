@@ -25,6 +25,7 @@ pm grant com.muyu.audiorouter android.permission.BLUETOOTH_CONNECT 2>/dev/null |
 pm grant com.muyu.audiorouter android.permission.POST_NOTIFICATIONS 2>/dev/null || true
 
 # Launch persistent privileged Audio Router daemon
+# (AudioTelemetryService is launched on-demand by MuyuAudioRouterd ONLY while audio is playing — zero idle notification!)
 (
   while true; do
     echo "Starting MuyuAudioRouterd..."
@@ -36,14 +37,3 @@ pm grant com.muyu.audiorouter android.permission.POST_NOTIFICATIONS 2>/dev/null 
   done
 ) >/dev/null 2>&1 &
 echo "Launched MuyuAudioRouterd supervisor."
-
-# Start Status Bar Live Sample Rate & Bit-Perfect telemetry service once User 0 unlocks
-(
-  WAIT_UNLOCK=0
-  while [ "$(getprop sys.user.0.ce_available)" != "true" ] && [ ! -d /sdcard/Android ] && [ "$WAIT_UNLOCK" -lt 600 ]; do
-    sleep 2
-    WAIT_UNLOCK=$((WAIT_UNLOCK + 2))
-  done
-  sleep 3
-  am start-foreground-service -n com.muyu.audiorouter/.AudioTelemetryService >/dev/null 2>&1 || true
-) >/dev/null 2>&1 &

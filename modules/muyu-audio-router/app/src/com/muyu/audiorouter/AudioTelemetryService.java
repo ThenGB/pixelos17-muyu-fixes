@@ -27,22 +27,20 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 /**
- * Background audio telemetry & status-bar sample rate + codec + Bit-Perfect indicator service.
- * Uses a silent IMPORTANCE_DEFAULT channel (no sound, no vibration) so Android 15-17
- * renders the live sample-rate icon right in the status bar while audio is playing,
- * plus rich codec + Bit-Perfect ON/OFF details in the notification shade.
+ * Playing-only live status-bar sample rate, codec & Bit-Perfect notification service.
+ * Launched exclusively by MuyuAudioRouterd when audio is actively playing, and stops
+ * itself cleanly (zero lingering idle notification) as soon as playback stops.
  */
 public final class AudioTelemetryService extends Service {
     private static final String DAEMON_URL = "http://127.0.0.1:47621/mixer";
-    private static final String CH_IDLE = "muyu_audio_idle";
     private static final String CH_LIVE = "muyu_audio_live_rate_v2";
-    private static final int NOTIF_ID_FG = 4701;
     private static final int NOTIF_ID_LIVE = 4702;
 
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private NotificationManager mNm;
     private volatile boolean mRunning = false;
     private String mLastLiveSig = "";
+    private int mIdleTicks = 0;
 
     private final Runnable mPollTask = new Runnable() {
         @Override
@@ -54,7 +52,7 @@ public final class AudioTelemetryService extends Service {
                     pollOnce();
                 }
             }).start();
-            mHandler.postDelayed(this, 1800);
+            mHandler.postDelayed(this, 1400);
         }
     };
 
@@ -62,30 +60,63 @@ public final class AudioTelemetryService extends Service {
     public void onCreate() {
         super.onCreate();
         mNm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        ensureChannels();
-        startForeground(NOTIF_ID_FG, buildIdleNotification());
+        ensureChannel();
         mRunning = true;
-        mHandler.post(mPollTask);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && "STOP".equals(intent.getAction())) {
-            mRunning = false;
-            mHandler.removeCallbacks(mPollTask);
-            if (mNm != null) mNm.cancel(NOTIF_ID_LIVE);
-            stopForeground(true);
-            stopSelf();
+            stopAndDismiss();
             return START_NOT_STICKY;
         }
-        return START_STICKY;
+        mIdleTicks = 0;
+        int sr = intent != null ? intent.getIntExtra("sr", 48000) : 48000;
+        int trackSr = intent != null ? intent.getIntExtra("trackSr", 0) : 0;
+        int bits = intent != null ? intent.getIntExtra("bits", 24) : 24;
+        String srcLabel = intent != null ? intent.getStringExtra("srcLabel") : "";
+        String dev = intent != null ? intent.getStringExtra("dev") : "Audio Output";
+        String codec = intent != null ? intent.getStringExtra("codec") : "PCM";
+        String pipeline = intent != null ? intent.getStringExtra("pipeline") : "Audio";
+        boolean bpAct = intent != null && intent.getBooleanExtra("bpAct", false);
+        String bpStatus = intent != null ? intent.getStringExtra("bpStatus") : (bpAct ? "ON" : "OFF");
+        int latMs = intent != null ? intent.getIntExtra("latMs", 0) : 0;
+        boolean gameMode = intent != null && intent.getBooleanExtra("gameMode", false);
+
+        if (dev == null || dev.isEmpty()) dev = "Audio Output";
+        if (codec == null || codec.isEmpty()) codec = "PCM";
+        if (pipeline == null || pipeline.isEmpty()) pipeline = "Audio";
+        if (bpStatus == null || bpStatus.isEmpty()) bpStatus = bpAct ? "ON" : "OFF";
+
+        Notification initial = buildLiveNotification(sr, trackSr, srcLabel, bits, dev, codec,
+                pipeline, bpAct, bpStatus, latMs, gameMode);
+        startForeground(NOTIF_ID_LIVE, initial);
+        mLastLiveSig = sr + "|" + trackSr + "|" + (srcLabel != null ? srcLabel : "") + "|" + bits
+                + "|" + dev + "|" + codec + "|" + bpStatus + "|" + latMs + "|" + gameMode;
+
+        mHandler.removeCallbacks(mPollTask);
+        mHandler.postDelayed(mPollTask, 700);
+        return START_NOT_STICKY;
+    }
+
+    private void stopAndDismiss() {
+        mRunning = false;
+        mHandler.removeCallbacks(mPollTask);
+        mLastLiveSig = "";
+        try { stopForeground(true); } catch (Throwable ignored) {}
+        if (mNm != null) {
+            try { mNm.cancel(NOTIF_ID_LIVE); } catch (Throwable ignored) {}
+        }
+        stopSelf();
     }
 
     @Override
     public void onDestroy() {
         mRunning = false;
         mHandler.removeCallbacks(mPollTask);
-        if (mNm != null) mNm.cancel(NOTIF_ID_LIVE);
+        if (mNm != null) {
+            try { mNm.cancel(NOTIF_ID_LIVE); } catch (Throwable ignored) {}
+        }
         super.onDestroy();
     }
 
@@ -94,42 +125,20 @@ public final class AudioTelemetryService extends Service {
         return null;
     }
 
-    private void ensureChannels() {
+    private void ensureChannel() {
         if (mNm == null) return;
-        // Remove legacy LOW-importance channel that hid status bar icons on Android 17
+        // Remove obsolete idle / legacy channels so shade stays 100% clean when idle
+        try { mNm.deleteNotificationChannel("muyu_audio_idle"); } catch (Throwable ignored) {}
         try { mNm.deleteNotificationChannel("muyu_audio_live_rate"); } catch (Throwable ignored) {}
 
-        NotificationChannel idle = new NotificationChannel(
-                CH_IDLE, "Audio Telemetry Background", NotificationManager.IMPORTANCE_MIN);
-        idle.setDescription("Silent background monitor for live audio telemetry");
-        idle.setShowBadge(false);
-        idle.setSound(null, null);
-        idle.enableVibration(false);
-        mNm.createNotificationChannel(idle);
-
-        // IMPORTANCE_DEFAULT + silent (no sound, no vibration) = REAL status bar icon on Android 15-17!
         NotificationChannel live = new NotificationChannel(
                 CH_LIVE, "Live Sample Rate, Codec & Bit-Perfect", NotificationManager.IMPORTANCE_DEFAULT);
-        live.setDescription("Shows live sample rate icon, active codec & Bit-Perfect ON/OFF in status bar");
+        live.setDescription("Shows live sample rate icon, active codec & Bit-Perfect status only while playing");
         live.setShowBadge(false);
         live.setSound(null, null);
         live.enableVibration(false);
         live.enableLights(false);
         mNm.createNotificationChannel(live);
-    }
-
-    private Notification buildIdleNotification() {
-        PendingIntent pi = PendingIntent.getActivity(this, 0,
-                new Intent(this, MainActivity.class),
-                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        return new Notification.Builder(this, CH_IDLE)
-                .setSmallIcon(Icon.createWithBitmap(renderBadgeBitmap("Hz", false)))
-                .setContentTitle("Audio Router Monitor")
-                .setContentText("Waiting for active audio playback...")
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .setContentIntent(pi)
-                .build();
     }
 
     private void pollOnce() {
@@ -151,28 +160,24 @@ public final class AudioTelemetryService extends Service {
             if (tel == null) return;
 
             boolean enabled = tel.optBoolean("statusBarRateNotif", true);
+            boolean playing = tel.optBoolean("isPlaying", false);
             if (!enabled) {
                 mHandler.post(new Runnable() {
-                    @Override public void run() {
-                        if (mNm != null) mNm.cancel(NOTIF_ID_LIVE);
-                        mLastLiveSig = "";
-                    }
+                    @Override public void run() { stopAndDismiss(); }
                 });
                 return;
             }
-
-            boolean playing = tel.optBoolean("isPlaying", false);
             if (!playing) {
-                if (!mLastLiveSig.isEmpty()) {
-                    mLastLiveSig = "";
+                mIdleTicks++;
+                // ~2.8s grace period so quick song changes don't flicker, then disappear completely!
+                if (mIdleTicks >= 2) {
                     mHandler.post(new Runnable() {
-                        @Override public void run() {
-                            if (mNm != null) mNm.cancel(NOTIF_ID_LIVE);
-                        }
+                        @Override public void run() { stopAndDismiss(); }
                     });
                 }
                 return;
             }
+            mIdleTicks = 0;
 
             final int sr = tel.optInt("sampleRateHz", 48000);
             final int trackSr = tel.optInt("trackSampleRateHz", 0);
@@ -186,14 +191,17 @@ public final class AudioTelemetryService extends Service {
             final int latMs = tel.optInt("latencyMs", 0);
             final boolean gameMode = tel.optBoolean("gameModeEngaged", false);
 
-            final String sig = sr + "|" + trackSr + "|" + srcLabel + "|" + bits + "|" + dev + "|" + codec + "|" + bpStatus + "|" + latMs + "|" + gameMode;
+            final String sig = sr + "|" + trackSr + "|" + srcLabel + "|" + bits + "|" + dev
+                    + "|" + codec + "|" + bpStatus + "|" + latMs + "|" + gameMode;
             if (sig.equals(mLastLiveSig)) return;
             mLastLiveSig = sig;
 
             mHandler.post(new Runnable() {
                 @Override
                 public void run() {
-                    postLiveSampleRateNotification(sr, trackSr, srcLabel, bits, dev, codec, pipeline, bpAct, bpStatus, latMs, gameMode);
+                    if (!mRunning || mNm == null) return;
+                    mNm.notify(NOTIF_ID_LIVE, buildLiveNotification(sr, trackSr, srcLabel, bits,
+                            dev, codec, pipeline, bpAct, bpStatus, latMs, gameMode));
                 }
             });
         } catch (Throwable ignored) {
@@ -202,10 +210,9 @@ public final class AudioTelemetryService extends Service {
         }
     }
 
-    private void postLiveSampleRateNotification(int sr, int trackSr, String srcLabel, int bits, String dev, String codec,
-                                                String pipeline, boolean bpAct, String bpStatus,
-                                                int latMs, boolean gameMode) {
-        if (mNm == null) return;
+    private Notification buildLiveNotification(int sr, int trackSr, String srcLabel, int bits, String dev,
+                                               String codec, String pipeline, boolean bpAct, String bpStatus,
+                                               int latMs, boolean gameMode) {
         String badgeText;
         if (sr == 44100) badgeText = "44.1";
         else if (sr == 88200) badgeText = "88.2";
@@ -218,9 +225,10 @@ public final class AudioTelemetryService extends Service {
         String srcPart = (srcLabel != null && !srcLabel.isEmpty()) ? (" • " + srcLabel) : "";
         String title = srFull + " • " + bits + "-bit • " + codec + srcPart;
         String chainPart = (trackSr > 0 && trackSr != sr)
-                ? ("Source " + ((trackSr % 1000 == 0) ? (trackSr / 1000) + "k" : String.format(Locale.US, "%.1fk", trackSr / 1000.0)) + " → " + srFull + " • ")
+                ? ("Source " + ((trackSr % 1000 == 0) ? (trackSr / 1000) + "k"
+                : String.format(Locale.US, "%.1fk", trackSr / 1000.0)) + " → " + srFull + " • ")
                 : "";
-        String text = dev + " • " + chainPart + "Bit-Perfect: " + bpStatus
+        String text = dev + " • " + chainPart + bpStatus
                 + " • " + pipeline
                 + (latMs > 0 ? (" • ~" + latMs + "ms") : "")
                 + (gameMode ? " • Game LL" : "");
@@ -229,7 +237,7 @@ public final class AudioTelemetryService extends Service {
                 new Intent(this, MainActivity.class),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
 
-        Notification n = new Notification.Builder(this, CH_LIVE)
+        return new Notification.Builder(this, CH_LIVE)
                 .setSmallIcon(Icon.createWithBitmap(renderBadgeBitmap(badgeText, bpAct)))
                 .setContentTitle(title)
                 .setContentText(text)
@@ -239,7 +247,6 @@ public final class AudioTelemetryService extends Service {
                 .setShowWhen(false)
                 .setContentIntent(pi)
                 .build();
-        mNm.notify(NOTIF_ID_LIVE, n);
     }
 
     private static Bitmap renderBadgeBitmap(String text, boolean bitPerfect) {

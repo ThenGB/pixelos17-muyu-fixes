@@ -3002,8 +3002,8 @@ public final class KbdOsdEntry {
                     | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
 
             DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
-            int edgeW = dp(ctx, 28);
-            int edgeH = dp(ctx, 64);
+            int edgeW = dp(ctx, 24);
+            int edgeH = dp(ctx, 56);
 
             mEdgeLp = new WindowManager.LayoutParams(
                     edgeW,
@@ -3143,7 +3143,7 @@ public final class KbdOsdEntry {
                     | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
 
             mPanelLp = new WindowManager.LayoutParams(
-                    dp(ctx, 316),
+                    dp(ctx, 278),
                     WindowManager.LayoutParams.WRAP_CONTENT,
                     2020 /* TYPE_VOLUME_OVERLAY */,
                     panelFlags,
@@ -3173,8 +3173,8 @@ public final class KbdOsdEntry {
             DisplayMetrics dm = mCtx.getResources().getDisplayMetrics();
             int scrW = Math.max(320, dm.widthPixels);
             int scrH = Math.max(320, dm.heightPixels);
-            int tabW = dp(mCtx, 28);
-            int tabH = mLastPlaying ? dp(mCtx, 74) : dp(mCtx, 58);
+            int tabW = dp(mCtx, 24);
+            int tabH = mLastPlaying ? dp(mCtx, 68) : dp(mCtx, 54);
             int newX = mDockedLeft ? 0 : Math.max(0, scrW - tabW);
             int newY = clampEdgeY(Math.round(scrH * mEdgeYFrac), scrH, tabH);
             boolean changed = (mEdgeLp.width != tabW || mEdgeLp.height != tabH
@@ -3355,15 +3355,15 @@ public final class KbdOsdEntry {
             DisplayMetrics dm = mCtx.getResources().getDisplayMetrics();
             int scrW = Math.max(320, dm.widthPixels);
             int scrH = Math.max(320, dm.heightPixels);
-            int panelW = Math.min(dp(mCtx, 316), scrW - dp(mCtx, 24));
-            int maxH = Math.max(dp(mCtx, 260), scrH - dp(mCtx, 92));
+            int panelW = Math.min(dp(mCtx, 278), scrW - dp(mCtx, 24));
+            int maxH = Math.max(dp(mCtx, 220), scrH - dp(mCtx, 92));
 
             mPanelRoot.measure(
                     View.MeasureSpec.makeMeasureSpec(panelW, View.MeasureSpec.EXACTLY),
                     View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST));
-            int measuredH = Math.min(maxH, Math.max(dp(mCtx, 200), mPanelRoot.getMeasuredHeight()));
+            int measuredH = Math.min(maxH, Math.max(dp(mCtx, 170), mPanelRoot.getMeasuredHeight()));
 
-            int edgeH = mEdgeLp.height > 0 ? mEdgeLp.height : dp(mCtx, 64);
+            int edgeH = mEdgeLp.height > 0 ? mEdgeLp.height : dp(mCtx, 56);
             int edgeCenterY = mEdgeLp.y + (edgeH / 2);
             int desiredY = edgeCenterY - (measuredH / 2);
             int minY = dp(mCtx, 40);
@@ -3472,21 +3472,21 @@ public final class KbdOsdEntry {
             int accent900 = sysColor(res, "system_accent1_900", 0xFF062E6F);
             int neutral50 = sysColor(res, "system_neutral1_50", 0xFFF8F9FA);
             int neutral800 = sysColor(res, "system_neutral1_800", 0xFF1E222B);
-            int neutral900 = sysColor(res, "system_neutral1_900", 0xFF11141B);
+            int neutral900 = sysColor(res, "system_neutral1_900", 0xFF12151C);
             int n2_200 = sysColor(res, "system_neutral2_200", 0xFFB8C0CE);
             int n2_600 = sysColor(res, "system_neutral2_600", 0xFF5A6370);
 
-            int cSurf = dark ? withAlpha(neutral900, 246) : withAlpha(neutral50, 250);
-            int cCard = dark ? withAlpha(neutral800, 236) : 0xFFEFF4FB;
-            int cCardSub = dark ? 0xFF252A36 : 0xFFE4ECF7;
+            int cSurf = dark ? withAlpha(neutral900, 244) : withAlpha(neutral50, 248);
+            int cCard = dark ? withAlpha(neutral800, 215) : 0xFFEFF4FB;
+            int cPillOff = dark ? 0xFF252A36 : 0xFFE3EBF6;
             int cAcc = dark ? accent200 : accent600;
             int cOnAcc = dark ? accent900 : Color.WHITE;
             int cTxt = dark ? neutral50 : neutral900;
             int cSub = dark ? n2_200 : n2_600;
             int cEmerald = dark ? 0xFF34D399 : 0xFF0F8A5F;
-            int cEmeraldBg = dark ? 0xFF113528 : 0xFFD5F5E8;
+            int cEmeraldBg = dark ? 0xFF103326 : 0xFFD4F5E7;
             int cSky = dark ? 0xFF38BDF8 : 0xFF0284C7;
-            int cSkyBg = dark ? 0xFF0F2D40 : 0xFFD9F0FF;
+            int cSkyBg = dark ? 0xFF0E2B3D : 0xFFD8EFFD;
 
             JSONObject tel = json != null ? json.optJSONObject("telemetry") : null;
             boolean isPlaying = tel != null && tel.optBoolean("isPlaying", false);
@@ -3501,21 +3501,19 @@ public final class KbdOsdEntry {
             final boolean autoBp = tel == null || tel.optBoolean("autoBitPerfect", true);
             boolean bpAct = tel != null && tel.optBoolean("bitPerfectActive", false);
             String bpStat = tel != null ? tel.optString("bitPerfectStatus", bpAct ? "ON" : "OFF") : "OFF";
-            String bpReason = tel != null ? tel.optString("bitPerfectReason", "Connecting...") : "Connecting...";
             int latMs = tel != null ? tel.optInt("latencyMs", 0) : 0;
             final String llMode = tel != null ? tel.optString("lowLatencyMode", "auto_game") : "auto_game";
             boolean gameLl = tel != null && tel.optBoolean("gameModeEngaged", false);
-            String activeGame = tel != null ? tel.optString("activeGamePkg", "") : "";
             final boolean mafOn = json != null && json.optBoolean("multiAudioFocus", false);
 
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(cSurf);
-            bg.setCornerRadius(dp(mCtx, 24));
-            bg.setStroke(dp(mCtx, 1.2f), bpAct ? withAlpha(cEmerald, 140) : (gameLl ? withAlpha(cSky, 140) : withAlpha(cAcc, 95)));
+            bg.setCornerRadius(dp(mCtx, 22));
+            bg.setStroke(dp(mCtx, 1f), bpAct ? withAlpha(cEmerald, 130) : (gameLl ? withAlpha(cSky, 130) : withAlpha(cAcc, 78)));
             mPanelRoot.setBackground(bg);
-            mPanelRoot.setPadding(dp(mCtx, 14), dp(mCtx, 12), dp(mCtx, 14), dp(mCtx, 14));
+            mPanelRoot.setPadding(dp(mCtx, 12), dp(mCtx, 10), dp(mCtx, 12), dp(mCtx, 12));
 
-            // Header: Status dot + Title + Flip Side (⇄) + Hide + Directional Collapse
+            // 1. Ultra-clean icon-driven Header: dot + "Audio" + [⇄] [✕] [◂/▸]
             LinearLayout hdr = new LinearLayout(mCtx);
             hdr.setOrientation(LinearLayout.HORIZONTAL);
             hdr.setGravity(Gravity.CENTER_VERTICAL);
@@ -3525,18 +3523,18 @@ public final class KbdOsdEntry {
             hdBg.setShape(GradientDrawable.OVAL);
             hdBg.setColor(bpAct ? cEmerald : (gameLl ? cSky : (isPlaying ? cAcc : cSub)));
             hdrDot.setBackground(hdBg);
-            LinearLayout.LayoutParams hdLp = new LinearLayout.LayoutParams(dp(mCtx, 8), dp(mCtx, 8));
+            LinearLayout.LayoutParams hdLp = new LinearLayout.LayoutParams(dp(mCtx, 7), dp(mCtx, 7));
             hdLp.rightMargin = dp(mCtx, 7);
             hdr.addView(hdrDot, hdLp);
 
             TextView tvTitle = new TextView(mCtx);
-            tvTitle.setText("Audio Router");
-            tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+            tvTitle.setText("Audio");
+            tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
             tvTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
             tvTitle.setTextColor(cTxt);
             hdr.addView(tvTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            TextView btnFlip = makeSmallPill(mDockedLeft ? "Right ▸" : "◂ Left", cCard, cSub);
+            TextView btnFlip = makeIconBtn("⇄", cCard, cSub);
             btnFlip.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
@@ -3545,9 +3543,8 @@ public final class KbdOsdEntry {
             });
             hdr.addView(btnFlip);
 
-            TextView btnHide = makeSmallPill("Hide", cCard, cSub);
-            LinearLayout.LayoutParams hideLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            TextView btnHide = makeIconBtn("✕", cCard, cSub);
+            LinearLayout.LayoutParams hideLp = new LinearLayout.LayoutParams(dp(mCtx, 26), dp(mCtx, 26));
             hideLp.leftMargin = dp(mCtx, 5);
             btnHide.setLayoutParams(hideLp);
             btnHide.setOnClickListener(new View.OnClickListener() {
@@ -3568,9 +3565,8 @@ public final class KbdOsdEntry {
             });
             hdr.addView(btnHide);
 
-            TextView btnCollapse = makeSmallPill(mDockedLeft ? "◂" : "▸", cAcc, cOnAcc);
-            LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            TextView btnCollapse = makeIconBtn(mDockedLeft ? "◂" : "▸", cAcc, cOnAcc);
+            LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(dp(mCtx, 26), dp(mCtx, 26));
             colLp.leftMargin = dp(mCtx, 5);
             btnCollapse.setLayoutParams(colLp);
             btnCollapse.setOnClickListener(new View.OnClickListener() {
@@ -3584,7 +3580,7 @@ public final class KbdOsdEntry {
 
             String srStr = formatKhzLabel(sr);
 
-            // Card 1: Hero Signal Chain (Active Device + Adaptive Bit-Perfect Rate Chain)
+            // 2. Hero Audio Card: Device + Status Pill + Big Rate + Compact Signal Chain
             LinearLayout infoCard = makeSidebarCard(cCard);
             LinearLayout topLine = new LinearLayout(mCtx);
             topLine.setOrientation(LinearLayout.HORIZONTAL);
@@ -3592,7 +3588,7 @@ public final class KbdOsdEntry {
 
             TextView tvDev = new TextView(mCtx);
             tvDev.setText(devName);
-            tvDev.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            tvDev.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
             tvDev.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
             tvDev.setTextColor(cTxt);
             tvDev.setSingleLine(true);
@@ -3600,71 +3596,75 @@ public final class KbdOsdEntry {
             topLine.addView(tvDev, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             TextView bpBadge = makeSmallPill(
-                    gameLl ? "GAME ULL" : ("BP: " + bpStat),
-                    bpAct ? cEmeraldBg : (gameLl ? cSkyBg : cCardSub),
+                    gameLl ? "GAME ULL" : bpStat,
+                    bpAct ? cEmeraldBg : (gameLl ? cSkyBg : cPillOff),
                     bpAct ? cEmerald : (gameLl ? cSky : cSub));
+            bpBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.8f);
+            bpBadge.setPadding(dp(mCtx, 8), dp(mCtx, 3), dp(mCtx, 8), dp(mCtx, 3));
             topLine.addView(bpBadge);
             infoCard.addView(topLine);
 
+            LinearLayout rateRow = new LinearLayout(mCtx);
+            rateRow.setOrientation(LinearLayout.HORIZONTAL);
+            rateRow.setGravity(Gravity.CENTER_VERTICAL);
+            rateRow.setPadding(0, dp(mCtx, 5), 0, 0);
+
             TextView tvFormat = new TextView(mCtx);
-            tvFormat.setText(srStr + "  •  " + bits + "-bit  •  " + codec);
-            tvFormat.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+            tvFormat.setText(srStr + " · " + bits + "-bit");
+            tvFormat.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
             tvFormat.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
             tvFormat.setTextColor(bpAct ? cEmerald : (gameLl ? cSky : cAcc));
-            tvFormat.setPadding(0, dp(mCtx, 5), 0, dp(mCtx, 3));
-            infoCard.addView(tvFormat);
+            rateRow.addView(tvFormat, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            // Adaptive Source -> Output Chain pill when playing!
+            TextView tvSubCodec = new TextView(mCtx);
+            String meta = codec + (latMs > 0 ? (" · " + latMs + "ms") : "");
+            tvSubCodec.setText(meta);
+            tvSubCodec.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            tvSubCodec.setTextColor(cSub);
+            tvSubCodec.setSingleLine(true);
+            rateRow.addView(tvSubCodec);
+            infoCard.addView(rateRow);
+
+            // Compact Source -> Output bar ONLY while playing (clean, zero fluff!)
             if (isPlaying && trackSr > 0) {
                 boolean rateMatched = (trackSr == sr);
                 TextView tvChain = new TextView(mCtx);
-                String srcName = srcLabel.isEmpty() ? "Source" : srcLabel;
-                tvChain.setText("♫ " + srcName + " (" + formatKhzLabel(trackSr) + "/" + trackBits + "b)  →  "
-                        + srStr + "/" + bits + "b" + (rateMatched ? "  1:1 ✓" : ""));
-                tvChain.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+                String srcName = srcLabel.isEmpty() ? "Track" : srcLabel;
+                tvChain.setText("♫ " + srcName + "  " + formatKhzLabel(trackSr) + "/" + trackBits + "b  →  "
+                        + srStr + "/" + bits + "b" + (rateMatched ? "  ✓" : ""));
+                tvChain.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f);
                 tvChain.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
                 tvChain.setTextColor(rateMatched ? cEmerald : cSub);
                 tvChain.setSingleLine(true);
                 tvChain.setEllipsize(TextUtils.TruncateAt.END);
                 tvChain.setPadding(dp(mCtx, 8), dp(mCtx, 4), dp(mCtx, 8), dp(mCtx, 4));
                 GradientDrawable chBg = new GradientDrawable();
-                chBg.setColor(rateMatched ? cEmeraldBg : cCardSub);
-                chBg.setCornerRadius(dp(mCtx, 9));
+                chBg.setColor(rateMatched ? cEmeraldBg : cPillOff);
+                chBg.setCornerRadius(dp(mCtx, 8));
                 tvChain.setBackground(chBg);
                 LinearLayout.LayoutParams chLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                chLp.bottomMargin = dp(mCtx, 4);
+                chLp.topMargin = dp(mCtx, 6);
                 infoCard.addView(tvChain, chLp);
+            } else {
+                TextView tvIdle = new TextView(mCtx);
+                tvIdle.setText(isPlaying ? pipe : (autoBp ? "Idle · Auto Bit-Perfect ready" : "Idle · Auto Bit-Perfect off"));
+                tvIdle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+                tvIdle.setTextColor(cSub);
+                tvIdle.setPadding(0, dp(mCtx, 3), 0, 0);
+                infoCard.addView(tvIdle);
             }
-
-            TextView tvPipe = new TextView(mCtx);
-            String latText = latMs > 0 ? (" • ~" + latMs + " ms") : "";
-            tvPipe.setText(pipe + latText + "\n" + bpReason);
-            tvPipe.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f);
-            tvPipe.setTextColor(cSub);
-            infoCard.addView(tvPipe);
             mPanelRoot.addView(infoCard);
 
-            // Card 2: Quick Adaptive Controls (Auto Bit-Perfect + Game ULL + Multi-Audio)
-            LinearLayout ctrlCard = makeSidebarCard(cCard);
-            TextView tvCtrlHdr = new TextView(mCtx);
-            String gameSub = gameLl && !activeGame.isEmpty() ? (" • Game: " + shortPkgName(activeGame)) : "";
-            tvCtrlHdr.setText("Quick Engine Controls" + gameSub);
-            tvCtrlHdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-            tvCtrlHdr.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-            tvCtrlHdr.setTextColor(gameLl ? cSky : cSub);
-            ctrlCard.addView(tvCtrlHdr);
+            // 3. Single-Row 3-Pill Quick Controls: [Auto BP] [Game ULL] [Multi]
+            LinearLayout ctrlRow = new LinearLayout(mCtx);
+            ctrlRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            crLp.topMargin = dp(mCtx, 8);
+            ctrlRow.setLayoutParams(crLp);
 
-            LinearLayout chips1 = new LinearLayout(mCtx);
-            chips1.setOrientation(LinearLayout.HORIZONTAL);
-            chips1.setPadding(0, dp(mCtx, 7), 0, 0);
-
-            TextView btnAutoBp = makeSmallPill(
-                    autoBp ? "Auto Bit-Perfect: ON" : "Auto Bit-Perfect: OFF",
-                    autoBp ? cEmeraldBg : cCardSub,
-                    autoBp ? cEmerald : cSub);
-            btnAutoBp.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            btnAutoBp.setGravity(Gravity.CENTER);
+            TextView btnAutoBp = makeToggleChip("Auto BP", autoBp, cEmeraldBg, cEmerald, cPillOff, cSub);
             btnAutoBp.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
@@ -3680,20 +3680,13 @@ public final class KbdOsdEntry {
                     });
                 }
             });
-            chips1.addView(btnAutoBp);
-            ctrlCard.addView(chips1);
-
-            LinearLayout chips2 = new LinearLayout(mCtx);
-            chips2.setOrientation(LinearLayout.HORIZONTAL);
-            chips2.setPadding(0, dp(mCtx, 6), 0, 0);
+            ctrlRow.addView(btnAutoBp, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             boolean forceLl = "always".equals(llMode) || "always_ull".equals(llMode);
-            TextView btnLl = makeSmallPill(
-                    forceLl ? "Game ULL: FORCED" : (gameLl ? "Game ULL: AUTO" : "Game ULL: Boost"),
-                    (forceLl || gameLl) ? cSkyBg : cCardSub,
-                    (forceLl || gameLl) ? cSky : cTxt);
-            btnLl.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            btnLl.setGravity(Gravity.CENTER);
+            TextView btnLl = makeToggleChip(forceLl ? "ULL ON" : "Game ULL",
+                    forceLl || gameLl, cSkyBg, cSky, cPillOff, cSub);
+            LinearLayout.LayoutParams llLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            llLp.leftMargin = dp(mCtx, 6);
             btnLl.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
@@ -3714,16 +3707,11 @@ public final class KbdOsdEntry {
                     });
                 }
             });
-            chips2.addView(btnLl);
+            ctrlRow.addView(btnLl, llLp);
 
-            TextView btnMaf = makeSmallPill(
-                    mafOn ? "Multi-Audio: ON" : "Multi-Audio: OFF",
-                    mafOn ? cAcc : cCardSub,
-                    mafOn ? cOnAcc : cSub);
+            TextView btnMaf = makeToggleChip("Multi", mafOn, cAcc, cOnAcc, cPillOff, cSub);
             LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             mLp.leftMargin = dp(mCtx, 6);
-            btnMaf.setLayoutParams(mLp);
-            btnMaf.setGravity(Gravity.CENTER);
             btnMaf.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
@@ -3739,48 +3727,51 @@ public final class KbdOsdEntry {
                     });
                 }
             });
-            chips2.addView(btnMaf);
-            ctrlCard.addView(chips2);
-            mPanelRoot.addView(ctrlCard);
+            ctrlRow.addView(btnMaf, mLp);
+            mPanelRoot.addView(ctrlRow);
 
-            // Card 3: Active Playing Apps (with live per-app sample rate / bit depth!)
+            // 4. Compact Now Playing Apps Strip (only when playing)
             JSONArray apps = json != null ? json.optJSONArray("apps") : null;
             if (apps != null && apps.length() > 0) {
                 LinearLayout appCard = makeSidebarCard(cCard);
-                TextView ah = new TextView(mCtx);
-                ah.setText("Now Playing (" + apps.length() + ")");
-                ah.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-                ah.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-                ah.setTextColor(cSub);
-                appCard.addView(ah);
-                for (int i = 0; i < Math.min(apps.length(), 3); i++) {
+                for (int i = 0; i < Math.min(apps.length(), 2); i++) {
                     JSONObject a = apps.optJSONObject(i);
                     if (a == null) continue;
-                    TextView row = new TextView(mCtx);
-                    String rDev = a.optString("routedDeviceName", "");
+                    LinearLayout r = new LinearLayout(mCtx);
+                    r.setOrientation(LinearLayout.HORIZONTAL);
+                    r.setGravity(Gravity.CENTER_VERTICAL);
+                    if (i > 0) r.setPadding(0, dp(mCtx, 4), 0, 0);
+
+                    TextView tvName = new TextView(mCtx);
                     int aSr = a.optInt("sampleRate", 0);
                     int aBits = a.optInt("bitDepth", 16);
-                    String fmtPart = aSr > 0 ? (" [" + formatKhzLabel(aSr) + "/" + aBits + "b]") : "";
-                    row.setText("• " + a.optString("label", a.optString("pkg", ""))
-                            + fmtPart + " • " + a.optInt("volumePct", 100) + "%"
-                            + (rDev.isEmpty() ? "" : " → " + rDev));
-                    row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-                    row.setTextColor(cTxt);
-                    row.setSingleLine(true);
-                    row.setEllipsize(TextUtils.TruncateAt.END);
-                    row.setPadding(0, dp(mCtx, 3), 0, 0);
-                    appCard.addView(row);
+                    String fmtPart = aSr > 0 ? (" · " + formatKhzLabel(aSr) + "/" + aBits + "b") : "";
+                    tvName.setText(a.optString("label", a.optString("pkg", "")) + fmtPart);
+                    tvName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+                    tvName.setTextColor(cTxt);
+                    tvName.setSingleLine(true);
+                    tvName.setEllipsize(TextUtils.TruncateAt.END);
+                    r.addView(tvName, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                    TextView tvVol = new TextView(mCtx);
+                    tvVol.setText(a.optInt("volumePct", 100) + "%");
+                    tvVol.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+                    tvVol.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                    tvVol.setTextColor(cSub);
+                    r.addView(tvVol);
+                    appCard.addView(r);
                 }
                 mPanelRoot.addView(appCard);
             }
 
-            TextView btnOpen = makeSmallPill("Open Audio Router Control Center", cAcc, cOnAcc);
+            // 5. Sleek Footer Action Pill
+            TextView btnOpen = makeSmallPill("Open Control Center ↗", withAlpha(cAcc, dark ? 44 : 34), cAcc);
             LinearLayout.LayoutParams oLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            oLp.topMargin = dp(mCtx, 9);
+            oLp.topMargin = dp(mCtx, 8);
             btnOpen.setLayoutParams(oLp);
             btnOpen.setGravity(Gravity.CENTER);
-            btnOpen.setPadding(dp(mCtx, 12), dp(mCtx, 9), dp(mCtx, 12), dp(mCtx, 9));
+            btnOpen.setPadding(dp(mCtx, 10), dp(mCtx, 8), dp(mCtx, 10), dp(mCtx, 8));
             btnOpen.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
@@ -3794,6 +3785,37 @@ public final class KbdOsdEntry {
                 }
             });
             mPanelRoot.addView(btnOpen);
+        }
+
+        private TextView makeIconBtn(String glyph, int bg, int fg) {
+            TextView tv = new TextView(mCtx);
+            tv.setText(glyph);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            tv.setTextColor(fg);
+            tv.setGravity(Gravity.CENTER);
+            GradientDrawable gd = new GradientDrawable();
+            gd.setShape(GradientDrawable.OVAL);
+            gd.setColor(bg);
+            tv.setBackground(gd);
+            tv.setLayoutParams(new LinearLayout.LayoutParams(dp(mCtx, 26), dp(mCtx, 26)));
+            return tv;
+        }
+
+        private TextView makeToggleChip(String label, boolean on, int onBg, int onFg, int offBg, int offFg) {
+            TextView tv = new TextView(mCtx);
+            tv.setText(label);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f);
+            tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            tv.setTextColor(on ? onFg : offFg);
+            tv.setGravity(Gravity.CENTER);
+            tv.setSingleLine(true);
+            tv.setPadding(dp(mCtx, 6), dp(mCtx, 7), dp(mCtx, 6), dp(mCtx, 7));
+            GradientDrawable gd = new GradientDrawable();
+            gd.setColor(on ? onBg : offBg);
+            gd.setCornerRadius(dp(mCtx, 12));
+            tv.setBackground(gd);
+            return tv;
         }
 
         private static String formatKhzLabel(int sr) {
@@ -3963,16 +3985,8 @@ public final class KbdOsdEntry {
 
                             // Check selectable capability mask so we only pick rates supported by connected earbuds!
                             int selectableSrMask = findSelectableSrMask(st, ct);
-                            int resolvedSrMask = wantSrMask;
-                            if (selectableSrMask > 0 && (selectableSrMask & resolvedSrMask) == 0) {
-                                // Fallback gracefully to closest supported rate in same family
-                                if (targetSrHz == 88200 && (selectableSrMask & 8) != 0) resolvedSrMask = 8;
-                                else if (targetSrHz == 96000 && (selectableSrMask & 2) != 0) resolvedSrMask = 2;
-                                else if (targetSrHz == 192000 && (selectableSrMask & 8) != 0) resolvedSrMask = 8;
-                                else if ((selectableSrMask & 2) != 0) resolvedSrMask = 2;
-                                else if ((selectableSrMask & 1) != 0) resolvedSrMask = 1;
-                                else continue;
-                            }
+                            int resolvedSrMask = pickBestSelectableMask(selectableSrMask, wantSrMask, targetSrHz);
+                            if (resolvedSrMask == 0) continue;
 
                             // Already matching? Skip!
                             if (curSrMask == resolvedSrMask) {
@@ -4018,6 +4032,35 @@ public final class KbdOsdEntry {
                     }
                 }
             });
+        }
+
+        private static int pickBestSelectableMask(int selectableMask, int wantMask, int targetSrHz) {
+            if (selectableMask <= 0) return wantMask;
+            if ((selectableMask & wantMask) != 0) return wantMask;
+            int[] rates = new int[]{44100, 48000, 88200, 96000, 176400, 192000};
+            int[] masks = new int[]{1, 2, 4, 8, 16, 32};
+            int maxRate = 0, maxMask = 0;
+            for (int i = 0; i < rates.length; i++) {
+                if ((selectableMask & masks[i]) != 0) {
+                    maxRate = rates[i];
+                    maxMask = masks[i];
+                }
+            }
+            if (maxMask == 0) return 0;
+            // If playing higher than supported -> pick HIGHEST supported by this device/codec!
+            if (targetSrHz > maxRate) return maxMask;
+            // Otherwise prefer exact integer multiple >= target, else smallest supported >= target
+            for (int i = 0; i < rates.length; i++) {
+                if ((selectableMask & masks[i]) != 0 && rates[i] >= targetSrHz && (rates[i] % targetSrHz == 0)) {
+                    return masks[i];
+                }
+            }
+            for (int i = 0; i < rates.length; i++) {
+                if ((selectableMask & masks[i]) != 0 && rates[i] >= targetSrHz) {
+                    return masks[i];
+                }
+            }
+            return maxMask;
         }
 
         private static int srHzToA2dpMask(int srHz) {

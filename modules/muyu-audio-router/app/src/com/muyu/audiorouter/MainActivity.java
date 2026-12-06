@@ -798,6 +798,18 @@ public final class MainActivity extends Activity {
         try {
             Intent svc = new Intent(this, AudioTelemetryService.class);
             if (enabled) {
+                if (!mTelemetry.optBoolean("isPlaying", false)) return;
+                svc.putExtra("sr", mTelemetry.optInt("sampleRateHz", 48000));
+                svc.putExtra("trackSr", mTelemetry.optInt("trackSampleRateHz", 0));
+                svc.putExtra("bits", mTelemetry.optInt("bitDepth", 24));
+                svc.putExtra("srcLabel", mTelemetry.optString("sourceAppLabel", ""));
+                svc.putExtra("dev", mTelemetry.optString("activeDeviceName", "Output"));
+                svc.putExtra("codec", mTelemetry.optString("codecName", "PCM"));
+                svc.putExtra("pipeline", mTelemetry.optString("pipelineMode", "Mixer"));
+                svc.putExtra("bpAct", mTelemetry.optBoolean("bitPerfectActive", false));
+                svc.putExtra("bpStatus", mTelemetry.optString("bitPerfectStatus", "OFF"));
+                svc.putExtra("latMs", mTelemetry.optInt("latencyMs", 0));
+                svc.putExtra("gameMode", mTelemetry.optBoolean("gameModeEngaged", false));
                 startForegroundService(svc);
             } else {
                 svc.setAction("STOP");
@@ -1826,9 +1838,13 @@ public final class MainActivity extends Activity {
                         mBtCodecInfo = res.optJSONObject("btCodecInfo") != null ? res.optJSONObject("btCodecInfo") : new JSONObject();
                         parseDevices(res.optJSONArray("outputs"), mOutputs);
                         parseDevices(res.optJSONArray("inputs"), mInputs);
-                        if (mStatusBarRateNotif) {
+                        if (mStatusBarRateNotif && mTelemetry.optBoolean("isPlaying", false)) {
                             mMain.post(new Runnable() {
                                 @Override public void run() { syncTelemetryService(true); }
+                            });
+                        } else if (!mStatusBarRateNotif) {
+                            mMain.post(new Runnable() {
+                                @Override public void run() { syncTelemetryService(false); }
                             });
                         }
                     } else {

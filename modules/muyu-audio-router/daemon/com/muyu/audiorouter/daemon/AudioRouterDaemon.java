@@ -159,8 +159,12 @@ public final class AudioRouterDaemon {
     private static volatile int sActiveSourceBits = 0;
     private static volatile String sActiveBpPathLabel = "";
     private static volatile String sLastTrackSig = "";
+    private static volatile String sLastActivePiidsSig = "";
+    private static volatile boolean sTelemetrySvcRunning = false;
+    private static volatile long sLastTelemetryLaunchMs = 0L;
 
     private static final class TrackFlingerInfo {
+        final int trackId;
         final int uid;
         final int sampleRate;
         final int encoding;
@@ -173,9 +177,10 @@ public final class AudioRouterDaemon {
         final boolean threadBp;
         final boolean threadDirect;
 
-        TrackFlingerInfo(int uid, int sampleRate, int encoding, int bitDepth, int channelMask,
+        TrackFlingerInfo(int trackId, int uid, int sampleRate, int encoding, int bitDepth, int channelMask,
                          int usage, boolean bitPerfect, int threadSr, int threadBits,
                          boolean threadBp, boolean threadDirect) {
+            this.trackId = trackId;
             this.uid = uid;
             this.sampleRate = sampleRate;
             this.encoding = encoding;
@@ -267,7 +272,7 @@ public final class AudioRouterDaemon {
             watcherThread.setDaemon(true);
             watcherThread.start();
 
-            Log.i(TAG, "MuyuAudioRouterd v2.4.1 (True Single-Port USB Bit-Perfect + Dynamic Per-Song Rate) started on 127.0.0.1:" + PORT);
+            Log.i(TAG, "MuyuAudioRouterd v2.4.2 (Universal Adaptive True Bit-Perfect + Playing-Only Telemetry) started on 127.0.0.1:" + PORT);
             Looper.loop();
         } catch (Throwable t) {
             Log.e(TAG, "Fatal error in AudioRouterDaemon", t);
@@ -989,19 +994,20 @@ public final class AudioRouterDaemon {
                         info.routedDeviceName = cleanShortDeviceName(routedDev);
                         info.routedDeviceKey = devKey;
                     }
-                    // Direct Android 14-17 AudioPlaybackConfiguration APIs (verified via reflection!)
-                    int sr = getIntNoArg(cfg, "getSampleRate", 0);
-                    int cm = getIntNoArg(cfg, "getChannelMask", 0);
-                    if (sr >= 8000 && sr <= 384000) info.sampleRate = sr;
-                    if (cm > 0) info.channelMask = cm;
-                    // Enrich exact bit depth, encoding & bit-perfect state from AudioFlinger active tracks
+                    // Prefer authoritative live AudioFlinger track rate & format over AudioPlaybackConfiguration
+                    // (AudioPlaybackConfiguration.getSampleRate() can lag or report mixer rate on song changes!)
                     TrackFlingerInfo tf = sFlingerTracksByUid.get(uid);
                     if (tf != null) {
                         if (tf.sampleRate >= 8000 && tf.sampleRate <= 384000) info.sampleRate = tf.sampleRate;
                         if (tf.encoding > 0) info.audioEncoding = tf.encoding;
                         if (tf.bitDepth > 0) info.bitDepth = tf.bitDepth;
-                        if (info.channelMask <= 0 && tf.channelMask > 0) info.channelMask = tf.channelMask;
+                        if (tf.channelMask > 0) info.channelMask = tf.channelMask;
                         info.trackBitPerfect = tf.bitPerfect;
+                    } else {
+                        int sr = getIntNoArg(cfg, "getSampleRate", 0);
+                        int cm = getIntNoArg(cfg, "getChannelMask", 0);
+                        if (sr >= 8000 && sr <= 384000) info.sampleRate = sr;
+                        if (cm > 0) info.channelMask = cm;
                     }
                 }
 
@@ -1031,6 +1037,20 @@ public final class AudioRouterDaemon {
 
             sPiidAppliedGain.keySet().retainAll(livePiids);
             sPiidHasShaper.retainAll(livePiids);
+
+            // Detect new AudioTrack / song creation immediately via active piid signature!
+            StringBuilder piidSb = new StringBuilder();
+            List<Integer> sortedPiids = new ArrayList<>(livePiids);
+            Collections.sort(sortedPiids);
+            for (Integer id : sortedPiids) piidSb.append(id).append(',');
+            String newPiidSig = piidSb.toString();
+            if (!newPiidSig.equals(sLastActivePiidsSig)) {
+                sLastActivePiidsSig = newPiidSig;
+                if (!activeNow.isEmpty()) {
+                    scheduleAdaptiveBitPerfectCheck(true);
+                }
+            }
+            syncPlayingOnlyTelemetryNotification(!activeNow.isEmpty());
         } catch (Throwable t) {
             Log.w(TAG, "enforceAllPerAppVolumes warning", t);
         }
@@ -1138,13 +1158,14 @@ public final class AudioRouterDaemon {
 
     private static void probeAudioFlingerTelemetryIfNeeded(boolean force) {
         long now = System.currentTimeMillis();
-        if (!force && (now - sLastTelemetryProbeMs) < 900L) return;
+        if (!force && (now - sLastTelemetryProbeMs) < 650L) return;
         sLastTelemetryProbeMs = now;
         try {
             Process proc = new ProcessBuilder("dumpsys", "media.audio_flinger").redirectErrorStream(true).start();
             BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
             String line;
             boolean inActiveThread = false;
+            boolean inLocalLog = false;
             String curType = "";
             String curFlags = "";
             int curSr = 0;
@@ -1169,9 +1190,13 @@ public final class AudioRouterDaemon {
             // Verified against Android 17 (PixelOS 17 muyu) dumpsys media.audio_flinger:
             //  Id  Active  pid/uid  Session  PortId  State  Flags  Format(8hex)  ChMask(8hex)  SRate  ST  Usg  ...  BitPerfect  InternalMute
             Pattern pTrackRow = Pattern.compile(
-                    "\\s+\\d+\\s+(yes|no)\\s+\\d+/\\s*(\\d+)\\s+\\d+\\s+\\d+\\s+\\S+\\s+0x[0-9a-fA-F]+\\s+([0-9a-fA-F]{8})\\s+([0-9a-fA-F]{8})\\s+(\\d{4,6})\\s+(\\d+)\\s+(\\d+)\\s+.*?\\s+(true|false)\\s+(true|false)\\s+");
+                    "\\s+(\\d+)\\s+(yes|no)\\s+\\d+/\\s*(\\d+)\\s+\\d+\\s+\\d+\\s+\\S+\\s+0x[0-9a-fA-F]+\\s+([0-9a-fA-F]{8})\\s+([0-9a-fA-F]{8})\\s+(\\d{4,6})\\s+(\\d+)\\s+(\\d+)\\s+.*?\\s+(true|false)\\s+(true|false)\\s+");
 
             while ((line = br.readLine()) != null) {
+                // STOP immediately at historical closed threads ("- Output thread ..." / "Previous threads")
+                if (line.startsWith("- Output thread ") || line.startsWith("Previous threads")) {
+                    break;
+                }
                 if (line.startsWith("Output thread ")) {
                     if (inActiveThread && curStandbyNo) {
                         int prio = curBitPerfect ? 5 : (curType.contains("OFFLOAD") ? 4 : (curType.contains("DIRECT") ? 3 : 2));
@@ -1188,6 +1213,7 @@ public final class AudioRouterDaemon {
                         }
                     }
                     inActiveThread = true;
+                    inLocalLog = false;
                     curType = line;
                     curFlags = "";
                     curSr = 0;
@@ -1200,6 +1226,11 @@ public final class AudioRouterDaemon {
                     curDirect = line.contains("DIRECT") || line.contains("OFFLOAD");
                 } else if (inActiveThread) {
                     String t = line.trim();
+                    if (t.startsWith("Local log:")) {
+                        inLocalLog = true;
+                        continue;
+                    }
+                    if (inLocalLog) continue;
                     if (t.equals("Standby: no")) {
                         curStandbyNo = true;
                     } else if (t.startsWith("Sample rate:")) {
@@ -1216,24 +1247,27 @@ public final class AudioRouterDaemon {
                     } else if (t.contains("latency=")) {
                         Matcher m = pLat.matcher(t);
                         if (m.find()) curLat = Math.round(Float.parseFloat(m.group(1)));
-                    } else if (line.contains("/") && (line.contains(" yes ") || line.contains(" no "))) {
+                    } else if (line.contains("/") && line.contains(" yes ")) {
                         Matcher mt = pTrackRow.matcher(line);
                         if (mt.find()) {
-                            boolean isAct = "yes".equals(mt.group(1));
-                            int tUid = Integer.parseInt(mt.group(2));
-                            String fmtHex = mt.group(3);
-                            String chHex = mt.group(4);
-                            int tSr = Integer.parseInt(mt.group(5));
-                            int tUsg = Integer.parseInt(mt.group(7));
-                            boolean tBp = "true".equals(mt.group(8));
+                            int tId = Integer.parseInt(mt.group(1));
+                            boolean isAct = "yes".equals(mt.group(2));
+                            int tUid = Integer.parseInt(mt.group(3));
+                            String fmtHex = mt.group(4);
+                            String chHex = mt.group(5);
+                            int tSr = Integer.parseInt(mt.group(6));
+                            int tUsg = Integer.parseInt(mt.group(8));
+                            boolean tBp = "true".equals(mt.group(9));
                             int tEnc = nativeFormatHexToJavaEncoding(fmtHex);
                             int tBits = nativeFormatHexToBits(fmtHex);
                             int tCh = nativeChMaskHexToJava(chHex);
                             if (isAct && tUid > 1000 && tSr >= 8000 && tSr <= 384000) {
                                 TrackFlingerInfo existing = freshTracks.get(tUid);
-                                if (existing == null || tUsg == AudioAttributes.USAGE_MEDIA || tBp) {
+                                // Always prefer the NEWEST (highest trackId) active track when an app switches songs!
+                                if (existing == null || tBp || (tId > existing.trackId)
+                                        || (tUsg == AudioAttributes.USAGE_MEDIA && existing.usage != AudioAttributes.USAGE_MEDIA)) {
                                     freshTracks.put(tUid, new TrackFlingerInfo(
-                                            tUid, tSr, tEnc, tBits, tCh, tUsg, tBp,
+                                            tId, tUid, tSr, tEnc, tBits, tCh, tUsg, tBp,
                                             curSr, curBits, curBitPerfect || tBp, curDirect));
                                 }
                                 if (curTrackSr == 0 || tUsg == AudioAttributes.USAGE_MEDIA || tBp) {
@@ -1436,17 +1470,19 @@ public final class AudioRouterDaemon {
                     src.trackBitPerfect = bestTf.bitPerfect;
                 }
 
-                // Refresh from AudioFlinger if track rate or encoding is not yet resolved
-                if (src.sampleRate <= 0 || src.audioEncoding <= 0) {
+                // ALWAYS sync fresh authoritative AudioFlinger track format (critical when an app switches songs,
+                // e.g. 48 kHz -> 44.1 kHz / 16-bit, while keeping the same UID!)
+                TrackFlingerInfo tf = sFlingerTracksByUid.get(src.uid);
+                if (tf == null) {
                     probeAudioFlingerTelemetryIfNeeded(true);
-                    TrackFlingerInfo tf = sFlingerTracksByUid.get(src.uid);
-                    if (tf != null) {
-                        if (tf.sampleRate >= 8000) src.sampleRate = tf.sampleRate;
-                        if (tf.encoding > 0) src.audioEncoding = tf.encoding;
-                        if (tf.bitDepth > 0) src.bitDepth = tf.bitDepth;
-                        if (tf.channelMask > 0) src.channelMask = tf.channelMask;
-                        src.trackBitPerfect = tf.bitPerfect;
-                    }
+                    tf = sFlingerTracksByUid.get(src.uid);
+                }
+                if (tf != null) {
+                    if (tf.sampleRate >= 8000 && tf.sampleRate <= 384000) src.sampleRate = tf.sampleRate;
+                    if (tf.encoding > 0) src.audioEncoding = tf.encoding;
+                    if (tf.bitDepth > 0) src.bitDepth = tf.bitDepth;
+                    if (tf.channelMask > 0) src.channelMask = tf.channelMask;
+                    src.trackBitPerfect = tf.bitPerfect;
                 }
 
                 int trackSr = src.sampleRate;
@@ -1548,14 +1584,24 @@ public final class AudioRouterDaemon {
             // 3-Tier Adaptive True Bit-Perfect Matcher:
             //   Tier 1: MIXER_BEHAVIOR_BIT_PERFECT (1) with EXACT (trackSr, trackEnc, stereo/ch) -> True Bypass!
             //   Tier 2: MIXER_BEHAVIOR_DEFAULT (0) with EXACT trackSr + highest lossless PCM bit-depth -> 0% resampling!
-            //   Tier 3: MIXER_BEHAVIOR_DEFAULT (0) with cleanest integer multiple/divisor of trackSr!
+            //   Tier 3: If trackSr > DAC max supported rate -> pick HIGHEST supported rate on DAC;
+            //           else pick cleanest integer multiple or smallest supported rate >= trackSr!
             // Safety: if Tier 1 BIT_PERFECT was tried once and HAL did not switch to trackSr, fall back cleanly to Tier 2!
             boolean allowTier1 = !(sUsbBpRetryCount >= 1 && sLastUsbBpBeh == 1);
+            int maxDacSr = 0;
+            for (Object cand : supported) {
+                Object fmtObj = callNoArg(cand, "getFormat");
+                if (fmtObj instanceof AudioFormat) {
+                    int sr = ((AudioFormat) fmtObj).getSampleRate();
+                    if (sr > maxDacSr) maxDacSr = sr;
+                }
+            }
+
             Object tier1 = null;
             Object tier2 = null;
             int tier2DepthRank = -1;
             Object tier3 = null;
-            int tier3Score = -1;
+            int tier3Score = Integer.MIN_VALUE;
 
             int wantChCount = (trackCh == AudioFormat.CHANNEL_OUT_MONO) ? 1 : 2;
             for (Object cand : supported) {
@@ -1584,12 +1630,20 @@ public final class AudioRouterDaemon {
                         tier2 = cand;
                     }
                 }
-                // Tier 3: Exact integer multiple or divisor of trackSr (e.g. 44.1 -> 88.2, 192 -> 96)
+                // Tier 3: Track rate not supported natively ->
+                //   if trackSr > maxDacSr: prefer HIGHEST rate supported by DAC (maxDacSr) + highest bit depth!
+                //   else: prefer exact integer multiple / smallest supported rate >= trackSr!
                 if (beh == 0 && cSr > 0) {
                     int sc = 0;
-                    if (cSr % trackSr == 0 || trackSr % cSr == 0) sc += 50;
-                    sc -= Math.abs(cSr - trackSr) / 4000;
-                    if (cEnc == 22 || cEnc == 21) sc += 5;
+                    if (maxDacSr > 0 && trackSr > maxDacSr) {
+                        sc = (cSr == maxDacSr) ? 1000 : (cSr / 1000);
+                    } else {
+                        if (cSr % trackSr == 0) sc += 200;
+                        else if (trackSr % cSr == 0) sc += 120;
+                        if (cSr >= trackSr) sc += 80 - (cSr - trackSr) / 2000;
+                        else sc -= (trackSr - cSr) / 1000;
+                    }
+                    sc += (cEnc == 22 ? 8 : (cEnc == 21 ? 6 : 2));
                     if (sc > tier3Score) {
                         tier3Score = sc;
                         tier3 = cand;
@@ -1609,10 +1663,12 @@ public final class AudioRouterDaemon {
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build();
 
-            // Clear previous UID ownership first (AudioPolicyManager rejects overwriting another UID!)
-            if (sLastUsbBpPortId > 0 && sLastUsbBpUid > 0
-                    && (sLastUsbBpPortId != portId || sLastUsbBpUid != targetUid)) {
+            // ALWAYS clear any prior PreferredMixerAttributes FIRST whenever switching songs, rates,
+            // encodings, behaviors, ports, or UIDs — otherwise AudioPolicyManager can keep the old
+            // active 48 kHz preference when the same app (e.g. Apple Music) switches to a 44.1 kHz track!
+            if (sLastUsbBpPortId > 0 && sLastUsbBpUid > 0) {
                 clearPreferredMixerAttributesDirect(mediaAttrs, sLastUsbBpPortId, sLastUsbBpUid);
+                try { Thread.sleep(35); } catch (InterruptedException ignored) {}
             }
 
             int rc = setPreferredMixerAttributesDirect(mediaAttrs, portId, targetUid, chosen);
@@ -1718,9 +1774,10 @@ public final class AudioRouterDaemon {
         JSONObject btInfo = getLiveBluetoothCodecInfoJson();
         int ct = btInfo.optInt("codecType", -1);
         int curBtSr = btInfo.optInt("sampleRate", 0);
+        int selectableMask = btInfo.optInt("selectableSampleRatesMask", 0);
         if (ct < 0) return;
 
-        int targetSr = pickBestBtTargetSampleRate(ct, trackSr);
+        int targetSr = pickBestBtTargetSampleRate(ct, selectableMask, trackSr);
         if (targetSr <= 0) {
             sDesiredBtMusicSr = 0;
             sDesiredBtMusicBits = 0;
@@ -1732,8 +1789,8 @@ public final class AudioRouterDaemon {
 
         // Also try switching directly if daemon has A2DP proxy (SystemUI BtLowLatencyBridge is primary privileged executor)
         long now = System.currentTimeMillis();
-        if (targetSr != curBtSr && (targetSr != sLastDaemonBtMusicSr || (now - sLastBtMusicSwitchMs) > 4000L)) {
-            if ((now - sLastBtMusicSwitchMs) >= 900L) {
+        if (targetSr != curBtSr && (targetSr != sLastDaemonBtMusicSr || (now - sLastBtMusicSwitchMs) > 3500L)) {
+            if ((now - sLastBtMusicSwitchMs) >= 800L) {
                 sLastBtMusicSwitchMs = now;
                 sLastDaemonBtMusicSr = targetSr;
                 if (sA2dpProxy != null) {
@@ -1747,37 +1804,88 @@ public final class AudioRouterDaemon {
                             codecChoice, targetSr, sDesiredBtMusicBits, 2);
                 }
                 Log.i(TAG, "Adaptive BT Rate requested: " + appLabel + " (" + trackSr + "Hz/" + trackBits
-                        + "b) -> " + codecTypeName(ct) + " " + targetSr + "Hz/" + sDesiredBtMusicBits + "b");
+                        + "b) -> " + codecTypeName(ct) + " " + targetSr + "Hz/" + sDesiredBtMusicBits
+                        + "b (capsMask=0x" + Integer.toHexString(selectableMask) + ")");
             }
         }
     }
 
-    private static int pickBestBtTargetSampleRate(int codecType, int trackSr) {
+    private static int defaultBtCodecSrMask(int codecType) {
         switch (codecType) {
-            case CODEC_APTX_ADAPTIVE:
-                if (trackSr <= 44100) return 44100;       // 44.1 kHz CD Lossless -> aptX Lossless R2.2!
-                if (trackSr <= 48000) return 48000;       // 48 kHz (YouTube Music / videos) -> aptX Adaptive 48k HQ!
-                return 96000;                             // 88.2 / 96 / 176.4 / 192 kHz Hi-Res -> aptX Adaptive 96k!
-            case CODEC_LDAC:
-                if (trackSr <= 44100) return 44100;
-                if (trackSr <= 48000) return 48000;
-                if (trackSr <= 88200) return 88200;
-                return 96000;
-            case CODEC_LHDCV5:
-                if (trackSr <= 44100) return 44100;
-                if (trackSr <= 48000) return 48000;
-                if (trackSr <= 96000) return 96000;
-                return 192000;
+            case CODEC_APTX_ADAPTIVE: return 1 | 2 | 8;           // 44.1 | 48 | 96 kHz
+            case CODEC_LDAC:          return 1 | 2 | 4 | 8;       // 44.1 | 48 | 88.2 | 96 kHz
+            case CODEC_LHDCV5:        return 1 | 2 | 8 | 32;      // 44.1 | 48 | 96 | 192 kHz
             case CODEC_APTX_HD:
-            case CODEC_APTX:
-                return (trackSr % 44100 == 0) ? 44100 : 48000;
+            case CODEC_APTX:          return 1 | 2;               // 44.1 | 48 kHz
             case CODEC_AAC:
-            case CODEC_SBC:
-                return 44100;
-            case CODEC_OPUS:
-                return 48000;
-            default:
-                return 0;
+            case CODEC_SBC:           return 1;                   // 44.1 kHz
+            case CODEC_OPUS:          return 2;                   // 48 kHz
+            default:                  return 0;
+        }
+    }
+
+    private static int pickBestBtTargetSampleRate(int codecType, int selectableMask, int trackSr) {
+        int mask = (selectableMask > 0) ? selectableMask : defaultBtCodecSrMask(codecType);
+        if (mask <= 0) return 0;
+        int[] allRates = new int[]{44100, 48000, 88200, 96000, 176400, 192000};
+        int[] allBits  = new int[]{1, 2, 4, 8, 16, 32};
+        List<Integer> sup = new ArrayList<>();
+        for (int i = 0; i < allRates.length; i++) {
+            if ((mask & allBits[i]) != 0) sup.add(allRates[i]);
+        }
+        if (sup.isEmpty()) return 0;
+        // 1. Exact 1:1 match supported by this device & codec!
+        if (sup.contains(trackSr)) return trackSr;
+        int maxSup = sup.get(sup.size() - 1);
+        // 2. Track sample rate is higher than this device/codec supports -> use HIGHEST supported!
+        if (trackSr > maxSup) return maxSup;
+        // 3. Otherwise prefer exact integer multiple >= trackSr, else smallest supported >= trackSr
+        for (int r : sup) {
+            if (r >= trackSr && (r % trackSr == 0)) return r;
+        }
+        for (int r : sup) {
+            if (r >= trackSr) return r;
+        }
+        return maxSup;
+    }
+
+    private static void syncPlayingOnlyTelemetryNotification(boolean playing) {
+        if (!sConfig.optBoolean("statusBarRateNotif", true)) {
+            sTelemetrySvcRunning = false;
+            return;
+        }
+        if (playing) {
+            long now = System.currentTimeMillis();
+            if (!sTelemetrySvcRunning || (now - sLastTelemetryLaunchMs) > 15000L) {
+                sTelemetrySvcRunning = true;
+                sLastTelemetryLaunchMs = now;
+                sHttpPool.execute(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            JSONObject tel = buildAudioTelemetryJson();
+                            if (!tel.optBoolean("isPlaying", false)) return;
+                            Process p = new ProcessBuilder(
+                                    "am", "start-foreground-service",
+                                    "-n", "com.muyu.audiorouter/.AudioTelemetryService",
+                                    "--ei", "sr", String.valueOf(tel.optInt("sampleRateHz", 48000)),
+                                    "--ei", "trackSr", String.valueOf(tel.optInt("trackSampleRateHz", 0)),
+                                    "--ei", "bits", String.valueOf(tel.optInt("bitDepth", 24)),
+                                    "--es", "srcLabel", tel.optString("sourceAppLabel", ""),
+                                    "--es", "dev", tel.optString("activeDeviceName", "Output"),
+                                    "--es", "codec", tel.optString("codecName", "PCM"),
+                                    "--es", "pipeline", tel.optString("pipelineMode", "Mixer"),
+                                    "--ez", "bpAct", String.valueOf(tel.optBoolean("bitPerfectActive", false)),
+                                    "--es", "bpStatus", tel.optString("bitPerfectStatus", "OFF"),
+                                    "--ei", "latMs", String.valueOf(tel.optInt("latencyMs", 0)),
+                                    "--ez", "gameMode", String.valueOf(tel.optBoolean("gameModeEngaged", false))
+                            ).redirectErrorStream(true).start();
+                            p.waitFor();
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            }
+        } else {
+            sTelemetrySvcRunning = false;
         }
     }
 
@@ -1852,9 +1960,19 @@ public final class AudioRouterDaemon {
             boolean btLosslessExact = isPlaying && isBt && !sGameModeEngaged
                     && "aptX Lossless".equals(codecName) && exactRateMatch;
             boolean btNativeExact = isPlaying && isBt && !sGameModeEngaged && autoBp && exactRateMatch;
+            int btMaxSr = (isBt && btInfo.has("codecType"))
+                    ? pickBestBtTargetSampleRate(btInfo.optInt("codecType", -1),
+                            btInfo.optInt("selectableSampleRatesMask", 0), 384000)
+                    : 0;
+            boolean btMaxCapMatch = isPlaying && isBt && !sGameModeEngaged && autoBp
+                    && btMaxSr > 0 && trackSr > btMaxSr && liveSr == btMaxSr;
+            boolean spkNativeExact = isPlaying && !isUsb && !isBt && autoBp && exactRateMatch;
+            boolean spkMaxCapMatch = isPlaying && !isUsb && !isBt && autoBp
+                    && trackSr > 48000 && liveSr == 48000;
 
             boolean bpActive = usbTrueBypass || directExact || (autoBp && usbNativeZeroResample)
-                    || btLosslessExact || btNativeExact;
+                    || btLosslessExact || btNativeExact || btMaxCapMatch
+                    || spkNativeExact || spkMaxCapMatch;
 
             String bpMode;
             String bpStatus;
@@ -1866,37 +1984,52 @@ public final class AudioRouterDaemon {
                     bpReason = "Auto Bit-Perfect OFF • Standard " + formatKhz(liveSr) + " / " + liveBits + "-bit";
                 } else if (isUsb) {
                     bpReason = bpSupported
-                            ? "Ready • USB True Bit-Perfect Bypass (up to 384 kHz) — auto-matches every song"
-                            : "Ready • USB Auto Native Sample-Rate matching active";
+                            ? "Ready • USB Bit-Perfect Bypass (up to 384 kHz)"
+                            : "Ready • USB Auto Native Sample-Rate";
                 } else if (isBt) {
-                    bpReason = "Ready • Adaptive BT Rate (" + codecName + ") — auto-matches 44.1 / 48 / 96 kHz per song";
+                    bpReason = "Ready • Adaptive BT (" + codecName + ") — auto-matches per song";
                 } else {
-                    bpReason = "Ready • Built-in Speaker (48 kHz / 24-bit DSP) — plug USB DAC or BT for Bit-Perfect";
+                    bpReason = "Ready • Adaptive Auto BP (Speaker max 48 kHz / 24-bit)";
                 }
             } else if (usbTrueBypass) {
                 bpMode = "BIT_PERFECT";
-                bpStatus = "ON (Bypass)";
+                bpStatus = "BIT-PERFECT";
                 bpReason = "True Bit-Perfect USB Bypass • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
-                        + " " + formatKhz(trackSr) + "/" + trackBits + "b → DAC " + formatKhz(liveSr) + "/" + liveBits + "b (0% resample)";
+                        + " " + formatKhz(trackSr) + "/" + trackBits + "b → DAC " + formatKhz(liveSr) + "/" + liveBits + "b";
             } else if (directExact) {
                 bpMode = "DIRECT";
-                bpStatus = "ON (Direct)";
+                bpStatus = "DIRECT 1:1";
                 bpReason = "Direct / HW Offload 1:1 • " + formatKhz(liveSr) + " / " + liveBits + "-bit";
             } else if (autoBp && usbNativeZeroResample) {
                 bpMode = "NATIVE_USB";
-                bpStatus = "ON (1:1 USB)";
+                bpStatus = "1:1 NATIVE";
                 bpReason = "Zero-Resample USB Native Rate • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
                         + " " + formatKhz(trackSr) + "/" + trackBits + "b → DAC " + formatKhz(liveSr) + "/" + liveBits + "b";
             } else if (btLosslessExact) {
                 bpMode = "LOSSLESS_BT";
-                bpStatus = "ON (Lossless)";
+                bpStatus = "LOSSLESS";
                 bpReason = "Adaptive BT aptX Lossless 1:1 • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
                         + " " + formatKhz(trackSr) + " → " + codecName + " " + formatKhz(liveSr) + "/" + liveBits + "b";
             } else if (btNativeExact) {
                 bpMode = "NATIVE_BT";
-                bpStatus = "ON (1:1 BT)";
+                bpStatus = "1:1 BT";
                 bpReason = "Adaptive BT Native Rate • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
                         + " " + formatKhz(trackSr) + " → " + codecName + " " + formatKhz(liveSr) + "/" + liveBits + "b";
+            } else if (btMaxCapMatch) {
+                bpMode = "MAX_BT";
+                bpStatus = "MAX CODEC";
+                bpReason = "Highest BT Codec Rate • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
+                        + " " + formatKhz(trackSr) + " → " + codecName + " max " + formatKhz(liveSr) + "/" + liveBits + "b";
+            } else if (spkNativeExact) {
+                bpMode = "NATIVE_SPK";
+                bpStatus = "1:1 NATIVE";
+                bpReason = "Zero-Resample Speaker 1:1 • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
+                        + " " + formatKhz(trackSr) + " → " + formatKhz(liveSr) + "/" + liveBits + "b";
+            } else if (spkMaxCapMatch) {
+                bpMode = "MAX_SPK";
+                bpStatus = "MAX HW";
+                bpReason = "Speaker Hardware Max Rate • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
+                        + " " + formatKhz(trackSr) + " → max " + formatKhz(liveSr) + "/" + liveBits + "b";
             } else if (!bpRequested) {
                 bpMode = "MIXER";
                 bpStatus = "OFF";
@@ -1905,19 +2038,19 @@ public final class AudioRouterDaemon {
                         : ("Auto Bit-Perfect OFF • Standard " + formatKhz(liveSr) + " / " + liveBits + "-bit Mixer");
             } else if (isUsb) {
                 bpMode = "MIXER";
-                bpStatus = "OFF";
+                bpStatus = "ADAPTING";
                 bpReason = (trackSr > 0 ? (formatKhz(trackSr) + " → " + formatKhz(liveSr) + " • ") : "")
-                        + (bpSupported ? "Adapting USB Bit-Perfect profile..." : "USB DAC fixed mixer rate");
+                        + (bpSupported ? "Switching USB DAC rate..." : "USB DAC fixed mixer rate");
             } else if (isBt) {
                 bpMode = sGameModeEngaged ? "GAME_LL" : "MIXER";
-                bpStatus = sGameModeEngaged ? "GAME ULL" : "OFF";
+                bpStatus = sGameModeEngaged ? "GAME ULL" : "ADAPTING";
                 bpReason = sGameModeEngaged
-                        ? ("Paused for Game Low-Latency • " + codecName + " 48 kHz / 24-bit (~45ms)")
+                        ? ("Game Low-Latency Active • " + codecName + " 48 kHz / 24-bit (~45ms)")
                         : ("Adapting " + codecName + " (" + formatKhz(trackSr) + " → " + formatKhz(liveSr) + ")");
             } else {
                 bpMode = "MIXER";
-                bpStatus = "OFF";
-                bpReason = "Built-in Speaker uses fixed 48 kHz / 24-bit DSP"
+                bpStatus = "48k DSP";
+                bpReason = "Speaker fixed 48 kHz / 24-bit amp"
                         + (trackSr > 0 ? (" • Source: " + (srcLabel.isEmpty() ? "" : srcLabel + " ") + formatKhz(trackSr) + "/" + trackBits + "b") : "");
             }
 
@@ -3023,6 +3156,18 @@ public final class AudioRouterDaemon {
                                 || (sGameModeEngaged && "ll".equals(sActiveLlTier))));
                         boolean isLossless = (ct == CODEC_APTX_ADAPTIVE && !isUll && !isLl
                                 && (spec3 & 0x3000L) == 0x2000L && sr == 1);
+                        int selMask = 0;
+                        try {
+                            Object caps = callNoArg(st, "getCodecsSelectableCapabilities");
+                            if (caps instanceof List) {
+                                for (Object cap : (List<?>) caps) {
+                                    if (getIntNoArg(cap, "getCodecType", -1) == ct) {
+                                        selMask = getIntNoArg(cap, "getSampleRate", 0);
+                                        break;
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {}
                         info.put("deviceName", d.getName());
                         info.put("address", d.getAddress());
                         info.put("codecType", ct);
@@ -3031,6 +3176,7 @@ public final class AudioRouterDaemon {
                                 : (isLossless ? "aptX Lossless" : codecTypeName(ct))));
                         info.put("sampleRate", a2dpMaskToSampleRate(sr));
                         info.put("bitDepth", a2dpMaskToBitDepth(bps));
+                        info.put("selectableSampleRatesMask", selMask);
                         return info;
                     }
                 }
@@ -3059,12 +3205,15 @@ public final class AudioRouterDaemon {
             BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
             String line;
             String lastCodecLine = null;
+            String lastSelectableLine = null;
             int delayTenthMs = 0;
             Pattern pDelay = Pattern.compile("Delay Reporting:\\s*(\\d+)");
             while ((line = br.readLine()) != null) {
                 String t = line.trim();
                 if (t.startsWith("mCodecConfig: {") && !t.contains("mCodecType:1000000")) {
                     lastCodecLine = t;
+                } else if (t.contains("mCodecsSelectableCapabilities:[") && t.contains("mCodecType:")) {
+                    lastSelectableLine = t;
                 } else if (t.startsWith("Delay Reporting:")) {
                     Matcher md = pDelay.matcher(t);
                     if (md.find()) {
@@ -3084,6 +3233,17 @@ public final class AudioRouterDaemon {
                 long spec3 = extractLongRegex(lastCodecLine, "mCodecSpecific3:(\\d+)", 0L);
                 long spec4 = extractLongRegex(lastCodecLine, "mCodecSpecific4:(\\d+)", 0L);
                 String rawName = extractStrRegex(lastCodecLine, "codecName:([^,}]+)", codecTypeName(ct));
+                int selMask = 0;
+                if (lastSelectableLine != null && ct >= 0) {
+                    int sIdx = lastSelectableLine.indexOf("mCodecsSelectableCapabilities:[");
+                    if (sIdx >= 0) {
+                        String seg = lastSelectableLine.substring(sIdx);
+                        Matcher ms = Pattern.compile("mCodecType:" + ct + ",[^}]*mSampleRate:0x([0-9a-fA-F]+)").matcher(seg);
+                        if (ms.find()) {
+                            try { selMask = Integer.parseInt(ms.group(1), 16); } catch (Throwable ignored) {}
+                        }
+                    }
+                }
 
                 boolean isUll = (ct == CODEC_APTX_ADAPTIVE && (spec1 == APTX_MODE_ULTRA_LOW_LATENCY
                         || (sGameModeEngaged && "ull".equals(sActiveLlTier))));
@@ -3102,6 +3262,7 @@ public final class AudioRouterDaemon {
                 res.put("codecName", displayName);
                 res.put("sampleRate", sr);
                 res.put("bitDepth", bps);
+                res.put("selectableSampleRatesMask", selMask);
                 if (delayTenthMs > 0) {
                     res.put("sinkDelayMs", delayTenthMs / 10);
                     sCachedLatencyMs = delayTenthMs / 10;

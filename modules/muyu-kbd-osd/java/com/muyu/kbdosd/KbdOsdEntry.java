@@ -3445,13 +3445,15 @@ public final class KbdOsdEntry {
         private boolean mLastGameLl = false;
         private int mLastSrHz = 0;
         private int mFailStreak = 0;
+        private String mLastSidebarSig = "";
 
         private final Runnable mPollTick = new Runnable() {
             @Override
             public void run() {
                 if (!mStarted) return;
                 pollOnceNow();
-                sMain.postDelayed(this, POLL_INTERVAL_MS);
+                long nextMs = (mPanelOpen || mLastPlaying) ? 1400L : 2400L;
+                sMain.postDelayed(this, nextMs);
             }
         };
 
@@ -3721,12 +3723,13 @@ public final class KbdOsdEntry {
                 if (mPanelOpen) closeSidebar();
                 return;
             }
+            final boolean needFullMixer = mPanelOpen;
             sMixerIo.execute(new Runnable() {
                 @Override
                 public void run() {
-                    final JSONObject json = routerHttpRequest("GET", "/mixer", null);
+                    final JSONObject json = routerHttpRequest("GET", needFullMixer ? "/mixer" : "/telemetry", null);
                     if (json != null && json.optBoolean("ok", false)) {
-                        sLastMixerJson = json;
+                        if (needFullMixer) sLastMixerJson = json;
                         JSONObject tel = json.optJSONObject("telemetry");
                         if (tel != null && sBtBridge != null) {
                             String tier = tel.optString("desiredBtLlTier", "");
@@ -3781,10 +3784,17 @@ public final class KbdOsdEntry {
             if (mPanelOpen) {
                 detachEdge();
                 if (!mDraggingSlider) {
-                    rebuildSidebarContent(json);
-                    positionPanelAnchoredToEdge();
+                    String sig = computeSidebarSignature(json);
+                    if (!sig.equals(mLastSidebarSig)) {
+                        mLastSidebarSig = sig;
+                        rebuildSidebarContent(json);
+                        positionPanelAnchoredToEdge();
+                    } else {
+                        syncMasterVolumeLive();
+                    }
                 }
             } else if (!mIsDraggingEdge) {
+                mLastSidebarSig = "";
                 syncEdgeBoundsForCurrentScreen();
                 styleEdgeTab(false);
                 attachEdge();
@@ -3826,6 +3836,7 @@ public final class KbdOsdEntry {
 
         void openSidebar() {
             mPanelOpen = true;
+            mLastSidebarSig = "";
             detachEdge();
             rebuildSidebarContent(sLastMixerJson);
             positionPanelAnchoredToEdge();
@@ -4431,6 +4442,40 @@ public final class KbdOsdEntry {
             if (sr <= 0) return "? kHz";
             return (sr % 1000 == 0) ? (sr / 1000) + " kHz"
                     : String.format(java.util.Locale.US, "%.1f kHz", sr / 1000.0);
+        }
+
+        private String computeSidebarSignature(JSONObject json) {
+            if (json == null) return "null";
+            JSONObject tel = json.optJSONObject("telemetry");
+            StringBuilder sb = new StringBuilder(128);
+            sb.append(mDockedLeft ? 'L' : 'R').append('|');
+            sb.append(json.optBoolean("multiAudioFocus", false) ? '1' : '0').append('|');
+            if (tel != null) {
+                sb.append(tel.optBoolean("isPlaying", false) ? '1' : '0').append('|')
+                  .append(tel.optInt("sampleRateHz", 0)).append('|')
+                  .append(tel.optInt("trackSampleRateHz", 0)).append('|')
+                  .append(tel.optInt("bitDepth", 0)).append('|')
+                  .append(tel.optInt("latencyMs", 0)).append('|')
+                  .append(tel.optString("codecName", "")).append('|')
+                  .append(tel.optString("activeDeviceName", "")).append('|')
+                  .append(tel.optString("bitPerfectStatus", "")).append('|')
+                  .append(tel.optString("activeEffect", "")).append('|')
+                  .append(tel.optBoolean("autoBitPerfect", true) ? '1' : '0').append('|')
+                  .append(tel.optBoolean("gameModeEngaged", false) ? '1' : '0').append('|')
+                  .append(tel.optString("lowLatencyMode", "")).append('|');
+            }
+            JSONArray apps = json.optJSONArray("apps");
+            if (apps != null) {
+                for (int i = 0; i < Math.min(apps.length(), 3); i++) {
+                    JSONObject a = apps.optJSONObject(i);
+                    if (a == null) continue;
+                    sb.append(a.optString("pkg", "")).append(':')
+                      .append(a.optInt("volumePct", 100)).append(':')
+                      .append(a.optBoolean("muted", false) ? 'M' : 'U').append(':')
+                      .append(a.optInt("sampleRate", 0)).append(',');
+                }
+            }
+            return sb.toString();
         }
 
         void syncMasterVolumeLive() {

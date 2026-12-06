@@ -1,6 +1,6 @@
 id=muyu_audio_router
 name=Audio Device Router, True Bit-Perfect & Low-Latency Sync
-version=v2.7.0
-versionCode=270
+version=v2.8.0
+versionCode=280
 author=ThenGB
 description=True Adaptive Bit-Perfect Audio Engine (vendor usbv2 AUDIO_OUTPUT_FLAG_BIT_PERFECT bypass up to 384 kHz + dynamic per-song sample-rate & format matching for Apple Music, YouTube Music, Tidal, Qobuz, Spotify across USB-C DAC & Bluetooth A2DP aptX Lossless/Adaptive/LDAC/LHDCv5), Windows-style Output & Mic selector, playing-only Per-App Volume, Multi Audio Focus, true 4-layer Bluetooth Game Low-Latency Engine (WCN785x 0xFC0A 45ms ULL), Settings Sound integration, and Mic Test Studio.

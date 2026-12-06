@@ -289,7 +289,7 @@ public final class AudioRouterDaemon {
             watcherThread.setDaemon(true);
             watcherThread.start();
 
-            Log.i(TAG, "MuyuAudioRouterd v2.5.0 (Zero-Delay Track Fast-Path + In-Memory BT Codec Sync + LC3) started on 127.0.0.1:" + PORT);
+            Log.i(TAG, "MuyuAudioRouterd v2.8.0 (Zero-Fork Idle + True Multi-Rate BT/USB + Dolby FX + LC3) started on 127.0.0.1:" + PORT);
             Looper.loop();
         } catch (Throwable t) {
             Log.e(TAG, "Fatal error in AudioRouterDaemon", t);
@@ -560,7 +560,8 @@ public final class AudioRouterDaemon {
 
     private static void refreshGameManagerListIfNeeded() {
         long now = System.currentTimeMillis();
-        if ((now - sLastGameMgrProbeMs) < 15000L && !sGameManagerPkgs.isEmpty()) return;
+        // Fixed: never hammer `dumpsys game` every 550ms when list is empty! Refresh every 2 min.
+        if (sLastGameMgrProbeMs > 0L && (now - sLastGameMgrProbeMs) < 120000L) return;
         sLastGameMgrProbeMs = now;
         try {
             Process proc = new ProcessBuilder("dumpsys", "game").redirectErrorStream(true).start();
@@ -579,18 +580,39 @@ public final class AudioRouterDaemon {
         } catch (Throwable ignored) {}
     }
 
+    @SuppressWarnings("deprecation")
     private static String probeCurrentFocusedPkg() {
         long now = System.currentTimeMillis();
-        if ((now - sLastFocusProbeMs) < 750L) return sCachedFocusPkg;
+        if ((now - sLastFocusProbeMs) < 900L) return sCachedFocusPkg;
         sLastFocusProbeMs = now;
+
+        // Zero-fork in-process Binder query first (~0.2ms, zero shell/dumpsys forks!)
         try {
-            Process proc = new ProcessBuilder("sh", "-c", "dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4")
+            android.app.ActivityManager am = (android.app.ActivityManager) sCtx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                List<android.app.ActivityManager.RunningTaskInfo> tasks = am.getRunningTasks(1);
+                if (tasks != null && !tasks.isEmpty() && tasks.get(0) != null && tasks.get(0).topActivity != null) {
+                    String topPkg = tasks.get(0).topActivity.getPackageName();
+                    if (topPkg != null && !topPkg.isEmpty()
+                            && !"com.android.systemui".equals(topPkg) && !"android".equals(topPkg)) {
+                        sCachedFocusPkg = topPkg;
+                        return sCachedFocusPkg;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // Rare fallback only if Binder query returned nothing
+        if ((now - sLastFocusProbeMs) < 0L) return sCachedFocusPkg;
+        try {
+            Process proc = new ProcessBuilder("dumpsys", "window", "displays")
                     .redirectErrorStream(true).start();
             BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
             Pattern p = Pattern.compile("([a-zA-Z0-9_]+\\.[a-zA-Z0-9_.]+)/");
             String line;
             String found = "";
             while ((line = br.readLine()) != null) {
+                if (!line.contains("mCurrentFocus") && !line.contains("mFocusedApp")) continue;
                 Matcher m = p.matcher(line);
                 if (m.find()) {
                     String cand = m.group(1);
@@ -1499,7 +1521,8 @@ public final class AudioRouterDaemon {
             sCachedTrackSampleRate = bestTrackSr;
             sCachedTrackBitDepth = bestTrackBits;
             sActiveAudioEffectName = detectedEffect;
-            if (bestLat > 0) sCachedLatencyMs = bestLat;
+            // Reset latency cleanly when no active thread is playing (prevents stale BT 467ms on idle Speaker!)
+            sCachedLatencyMs = bestLat;
             } catch (Throwable ignored) {}
         }
     }
@@ -2076,8 +2099,7 @@ public final class AudioRouterDaemon {
             return;
         }
 
-        // Ultra-snappy stability debounce (110 ms): filters instant 0ms seek/scrub bursts
-        // while delivering near-instant sample-rate switching on real track transitions!
+        // Snappy stability debounce (60 ms): filters instant seek bursts while cutting track-switch lock time!
         long now = System.currentTimeMillis();
         if (targetSr != sPendingBtTrackSr) {
             sPendingBtTrackSr = targetSr;
@@ -2085,11 +2107,11 @@ public final class AudioRouterDaemon {
             if (sMainHandler != null) {
                 sMainHandler.postDelayed(new Runnable() {
                     @Override public void run() { scheduleAdaptiveBitPerfectCheck(true); }
-                }, 120L);
+                }, 65L);
             }
             return;
         }
-        if ((now - sPendingBtTrackSinceMs) < 110L) {
+        if ((now - sPendingBtTrackSinceMs) < 60L) {
             return;
         }
 
@@ -2966,15 +2988,32 @@ public final class AudioRouterDaemon {
 
     private static void runPerAppWatcher() {
         PackageManager pm = sCtx.getPackageManager();
+        android.os.PowerManager powerMgr = (android.os.PowerManager) sCtx.getSystemService(Context.POWER_SERVICE);
         while (true) {
             try {
-                Thread.sleep(550);
+                boolean playing = !sPlayingApps.isEmpty();
+                boolean screenOn = (powerMgr == null) || powerMgr.isInteractive();
+                // Adaptive battery-friendly sleep: 550ms playing | 1200ms idle screen ON | 2500ms idle screen OFF!
+                // (AudioPlaybackCallback still wakes track start/switch in t=0ms even when screen is OFF!)
+                Thread.sleep(playing ? 550L : (screenOn ? 1200L : 2500L));
+
                 enforceAllPerAppVolumes(null);
-                long probeInterval = !sPlayingApps.isEmpty() ? 1600L : 3500L;
-                if ((System.currentTimeMillis() - sLastTelemetryProbeMs) >= probeInterval) {
-                    probeAudioFlingerTelemetryIfNeeded(false);
+                playing = !sPlayingApps.isEmpty();
+
+                if (playing) {
+                    if ((System.currentTimeMillis() - sLastTelemetryProbeMs) >= 1600L) {
+                        probeAudioFlingerTelemetryIfNeeded(false);
+                    }
+                } else if (screenOn) {
+                    if ((System.currentTimeMillis() - sLastTelemetryProbeMs) >= 5000L) {
+                        probeAudioFlingerTelemetryIfNeeded(false);
+                    }
                 }
-                evaluateLowLatencyGameSync(pm);
+
+                // Only check foreground game detection when screen is ON (or playing/engaged)
+                if (screenOn || playing || sGameModeEngaged) {
+                    evaluateLowLatencyGameSync(pm);
+                }
                 evaluateAdaptiveBitPerfect();
                 rebuildDynamicPerAppPolicy(false);
 

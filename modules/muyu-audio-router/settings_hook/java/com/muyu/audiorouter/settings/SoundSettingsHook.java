@@ -8,7 +8,13 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
@@ -17,6 +23,8 @@ import android.os.Looper;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -65,6 +73,7 @@ public final class SoundSettingsHook {
 
     private static final String KEY_CATEGORY = "muyu_sound_category";
     private static final String KEY_MULTI_FOCUS = "muyu_multi_audio_focus";
+    private static final String KEY_AUTO_BP = "muyu_auto_bit_perfect";
     private static final String KEY_MIXER_DIALOG = "muyu_per_app_mixer_dialog";
     private static final String KEY_OPEN_ROUTER = "muyu_open_audio_router";
     private static final String KEY_APP_VOL_PREFIX = "muyu_app_vol_";
@@ -79,11 +88,14 @@ public final class SoundSettingsHook {
     private static volatile long sLastFetchMs = 0L;
     private static volatile boolean sFetching = false;
 
+    private static volatile boolean sLastHadSoundFrag = false;
+
     private static final Runnable sPollRunnable = new Runnable() {
         @Override
         public void run() {
             try {
                 boolean hasSoundFrag = refreshVisibleSoundFragments();
+                sLastHadSoundFrag = hasSoundFrag;
                 if (hasSoundFrag) {
                     triggerAsyncFetchIfNeeded(false);
                 }
@@ -91,7 +103,7 @@ public final class SoundSettingsHook {
                 Log.w(TAG, "poll error", t);
             }
             if (!sResumedActivities.isEmpty()) {
-                sMain.postDelayed(this, 1000);
+                sMain.postDelayed(this, sLastHadSoundFrag ? 950L : 2500L);
             }
         }
     };
@@ -119,10 +131,15 @@ public final class SoundSettingsHook {
             @Override
             public void onActivityResumed(Activity a) {
                 sResumedActivities.add(a);
-                triggerAsyncFetchIfNeeded(true);
-                scheduleBurst();
+                if (refreshVisibleSoundFragments()) {
+                    sLastHadSoundFrag = true;
+                    triggerAsyncFetchIfNeeded(true);
+                    scheduleBurst();
+                } else {
+                    sLastHadSoundFrag = false;
+                }
                 sMain.removeCallbacks(sPollRunnable);
-                sMain.postDelayed(sPollRunnable, 800);
+                sMain.postDelayed(sPollRunnable, sLastHadSoundFrag ? 800L : 1500L);
             }
             @Override
             public void onActivityPaused(Activity a) {
@@ -295,6 +312,55 @@ public final class SoundSettingsHook {
                 callOneArg(mafPref, "setChecked", boolean.class, mafEnabled);
             }
 
+            // 2b. Auto True Bit-Perfect SwitchPreferenceCompat (synced 2-way with daemon!)
+            JSONObject telObj = mixer != null ? mixer.optJSONObject("telemetry") : null;
+            boolean autoBpEnabled = telObj != null ? telObj.optBoolean("autoBitPerfect", true) : true;
+            String bpStatus = telObj != null ? telObj.optString("bitPerfectStatus", "READY") : "READY";
+            String activeFx = telObj != null ? telObj.optString("activeEffect", "") : "";
+            Object bpPref = callOneArg(cat, "findPreference", CharSequence.class, KEY_AUTO_BP);
+            if (bpPref == null) {
+                Class<?> swCls = loadSwitchPrefClass(cl);
+                bpPref = newPrefInstance(swCls, prefCtx);
+                callOneArg(bpPref, "setKey", String.class, KEY_AUTO_BP);
+                callOneArg(bpPref, "setTitle", CharSequence.class, "Auto True Bit-Perfect");
+                callOneArg(bpPref, "setOrder", int.class, 2);
+                callOneArg(bpPref, "setIconSpaceReserved", boolean.class, false);
+                callOneArg(bpPref, "setPersistent", boolean.class, false);
+
+                Class<?> changeListenerCls = cl.loadClass("androidx.preference.Preference$OnPreferenceChangeListener");
+                Object bpProxy = Proxy.newProxyInstance(cl, new Class<?>[]{changeListenerCls}, new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        if ("onPreferenceChange".equals(method.getName()) && args != null && args.length >= 2) {
+                            final boolean newVal = Boolean.TRUE.equals(args[1]);
+                            sIo.execute(new Runnable() {
+                                @Override public void run() {
+                                    try {
+                                        JSONObject req = new JSONObject();
+                                        req.put("enabled", newVal);
+                                        httpRequest("POST", "/set_auto_bit_perfect", req.toString());
+                                        triggerAsyncFetchIfNeeded(true);
+                                    } catch (Throwable ignored) {}
+                                }
+                            });
+                            return Boolean.TRUE;
+                        }
+                        return Boolean.FALSE;
+                    }
+                });
+                Method setChange = findMethodByNameAndArity(bpPref.getClass(), "setOnPreferenceChangeListener", 1);
+                if (setChange != null) setChange.invoke(bpPref, bpProxy);
+                Method addPref = findMethodByNameAndArity(cat.getClass(), "addPreference", 1);
+                if (addPref != null) addPref.invoke(cat, bpPref);
+            }
+            String bpSum = "Matches USB DAC (384 kHz) & BT (aptX/LDAC/LHDC) to each song • " + bpStatus
+                    + (!activeFx.isEmpty() ? (" • ✦ " + activeFx) : "");
+            callOneArg(bpPref, "setSummary", CharSequence.class, bpSum);
+            Boolean curBpChecked = (Boolean) callNoArg(bpPref, "isChecked");
+            if (curBpChecked == null || curBpChecked != autoBpEnabled) {
+                callOneArg(bpPref, "setChecked", boolean.class, autoBpEnabled);
+            }
+
             // 3. Inline SeekBarPreferences for active / configured apps directly inside Sound Settings!
             Set<String> activeKeys = new HashSet<>();
             int appOrder = 10;
@@ -398,15 +464,13 @@ public final class SoundSettingsHook {
             String mixerSummary = buildMixerSummary(apps);
             callOneArg(mixerPref, "setSummary", CharSequence.class, mixerSummary);
 
-            // 5. Open Muyu Audio Router shortcut
+            // 5. Open Muyu Audio Router shortcut (with live pipeline & Dolby summary)
             Object routerPref = callOneArg(cat, "findPreference", CharSequence.class, KEY_OPEN_ROUTER);
             if (routerPref == null) {
                 Class<?> prefCls = cl.loadClass("androidx.preference.Preference");
                 routerPref = newPrefInstance(prefCls, prefCtx);
                 callOneArg(routerPref, "setKey", String.class, KEY_OPEN_ROUTER);
                 callOneArg(routerPref, "setTitle", CharSequence.class, "Audio Device Router");
-                callOneArg(routerPref, "setSummary", CharSequence.class,
-                        "Speaker & mic selector, per-app profiles, codec & mic test studio");
                 callOneArg(routerPref, "setOrder", int.class, 45);
                 callOneArg(routerPref, "setIconSpaceReserved", boolean.class, false);
                 bindClick(cl, routerPref, new Runnable() {
@@ -427,6 +491,18 @@ public final class SoundSettingsHook {
                 });
                 Method addPref = findMethodByNameAndArity(cat.getClass(), "addPreference", 1);
                 if (addPref != null) addPref.invoke(cat, routerPref);
+            }
+            if (telObj != null) {
+                String devN = telObj.optString("activeDeviceName", "Built-in Speaker");
+                String codN = telObj.optString("codecName", "PCM");
+                int srHz = telObj.optInt("sampleRateHz", 48000);
+                String srS = (srHz % 1000 == 0) ? (srHz / 1000) + " kHz" : String.format(java.util.Locale.US, "%.1f kHz", srHz / 1000.0);
+                String rSum = devN + " • " + codN + " (" + srS + ")"
+                        + (!activeFx.isEmpty() ? (" • ✦ " + activeFx) : "");
+                callOneArg(routerPref, "setSummary", CharSequence.class, rSum);
+            } else {
+                callOneArg(routerPref, "setSummary", CharSequence.class,
+                        "Speaker & mic selector, per-app profiles, codec & mic test studio");
             }
         } catch (Throwable t) {
             Log.w(TAG, "enhanceSoundSettingsFragment error", t);
@@ -644,27 +720,45 @@ public final class SoundSettingsHook {
         top.addView(outChip);
         box.addView(top);
 
-        // Slider row: Mute button + SeekBar + %
+        // Slider row: Thick Pill Slider + 1-Tap Mute/% pill
         LinearLayout sRow = new LinearLayout(activity);
         sRow.setOrientation(LinearLayout.HORIZONTAL);
         sRow.setGravity(Gravity.CENTER_VERTICAL);
-        sRow.setPadding(0, dp(activity, 4), 0, 0);
+        sRow.setPadding(0, dp(activity, 5), 0, 0);
 
+        final int[] curVol = new int[]{volPct};
         final TextView pctTv = new TextView(activity);
-        pctTv.setText(muted[0] ? "Mute" : (volPct + "%"));
-        pctTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        pctTv.setMinWidth(dp(activity, 40));
-        pctTv.setGravity(Gravity.END);
+        pctTv.setText(muted[0] ? "Muted" : (curVol[0] + "%"));
+        pctTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        pctTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        pctTv.setMinWidth(dp(activity, 48));
+        pctTv.setGravity(Gravity.CENTER);
+        pctTv.setPadding(dp(activity, 8), dp(activity, 4), dp(activity, 8), dp(activity, 4));
+        GradientDrawable pctBg = new GradientDrawable();
+        pctBg.setColor(muted[0] ? 0x44EF4444 : 0x226688FF);
+        pctBg.setCornerRadius(dp(activity, 12));
+        pctTv.setBackground(pctBg);
 
-        final SeekBar sb = new SeekBar(activity);
+        int accentCol = 0xFF7EA6FF;
+        try {
+            int aid = activity.getResources().getIdentifier("system_accent1_200", "color", "android");
+            if (aid != 0) accentCol = activity.getResources().getColor(aid, null);
+        } catch (Throwable ignored) {}
+
+        final ThickPillSlider sb = new ThickPillSlider(activity, accentCol, dp(activity, 16));
         sb.setMax(100);
-        sb.setProgress(muted[0] ? 0 : volPct);
-        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+        sb.setProgress(muted[0] ? 0 : curVol[0]);
+        sb.setOnValueChangeListener(new ThickPillSlider.OnValueChangeListener() {
             @Override
-            public void onProgressChanged(SeekBar seekBar, final int progress, boolean fromUser) {
+            public void onValueChanged(final int progress, boolean fromUser) {
                 if (!fromUser) return;
+                curVol[0] = progress;
                 muted[0] = (progress == 0);
-                pctTv.setText(muted[0] ? "Mute" : (progress + "%"));
+                pctTv.setText(muted[0] ? "Muted" : (progress + "%"));
+                GradientDrawable bg = new GradientDrawable();
+                bg.setColor(muted[0] ? 0x44EF4444 : 0x226688FF);
+                bg.setCornerRadius(dp(activity, 12));
+                pctTv.setBackground(bg);
                 sIo.execute(new Runnable() {
                     @Override
                     public void run() {
@@ -678,11 +772,40 @@ public final class SoundSettingsHook {
                     }
                 });
             }
-            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
-            @Override public void onStopTrackingTouch(SeekBar seekBar) { triggerAsyncFetchIfNeeded(true); }
+            @Override public void onStopTracking() { triggerAsyncFetchIfNeeded(true); }
         });
 
-        sRow.addView(sb, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        pctTv.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                muted[0] = !muted[0];
+                if (!muted[0] && curVol[0] == 0) curVol[0] = 80;
+                sb.setProgress(muted[0] ? 0 : curVol[0]);
+                pctTv.setText(muted[0] ? "Muted" : (curVol[0] + "%"));
+                GradientDrawable bg = new GradientDrawable();
+                bg.setColor(muted[0] ? 0x44EF4444 : 0x226688FF);
+                bg.setCornerRadius(dp(activity, 12));
+                pctTv.setBackground(bg);
+                final int sendVol = curVol[0];
+                final boolean sendMute = muted[0];
+                sIo.execute(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            JSONObject r = new JSONObject();
+                            r.put("pkg", pkg);
+                            r.put("volumePct", sendVol);
+                            r.put("muted", sendMute);
+                            httpRequest("POST", "/set_app_volume", r.toString());
+                            triggerAsyncFetchIfNeeded(true);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            }
+        });
+
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(0, dp(activity, 34), 1f);
+        sbLp.rightMargin = dp(activity, 10);
+        sRow.addView(sb, sbLp);
         sRow.addView(pctTv);
         box.addView(sRow);
 
@@ -962,5 +1085,144 @@ public final class SoundSettingsHook {
         Method m = findMethod(obj.getClass(), name, type);
         if (m == null) return null;
         try { return m.invoke(obj, arg); } catch (Throwable ignored) { return null; }
+    }
+
+    /** High-craft thick expressive pill slider for Settings Mixer Dialog. */
+    private static final class ThickPillSlider extends View {
+        interface OnValueChangeListener {
+            void onValueChanged(int value, boolean fromUser);
+            void onStopTracking();
+        }
+
+        private final Paint mTrackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mGlossPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint mThumbPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF mTrackRect = new RectF();
+        private final RectF mFillRect = new RectF();
+        private final RectF mThumbRect = new RectF();
+        private final Path mClipPath = new Path();
+        private final float mDensity;
+        private final float mBaseTrackH;
+        private final int mAccent;
+        private final int mAccentHi;
+
+        private int mMax = 100;
+        private int mProgress = 0;
+        private float mVisualFrac = 0f;
+        private boolean mDragging = false;
+        private OnValueChangeListener mListener;
+
+        ThickPillSlider(Context ctx, int accentColor, int trackHeightPx) {
+            super(ctx);
+            mDensity = ctx.getResources().getDisplayMetrics().density;
+            mBaseTrackH = Math.max(12f * mDensity, trackHeightPx);
+            mAccent = accentColor;
+            int r = Math.min(255, Math.round(Color.red(accentColor) * 0.72f + 255f * 0.28f));
+            int g = Math.min(255, Math.round(Color.green(accentColor) * 0.72f + 255f * 0.28f));
+            int b = Math.min(255, Math.round(Color.blue(accentColor) * 0.72f + 255f * 0.28f));
+            mAccentHi = Color.rgb(r, g, b);
+
+            mTrackPaint.setStyle(Paint.Style.FILL);
+            mTrackPaint.setColor(0x338899AA);
+            mBorderPaint.setStyle(Paint.Style.STROKE);
+            mBorderPaint.setStrokeWidth(Math.max(1f, 0.9f * mDensity));
+            mBorderPaint.setColor(0x28FFFFFF);
+            mFillPaint.setStyle(Paint.Style.FILL);
+            mGlossPaint.setStyle(Paint.Style.FILL);
+            mThumbPaint.setStyle(Paint.Style.FILL);
+            mThumbPaint.setColor(0xEBFFFFFF);
+        }
+
+        void setMax(int max) { mMax = Math.max(1, max); invalidate(); }
+        void setProgress(int p) {
+            mProgress = Math.max(0, Math.min(mMax, p));
+            mVisualFrac = mProgress / (float) mMax;
+            invalidate();
+        }
+        void setOnValueChangeListener(OnValueChangeListener l) { mListener = l; }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                mDragging = true;
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                updateFromTouchX(ev.getX());
+                return true;
+            } else if (action == MotionEvent.ACTION_MOVE && mDragging) {
+                updateFromTouchX(ev.getX());
+                return true;
+            } else if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) && mDragging) {
+                updateFromTouchX(ev.getX());
+                mDragging = false;
+                if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+                invalidate();
+                if (mListener != null) mListener.onStopTracking();
+                return true;
+            }
+            return super.onTouchEvent(ev);
+        }
+
+        private void updateFromTouchX(float x) {
+            float pad = 2f * mDensity;
+            float w = Math.max(1f, getWidth() - pad * 2f);
+            float frac = Math.max(0f, Math.min(1f, (x - pad) / w));
+            mVisualFrac = frac;
+            int next = Math.round(frac * mMax);
+            if (next != mProgress) {
+                boolean edge = (next == 0 || next == mMax);
+                mProgress = next;
+                if (edge) {
+                    try { performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); } catch (Throwable ignored) {}
+                }
+                if (mListener != null) mListener.onValueChanged(mProgress, true);
+            }
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            int w = getWidth(), h = getHeight();
+            if (w <= 4 || h <= 4) return;
+            float padX = 2f * mDensity;
+            float th = Math.min(mBaseTrackH + (mDragging ? 2.5f * mDensity : 0f), h - 4f * mDensity);
+            float top = (h - th) * 0.5f;
+            float r = th * 0.5f;
+
+            mTrackRect.set(padX, top, w - padX, top + th);
+            c.drawRoundRect(mTrackRect, r, r, mTrackPaint);
+
+            float fillW = mTrackRect.width() * mVisualFrac;
+            if (fillW > 1f) {
+                c.save();
+                mClipPath.reset();
+                mClipPath.addRoundRect(mTrackRect, r, r, Path.Direction.CW);
+                c.clipPath(mClipPath);
+                float visW = Math.max(th, fillW);
+                mFillRect.set(mTrackRect.left + fillW - visW, top, mTrackRect.left + fillW, top + th);
+                mFillPaint.setShader(new LinearGradient(
+                        mTrackRect.left, top, mTrackRect.left + Math.max(th, fillW), top + th,
+                        mAccent, mAccentHi, Shader.TileMode.CLAMP));
+                c.drawRoundRect(mFillRect, r, r, mFillPaint);
+
+                mGlossPaint.setShader(new LinearGradient(
+                        0f, top, 0f, top + th * 0.52f,
+                        mDragging ? 0x4CFFFFFF : 0x34FFFFFF, Color.TRANSPARENT, Shader.TileMode.CLAMP));
+                c.drawRect(mTrackRect.left, top, mTrackRect.left + fillW, top + th * 0.52f, mGlossPaint);
+
+                if (fillW >= th * 0.72f) {
+                    float handleW = (mDragging ? 3.8f : 3.0f) * mDensity;
+                    float handleH = th * 0.54f;
+                    float hx = mTrackRect.left + fillW - Math.max(handleW * 2.0f, th * 0.34f);
+                    float hy = top + (th - handleH) * 0.5f;
+                    mThumbRect.set(hx - handleW * 0.5f, hy, hx + handleW * 0.5f, hy + handleH);
+                    c.drawRoundRect(mThumbRect, handleW * 0.5f, handleW * 0.5f, mThumbPaint);
+                }
+                c.restore();
+            }
+            c.drawRoundRect(mTrackRect, r, r, mBorderPaint);
+        }
     }
 }

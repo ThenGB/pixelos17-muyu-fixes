@@ -32,6 +32,7 @@ public final class HostClient {
         public boolean turnOffScreen = false;
         public boolean autoStartOnBoot = true;
         public boolean autoPairEnabled = false;
+        public boolean gamesOnVirtualDisplay = true;
         public String autoPin = "1234";
         public boolean pairPending = false;
         public String pairClientIp = "";
@@ -39,9 +40,15 @@ public final class HostClient {
         public long videoFrames = 0;
         public long videoBytes = 0;
         public long audioFrames = 0;
+        public long avgPacketizeUs = 0;
+        public long rsCacheHits = 0;
         public float liveFps = 0f;
+        public float liveMbps = 0f;
         public float encodeMs = 0f;
         public String codecName = "";
+        public String displayLabel = "";
+        public boolean virtualDisplayActive = false;
+        public int virtualDisplayId = 0;
         public int gameCount = 0;
         public final List<String> pairedNames = new ArrayList<>();
     }
@@ -91,6 +98,7 @@ public final class HostClient {
             st.turnOffScreen = o.optBoolean("turnOffScreen", false);
             st.autoStartOnBoot = o.optBoolean("autoStartOnBoot", true);
             st.autoPairEnabled = o.optBoolean("autoPairEnabled", false);
+            st.gamesOnVirtualDisplay = o.optBoolean("gamesOnVirtualDisplay", true);
             st.autoPin = o.optString("autoPin", "1234");
             st.pairPending = o.optBoolean("pairPending", false);
             st.pairClientIp = o.optString("pairClientIp", "");
@@ -98,9 +106,15 @@ public final class HostClient {
             st.videoFrames = o.optLong("videoFrames", 0);
             st.videoBytes = o.optLong("videoBytes", 0);
             st.audioFrames = o.optLong("audioFrames", 0);
+            st.avgPacketizeUs = o.optLong("avgPacketizeUs", 0);
+            st.rsCacheHits = o.optLong("rsCacheHits", 0);
             st.liveFps = (float) o.optDouble("liveFps", 0.0);
+            st.liveMbps = (float) o.optDouble("liveMbps", 0.0);
             st.encodeMs = (float) o.optDouble("encodeMs", 0.0);
             st.codecName = o.optString("codecName", "");
+            st.displayLabel = o.optString("displayLabel", "");
+            st.virtualDisplayActive = o.optBoolean("virtualDisplayActive", false);
+            st.virtualDisplayId = o.optInt("virtualDisplayId", 0);
             st.gameCount = o.optInt("gameCount", 0);
             JSONArray arr = o.optJSONArray("pairedClients");
             if (arr != null) {

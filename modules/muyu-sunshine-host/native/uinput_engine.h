@@ -57,14 +57,20 @@ public:
         ~LockGuard() { pthread_mutex_unlock(m); }
     };
 
+    void setTouchResolution(int w, int h) {
+        LockGuard lk(&mu_);
+        touchMaxX_ = (w >= 320 && w <= 8192) ? w : TOUCH_MAX_X;
+        touchMaxY_ = (h >= 320 && h <= 8192) ? h : TOUCH_MAX_Y;
+    }
+
     void initAll() {
         LockGuard lk(&mu_);
         if (fdGamepad_ < 0) fdGamepad_ = createXbox360Gamepad();
         if (fdMouse_ < 0) fdMouse_ = createMouse();
         if (fdKeyboard_ < 0) fdKeyboard_ = createKeyboard();
-        if (fdTouch_ < 0) fdTouch_ = createTouchscreen();
-        ULOGI("uinput devices ready: pad=%d mouse=%d kbd=%d touch=%d",
-              fdGamepad_, fdMouse_, fdKeyboard_, fdTouch_);
+        if (fdTouch_ < 0) fdTouch_ = createTouchscreen(touchMaxX_, touchMaxY_);
+        ULOGI("uinput devices ready (%dx%d): pad=%d mouse=%d kbd=%d touch=%d",
+              touchMaxX_, touchMaxY_, fdGamepad_, fdMouse_, fdKeyboard_, fdTouch_);
     }
 
     void destroyAll() {
@@ -167,13 +173,13 @@ public:
     // eventType: 1=DOWN, 2=UP, 3=MOVE, 4=CANCEL (per Moonlight LI_TOUCH_EVENT_*)
     void injectTouch(uint8_t eventType, uint32_t pointerId, float normX, float normY) {
         LockGuard lk(&mu_);
-        if (fdTouch_ < 0) fdTouch_ = createTouchscreen();
+        if (fdTouch_ < 0) fdTouch_ = createTouchscreen(touchMaxX_, touchMaxY_);
         if (fdTouch_ < 0) return;
 
         if (normX < 0.f) normX = 0.f; else if (normX > 1.f) normX = 1.f;
         if (normY < 0.f) normY = 0.f; else if (normY > 1.f) normY = 1.f;
-        int px = static_cast<int>(normX * TOUCH_MAX_X);
-        int py = static_cast<int>(normY * TOUCH_MAX_Y);
+        int px = static_cast<int>(normX * touchMaxX_);
+        int py = static_cast<int>(normY * touchMaxY_);
 
         int slot = findOrAllocSlot(pointerId, eventType == 1 || eventType == 3);
         if (slot < 0) return;
@@ -225,6 +231,8 @@ private:
     bool slotActive_[MAX_TOUCH_SLOTS];
     uint32_t slotPointerId_[MAX_TOUCH_SLOTS];
     int nextTrackingId_ = 1;
+    int touchMaxX_ = TOUCH_MAX_X;
+    int touchMaxY_ = TOUCH_MAX_Y;
     float lastAbsX_ = 0.5f;
     float lastAbsY_ = 0.5f;
     bool absTouchDown_ = false;
@@ -294,6 +302,7 @@ private:
         setAbs(fd, ABS_RZ, 0, 255, 0, 0);
         setAbs(fd, ABS_HAT0X, -1, 1, 0, 0);
         setAbs(fd, ABS_HAT0Y, -1, 1, 0, 0);
+        ioctl(fd, UI_SET_PHYS, "muyu-sunshine-pad");
 
         struct uinput_setup us;
         memset(&us, 0, sizeof(us));
@@ -323,6 +332,7 @@ private:
         ioctl(fd, UI_SET_RELBIT, REL_Y);
         ioctl(fd, UI_SET_RELBIT, REL_WHEEL);
         ioctl(fd, UI_SET_RELBIT, REL_HWHEEL);
+        ioctl(fd, UI_SET_PHYS, "muyu-sunshine-mouse");
 
         struct uinput_setup us;
         memset(&us, 0, sizeof(us));
@@ -338,7 +348,7 @@ private:
         return fd;
     }
 
-    static int createTouchscreen() {
+    static int createTouchscreen(int maxX, int maxY) {
         int fd = openUinput();
         if (fd < 0) return -1;
         ioctl(fd, UI_SET_EVBIT, EV_KEY);
@@ -347,8 +357,9 @@ private:
         ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH);
         setAbs(fd, ABS_MT_SLOT, 0, MAX_TOUCH_SLOTS - 1, 0, 0);
         setAbs(fd, ABS_MT_TRACKING_ID, 0, 65535, 0, 0);
-        setAbs(fd, ABS_MT_POSITION_X, 0, TOUCH_MAX_X, 0, 0);
-        setAbs(fd, ABS_MT_POSITION_Y, 0, TOUCH_MAX_Y, 0, 0);
+        setAbs(fd, ABS_MT_POSITION_X, 0, maxX, 0, 0);
+        setAbs(fd, ABS_MT_POSITION_Y, 0, maxY, 0, 0);
+        ioctl(fd, UI_SET_PHYS, "muyu-sunshine-touch");
 
         struct uinput_setup us;
         memset(&us, 0, sizeof(us));
@@ -371,6 +382,7 @@ private:
         for (int k = 1; k < 248; k++) {
             ioctl(fd, UI_SET_KEYBIT, k);
         }
+        ioctl(fd, UI_SET_PHYS, "muyu-sunshine-kbd");
         struct uinput_setup us;
         memset(&us, 0, sizeof(us));
         us.id.bustype = BUS_VIRTUAL;

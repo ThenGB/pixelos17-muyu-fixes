@@ -53,7 +53,7 @@ public final class MainActivity extends Activity {
     private TextView mHostNameVal;
     private TextView mFps60, mFps90, mFps120, mFps144;
     private TextView mFec0, mFec10, mFec20;
-    private Switch mSwMuteLocal, mSwScreenOff, mSwAutoBoot, mSwAutoPair;
+    private Switch mSwGamesOnVd, mSwMuteLocal, mSwScreenOff, mSwAutoBoot, mSwAutoPair;
     private TextView mPairedSummary;
     private TextView mBtnUnpairAll;
 
@@ -136,7 +136,7 @@ public final class MainActivity extends Activity {
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
         title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         TextView sub = new TextView(this);
-        sub.setText("Native SM8635 HEVC/HDR10 • 144 Hz • Moonlight Ready");
+        sub.setText("SM8635 Cortex-X4 LTO • HEVC/HDR10 144 Hz • 2nd Screen VD");
         sub.setTextColor(COL_TEXT_SEC);
         sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         tCol.addView(title);
@@ -367,6 +367,11 @@ public final class MainActivity extends Activity {
         cfg.addView(fecRow);
         cfg.addView(makeDivider());
 
+        mSwGamesOnVd = addSwitchRow(cfg, "Launch Games on 2nd Virtual Display",
+                "Creates an exact-aspect independent 2nd screen (no black bars, main screen stays free)",
+                true, v -> sendCfg("gamesOnVd=" + (v ? "1" : "0")));
+        cfg.addView(makeDivider());
+
         mSwMuteLocal = addSwitchRow(cfg, "Mute Tablet Speakers While Streaming",
                 "Routes game audio cleanly to Moonlight without local echo",
                 true, v -> sendCfg("muteLocal=" + (v ? "1" : "0")));
@@ -430,6 +435,7 @@ public final class MainActivity extends Activity {
 
         mSuppressCb = true;
         mMasterToggle.setChecked(st.enabled);
+        mSwGamesOnVd.setChecked(st.gamesOnVirtualDisplay);
         mSwMuteLocal.setChecked(st.muteLocalAudio);
         mSwScreenOff.setChecked(st.turnOffScreen);
         mSwAutoBoot.setChecked(st.autoStartOnBoot);
@@ -453,15 +459,15 @@ public final class MainActivity extends Activity {
         }
 
         if (st.streaming) {
-            mStatusBadge.setText("STREAMING LIVE • SM8635 HW");
+            mStatusBadge.setText(st.virtualDisplayActive ? "2ND SCREEN VD • SM8635 HW" : "STREAMING LIVE • SM8635 HW");
             mStatusBadge.setTextColor(COL_EMERALD);
             mStatusBadge.setBackground(roundRect(0x2234D399, 0x5534D399, dp(14), dp(1)));
             mStatusHeadline.setText("Active GameStream" + (st.clientIp.isEmpty() ? "" : " → " + st.clientIp));
             mStatusSub.setText(st.statusNote);
             mTelemetryBar.setVisibility(View.VISIBLE);
             String codecShort = st.codecName.contains("hevc") ? "HEVC" : (st.codecName.contains("avc") ? "H.264" : st.codecName);
-            mTelemetryBar.setText(String.format(Locale.US, "%s • %.1f fps • %.1f ms encode • %d frames",
-                    codecShort, st.liveFps, st.encodeMs, st.videoFrames));
+            mTelemetryBar.setText(String.format(Locale.US, "%s • %.1f fps • %.1f Mbps • %.1f ms enc • %.2f ms net",
+                    codecShort, st.liveFps, st.liveMbps, st.encodeMs, st.avgPacketizeUs / 1000f));
             mBtnStopStream.setVisibility(View.VISIBLE);
         } else if (st.enabled) {
             mStatusBadge.setText("ONLINE • MDNS DISCOVERABLE");

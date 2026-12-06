@@ -11,21 +11,22 @@ VER=$(grep '^version=' "$ROOT/module/module.prop" | cut -d= -f2)
 rm -rf "$BUILD/native" "$BUILD/daemon_cls" "$BUILD/app_cls" "$BUILD/gen" "$BUILD/res_flat" "$BUILD/staging"
 mkdir -p "$BUILD/native" "$BUILD/daemon_cls" "$BUILD/app_cls" "$BUILD/gen" "$BUILD/res_flat" "$BUILD/staging" "$DIST"
 
-echo "=== 1. Compiling Native ARM64 NEON Engine (libmuyu_sunshine.so) ==="
+echo "=== 1. Compiling Native ARM64 NEON+LTO Engine (SM8635 Cortex-X4 tuned) ==="
+CFLAGS_OPT="-O3 -march=armv8.2-a+simd+crc+crypto -mtune=cortex-x4 -flto -fPIC"
 for f in "$NAT/third_party/enet/"*.c; do
-  clang -O3 -fPIC -DHAS_SOCKLEN_T -DHAS_FCNTL -DHAS_POLL -DHAS_GETADDRINFO -DHAS_GETNAMEINFO -DHAS_INET_PTON -DHAS_INET_NTOP -DHAS_MSGHDR_FLAGS \
+  clang $CFLAGS_OPT -DHAS_SOCKLEN_T -DHAS_FCNTL -DHAS_POLL -DHAS_GETADDRINFO -DHAS_GETNAMEINFO -DHAS_INET_PTON -DHAS_INET_NTOP -DHAS_MSGHDR_FLAGS \
     -I"$NAT/third_party/enet/include" -c "$f" -o "$BUILD/native/$(basename "$f" .c).o"
 done
-clang -O3 -fPIC -I"$NAT/third_party/nanors" -I"$NAT/third_party/nanors/deps/obl" \
+clang $CFLAGS_OPT -I"$NAT/third_party/nanors" -I"$NAT/third_party/nanors/deps/obl" \
   -c "$NAT/third_party/nanors/rs.c" -o "$BUILD/native/rs.o"
-clang -O3 -fPIC -I"$NAT/third_party/nanors" -I"$NAT/third_party/nanors/deps/obl" \
+clang $CFLAGS_OPT -I"$NAT/third_party/nanors" -I"$NAT/third_party/nanors/deps/obl" \
   -c "$NAT/third_party/nanors/deps/obl/oblas_lite.c" -o "$BUILD/native/oblas_lite.o"
-clang -O3 -fPIC -I"$NAT/third_party/nanors" -I"$NAT/third_party/nanors/deps/obl" \
+clang $CFLAGS_OPT -I"$NAT/third_party/nanors" -I"$NAT/third_party/nanors/deps/obl" \
   -c "$NAT/third_party/nanors/deps/obl/oblas_common.c" -o "$BUILD/native/oblas_common.o"
-clang++ -std=c++17 -O3 -fPIC -fno-exceptions -fno-rtti \
+clang++ -std=c++17 $CFLAGS_OPT -fno-exceptions -fno-rtti \
   -I"$NAT/third_party/enet/include" -I"$NAT/third_party/nanors" -I"$NAT/third_party/nanors/deps/obl" \
   -c "$NAT/muyu_sunshine_jni.cpp" -o "$BUILD/native/muyu_sunshine_jni.o"
-clang++ -shared -fPIC -nostdlib++ -Wl,-s -Wl,--gc-sections \
+clang++ -shared -fPIC -flto -nostdlib++ -Wl,-s -Wl,--gc-sections \
   "$BUILD/native/"*.o -llog -ldl -lm \
   -o "$BUILD/libmuyu_sunshine.so"
 

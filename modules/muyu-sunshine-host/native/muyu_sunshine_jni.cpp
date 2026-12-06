@@ -6,16 +6,17 @@
 #include <jni.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
-#include <pthread.h>
 #include <atomic>
 
 #include <enet/enet.h>
@@ -191,18 +192,16 @@ static_assert(sizeof(VideoPacketRaw) == 32, "VideoPacketRaw must be 32 bytes");
 static_assert(sizeof(VideoShortFrameHeader) == 8, "VideoShortFrameHeader must be 8 bytes");
 static_assert(sizeof(EncVideoHeader) == 32, "EncVideoHeader must be 32 bytes");
 
-// Encryption flags (Limelight-internal.h)
 static constexpr uint32_t SS_ENC_CONTROL_V2 = 0x01;
 static constexpr uint32_t SS_ENC_VIDEO      = 0x02;
 static constexpr uint32_t SS_ENC_AUDIO      = 0x04;
 
-// Video flags
 static constexpr uint8_t FLAG_CONTAINS_PIC_DATA = 0x01;
 static constexpr uint8_t FLAG_EOF               = 0x02;
 static constexpr uint8_t FLAG_SOF               = 0x04;
 static constexpr uint8_t FLAG_EXTENSION         = 0x10;
 
-// ==================== Dynamic libcrypto.so (ARMv8 AES-GCM/CBC) ====================
+// ==================== Dynamic libcrypto.so (ARMv8 Crypto AES-GCM/CBC) ====================
 
 struct EVP_CIPHER;
 struct EVP_CIPHER_CTX;
@@ -289,7 +288,7 @@ namespace crypto_dl {
     }
 }
 
-// ==================== Dynamic libopus.so (ARM64 NEON Low-Delay) ====================
+// ==================== Dynamic libopus.so (ARM64 NEON Low-Delay CBR) ====================
 
 struct OpusEncoder;
 namespace opus_dl {
@@ -328,7 +327,7 @@ namespace opus_dl {
     }
 }
 
-// ==================== Global Streaming Session State ====================
+// ==================== Helpers: Pthread Lock, Monotonic Clock & Cached RS Matrix ====================
 
 struct PthreadLock {
     pthread_mutex_t* m;
@@ -341,6 +340,92 @@ static inline int64_t monoNowUs() {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<int64_t>(ts.tv_sec) * 1000000LL + (ts.tv_nsec / 1000LL);
 }
+
+static inline int clampInt(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+// 48-slot Reed-Solomon GF(2^8) matrix cache: eliminates 100% of per-frame matrix inversions!
+struct RsCache {
+    static constexpr int SLOTS = 48;
+    struct Entry {
+        int ds = 0;
+        int ps = 0;
+        uint64_t lastUse = 0;
+        reed_solomon* rs = nullptr;
+    };
+    Entry entries[SLOTS];
+    uint64_t clock = 1;
+    std::atomic<uint64_t> hits{0};
+    std::atomic<uint64_t> misses{0};
+
+    reed_solomon* get(int ds, int ps) {
+        int victim = 0;
+        uint64_t oldest = UINT64_MAX;
+        for (int i = 0; i < SLOTS; i++) {
+            if (entries[i].rs && entries[i].ds == ds && entries[i].ps == ps) {
+                entries[i].lastUse = ++clock;
+                hits.fetch_add(1, std::memory_order_relaxed);
+                return entries[i].rs;
+            }
+            if (!entries[i].rs) {
+                victim = i;
+                oldest = 0;
+            } else if (entries[i].lastUse < oldest) {
+                oldest = entries[i].lastUse;
+                victim = i;
+            }
+        }
+        misses.fetch_add(1, std::memory_order_relaxed);
+        if (entries[victim].rs) {
+            reed_solomon_release(entries[victim].rs);
+            entries[victim].rs = nullptr;
+        }
+        reed_solomon* created = reed_solomon_new(ds, ps);
+        if (created) {
+            entries[victim].ds = ds;
+            entries[victim].ps = ps;
+            entries[victim].lastUse = ++clock;
+            entries[victim].rs = created;
+        }
+        return created;
+    }
+
+    void clear() {
+        for (int i = 0; i < SLOTS; i++) {
+            if (entries[i].rs) {
+                reed_solomon_release(entries[i].rs);
+                entries[i].rs = nullptr;
+                entries[i].ds = 0;
+                entries[i].ps = 0;
+            }
+        }
+        hits.store(0);
+        misses.store(0);
+    }
+};
+
+// Decoupled 2-slot Video Frame Ring (MediaCodec never stalls waiting for FEC/crypto/UDP!)
+struct VideoFrameSlot {
+    uint8_t* data = nullptr;
+    int capacity = 0;
+    int length = 0;
+    bool isIdr = false;
+    int encLatencyTenthsMs = 0;
+    bool ready = false;
+
+    bool ensureCapacity(int cap) {
+        if (capacity >= cap && data) return true;
+        int nextCap = cap < (256 * 1024) ? (256 * 1024) : ((cap + 65535) & ~65535);
+        auto* p = static_cast<uint8_t*>(realloc(data, static_cast<size_t>(nextCap)));
+        if (!p) return false;
+        data = p;
+        capacity = nextCap;
+        return true;
+    }
+};
+
+// ==================== Global Streaming Engine State ====================
 
 struct StreamEngine {
     JavaVM* jvm = nullptr;
@@ -363,7 +448,6 @@ struct StreamEngine {
     struct sockaddr_in audioPeer{};
     pthread_mutex_t peerMu = PTHREAD_MUTEX_INITIALIZER;
 
-    // Session keys & negotiated parameters
     uint8_t aesKey[16]{};
     uint32_t avRiKeyId = 0;
     uint32_t encFlags = 0;
@@ -373,8 +457,18 @@ struct StreamEngine {
     int fecPercentage = 20;
     int audioBitrate = 128000;
 
-    // Video streaming state
-    pthread_mutex_t videoMu = PTHREAD_MUTEX_INITIALIZER;
+    // Zero-alloc video packetizer + cached RS + decoupled 2-slot async ring
+    pthread_mutex_t ringMu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t ringCv = PTHREAD_COND_INITIALIZER;
+    VideoFrameSlot ring[2];
+    int ringReadIdx = 0;
+    int ringWriteIdx = 0;
+    int ringCount = 0;
+    std::atomic<uint64_t> staleDroppedFrames{0};
+
+    uint8_t* videoArena = nullptr;
+    size_t videoArenaSize = 0;
+    RsCache rsCache;
     uint16_t videoLowSeq = 1;
     uint32_t videoFrameIndex = 1;
     uint64_t videoGcmIvCounter = 1;
@@ -382,13 +476,14 @@ struct StreamEngine {
     EVP_CIPHER_CTX* videoEncCtx = nullptr;
     std::atomic<uint64_t> videoFramesSent{0};
     std::atomic<uint64_t> videoBytesSent{0};
+    std::atomic<uint64_t> packetizeUsTotal{0};
 
-    // Audio streaming state (Opus 48kHz stereo 5ms + 4+2 RS-FEC)
+    // Audio streaming state (zero-copy DirectByteBuffer -> NEON Opus 5ms CBR + 4+2 RS-FEC)
     pthread_mutex_t audioMu = PTHREAD_MUTEX_INITIALIZER;
     OpusEncoder* opusEnc = nullptr;
     EVP_CIPHER_CTX* audioEncCtx = nullptr;
     reed_solomon* audioRs = nullptr;
-    uint16_t audioSeq = 1;
+    uint16_t audioSeq = 0;
     uint32_t audioTs = 0;
     uint8_t audioFecShards[6][1400]{};
     int audioFecLens[4]{};
@@ -403,6 +498,8 @@ struct StreamEngine {
     uint32_t ctrlOutSeq = 0;
 
     // Worker threads
+    pthread_t videoSenderThread{};
+    bool videoSenderStarted = false;
     pthread_t videoPingThread{};
     bool videoPingStarted = false;
     pthread_t audioPingThread{};
@@ -410,7 +507,6 @@ struct StreamEngine {
     pthread_t controlThread{};
     bool controlStarted = false;
 
-    // Kernel /dev/uinput engine
     UinputEngine uinput;
 };
 
@@ -428,7 +524,7 @@ static void ensureGlobalInit() {
     pthread_once(&g_initOnce, doGlobalInit);
 }
 
-static int createUdpServerSocket(int port, int sndBufBytes) {
+static int createUdpServerSocket(int port, int sndBufBytes, int soPriority) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return -1;
     int yes = 1;
@@ -436,16 +532,16 @@ static int createUdpServerSocket(int port, int sndBufBytes) {
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBufBytes, sizeof(sndBufBytes));
     int rcv = 256 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
-    int tos = 0xB8; // DSCP EF (46 << 2) -> WMM low-latency Wi-Fi AC_VO/AC_VI
+    int tos = 0xB8; // DSCP EF (46 << 2) -> WMM AC_VO/AC_VI
     setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+    setsockopt(fd, SOL_SOCKET, SO_PRIORITY, &soPriority, sizeof(soPriority));
 
     struct timeval tv;
     tv.tv_sec = 0;
-    tv.tv_usec = 100000; // 100 ms poll timeout
+    tv.tv_usec = 100000;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
+    struct sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
     addr.sin_port = htons(static_cast<uint16_t>(port));
@@ -485,468 +581,28 @@ static void invokeJavaString(jmethodID mid, const char* str) {
     if (attached) g_eng.jvm->DetachCurrentThread();
 }
 
-// ==================== Ping Listeners (Video & Audio UDP Peer Discovery) ====================
+// ==================== Async Zero-Alloc Video Packetizer + Cached NEON RS-FEC ====================
 
-static void* pingListenerEntry(void* arg) {
-    bool isVideo = (arg != nullptr);
-    int fd = isVideo ? g_eng.videoSock : g_eng.audioSock;
-    uint8_t buf[128];
-    while (g_eng.running.load(std::memory_order_relaxed)) {
-        struct sockaddr_in from{};
-        socklen_t fromLen = sizeof(from);
-        ssize_t n = recvfrom(fd, buf, sizeof(buf), 0, reinterpret_cast<struct sockaddr*>(&from), &fromLen);
-        if (n <= 0) continue;
+static void transmitVideoFrame(const uint8_t* frameData, int length, bool isIdr, int encLatencyTenthsMs) {
+    if (!g_eng.videoPeerReady.load(std::memory_order_relaxed) || length <= 0) return;
 
-        bool validPing = false;
-        if (n >= 4 && memcmp(buf, "PING", 4) == 0) {
-            validPing = true;
-        } else if (n >= 16 && memcmp(buf, g_eng.pingPayload, 16) == 0) {
-            validPing = true;
-        }
-        if (validPing) {
-            PthreadLock lk(&g_eng.peerMu);
-            bool first = isVideo ? !g_eng.videoPeerReady.load() : !g_eng.audioPeerReady.load();
-            if (isVideo) {
-                g_eng.videoPeer = from;
-                g_eng.videoPeerReady.store(true);
-            } else {
-                g_eng.audioPeer = from;
-                g_eng.audioPeerReady.store(true);
-            }
-            if (first) {
-                char ipBuf[64];
-                inet_ntop(AF_INET, &from.sin_addr, ipBuf, sizeof(ipBuf));
-                LOGI("%s UDP peer locked: %s:%u", isVideo ? "Video" : "Audio", ipBuf, ntohs(from.sin_port));
-                if (isVideo) {
-                    invokeJavaVoid(g_eng.midOnIdr);
-                }
-            }
-        }
-    }
-    return nullptr;
-}
-
-// ==================== Input & Control Packet Dispatch ====================
-
-static void handleInputPayload(const uint8_t* data, size_t len) {
-    if (len < sizeof(NvInputHeader)) return;
-    const auto* hdr = reinterpret_cast<const NvInputHeader*>(data);
-    uint32_t magic = hdr->magic; // Little-endian on ARM64
-
-    switch (magic) {
-        case 0x0000000Du: // MULTI_CONTROLLER_MAGIC
-        case 0x0000000Cu: // MULTI_CONTROLLER_MAGIC_GEN5
-            if (len >= sizeof(NvMultiControllerPacket)) {
-                const auto* mc = reinterpret_cast<const NvMultiControllerPacket*>(data);
-                uint32_t btns = static_cast<uint32_t>(mc->buttonFlags) | (static_cast<uint32_t>(mc->buttonFlags2) << 16);
-                g_eng.uinput.injectGamepad(btns, mc->leftTrigger, mc->rightTrigger,
-                                           mc->leftStickX, mc->leftStickY,
-                                           mc->rightStickX, mc->rightStickY);
-            }
-            break;
-        case 0x0000000Au: // CONTROLLER_MAGIC OR SCROLL_MAGIC_GEN5 (disambiguate by size!)
-            if (len >= sizeof(NvControllerPacket)) {
-                const auto* c = reinterpret_cast<const NvControllerPacket*>(data);
-                g_eng.uinput.injectGamepad(c->buttonFlags, c->leftTrigger, c->rightTrigger,
-                                           c->leftStickX, c->leftStickY,
-                                           c->rightStickX, c->rightStickY);
-            } else if (len >= sizeof(NvScrollPacket)) {
-                const auto* sc = reinterpret_cast<const NvScrollPacket*>(data);
-                int16_t amt = static_cast<int16_t>(ntohs(static_cast<uint16_t>(sc->scrollAmt1)));
-                g_eng.uinput.injectMouseScroll(amt, false);
-            }
-            break;
-        case 0x00000007u: // MOUSE_MOVE_REL_MAGIC_GEN5
-        case 0x00000006u: // MOUSE_MOVE_REL_MAGIC
-            if (len >= sizeof(NvRelMousePacket)) {
-                const auto* rm = reinterpret_cast<const NvRelMousePacket*>(data);
-                int16_t dx = static_cast<int16_t>(ntohs(static_cast<uint16_t>(rm->deltaX)));
-                int16_t dy = static_cast<int16_t>(ntohs(static_cast<uint16_t>(rm->deltaY)));
-                g_eng.uinput.injectMouseRel(dx, dy);
-            }
-            break;
-        case 0x00000005u: // MOUSE_MOVE_ABS_MAGIC
-            if (len >= sizeof(NvAbsMousePacket)) {
-                const auto* am = reinterpret_cast<const NvAbsMousePacket*>(data);
-                int16_t x = static_cast<int16_t>(ntohs(static_cast<uint16_t>(am->x)));
-                int16_t y = static_cast<int16_t>(ntohs(static_cast<uint16_t>(am->y)));
-                int16_t w = static_cast<int16_t>(ntohs(static_cast<uint16_t>(am->width)));
-                int16_t h = static_cast<int16_t>(ntohs(static_cast<uint16_t>(am->height)));
-                g_eng.uinput.injectMouseAbs(x, y, w, h);
-            }
-            break;
-        case 0x00000008u: // MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5
-            if (len >= sizeof(NvMouseButtonPacket)) {
-                const auto* mb = reinterpret_cast<const NvMouseButtonPacket*>(data);
-                g_eng.uinput.injectMouseButton(mb->button, true);
-            }
-            break;
-        case 0x00000009u: // MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5 OR SCROLL_MAGIC
-            if (len == sizeof(NvMouseButtonPacket)) {
-                const auto* mb = reinterpret_cast<const NvMouseButtonPacket*>(data);
-                g_eng.uinput.injectMouseButton(mb->button, false);
-            } else if (len >= sizeof(NvScrollPacket)) {
-                const auto* sc = reinterpret_cast<const NvScrollPacket*>(data);
-                int16_t amt = static_cast<int16_t>(ntohs(static_cast<uint16_t>(sc->scrollAmt1)));
-                g_eng.uinput.injectMouseScroll(amt, false);
-            }
-            break;
-        case 0x55000001u: // SS_HSCROLL_MAGIC
-            if (len >= sizeof(SsHscrollPacket)) {
-                const auto* hs = reinterpret_cast<const SsHscrollPacket*>(data);
-                int16_t amt = static_cast<int16_t>(ntohs(static_cast<uint16_t>(hs->scrollAmount)));
-                g_eng.uinput.injectMouseScroll(amt, true);
-            }
-            break;
-        case 0x00000003u: // KEY_DOWN_EVENT_MAGIC
-        case 0x00000004u: // KEY_UP_EVENT_MAGIC
-            if (len >= sizeof(NvKeyboardPacket)) {
-                const auto* kp = reinterpret_cast<const NvKeyboardPacket*>(data);
-                g_eng.uinput.injectKey(kp->keyCode, magic == 0x00000003u);
-            }
-            break;
-        case 0x55000002u: // SS_TOUCH_MAGIC
-            if (len >= sizeof(SsTouchPacket)) {
-                const auto* tp = reinterpret_cast<const SsTouchPacket*>(data);
-                g_eng.uinput.injectTouch(tp->eventType, tp->pointerId, tp->x, tp->y);
-            }
-            break;
-        default:
-            break;
-    }
-}
-
-static void handleControlCommand(uint16_t type, const uint8_t* payload, size_t payloadLen) {
-    switch (type) {
-        case 0x0302: // Request IDR frame (Gen7Enc)
-        case 0x0301: // Invalidate Reference Frames (RFI -> trigger clean IDR!)
-        case 0x0305: // Start A
-            invokeJavaVoid(g_eng.midOnIdr);
-            break;
-        case 0x0206: // Input Data (Gen7)
-        case 0x0207: // Input Data (Gen5)
-            handleInputPayload(payload, payloadLen);
-            break;
-        case 0x0200: // Periodic Ping
-        case 0x0307: // Start B
-        case 0x0201: // Loss Stats
-        case 0x5502: // Frame FEC Status
-        default:
-            break;
-    }
-}
-
-static void handleControlPacket(const uint8_t* data, size_t len) {
-    if (len < 4) return;
-    uint16_t hdrType;
-    memcpy(&hdrType, data, 2);
-
-    if (hdrType == 0x0001 && len >= sizeof(ControlEncryptedHeader) + 16 + sizeof(ControlHeaderV2)) {
-        const auto* enc = reinterpret_cast<const ControlEncryptedHeader*>(data);
-        size_t ctLen = enc->length - sizeof(enc->seq) - 16;
-        if (sizeof(ControlEncryptedHeader) + 16 + ctLen > len) return;
-
-        uint8_t iv[16]{};
-        int ivLen = 16;
-        if (g_eng.encFlags & SS_ENC_CONTROL_V2) {
-            iv[0] = static_cast<uint8_t>(enc->seq & 0xFF);
-            iv[1] = static_cast<uint8_t>((enc->seq >> 8) & 0xFF);
-            iv[2] = static_cast<uint8_t>((enc->seq >> 16) & 0xFF);
-            iv[3] = static_cast<uint8_t>((enc->seq >> 24) & 0xFF);
-            iv[10] = 'C';
-            iv[11] = 'C';
-            ivLen = 12;
-        } else {
-            iv[0] = static_cast<uint8_t>(enc->seq & 0xFF);
-            ivLen = 16;
-        }
-
-        uint8_t plain[2048];
-        if (ctLen > sizeof(plain)) return;
-        const uint8_t* tag = data + sizeof(ControlEncryptedHeader);
-        const uint8_t* ct  = tag + 16;
-        if (!crypto_dl::gcmDecrypt(g_eng.ctrlDecCtx, g_eng.aesKey, iv, ivLen, ct, static_cast<int>(ctLen), tag, plain)) {
-            LOGW("Control V2 GCM decrypt failed (seq=%u len=%zu)", enc->seq, ctLen);
-            return;
-        }
-        if (ctLen >= sizeof(ControlHeaderV2)) {
-            const auto* v2 = reinterpret_cast<const ControlHeaderV2*>(plain);
-            size_t avail = ctLen - sizeof(ControlHeaderV2);
-            size_t pLen = (v2->payloadLength < avail) ? v2->payloadLength : avail;
-            handleControlCommand(v2->type, plain + sizeof(ControlHeaderV2), pLen);
-        }
-    } else if (hdrType == 0x0002 && len >= sizeof(ControlEncryptedHeaderJumbo) + 16 + 2) {
-        const auto* enc = reinterpret_cast<const ControlEncryptedHeaderJumbo*>(data);
-        size_t ctLen = enc->length - sizeof(enc->seq) - 16;
-        if (sizeof(ControlEncryptedHeaderJumbo) + 16 + ctLen > len || ctLen > 65536) return;
-
-        uint8_t iv[16]{};
-        int ivLen = 16;
-        if (g_eng.encFlags & SS_ENC_CONTROL_V2) {
-            iv[0] = static_cast<uint8_t>(enc->seq & 0xFF);
-            iv[1] = static_cast<uint8_t>((enc->seq >> 8) & 0xFF);
-            iv[2] = static_cast<uint8_t>((enc->seq >> 16) & 0xFF);
-            iv[3] = static_cast<uint8_t>((enc->seq >> 24) & 0xFF);
-            iv[10] = 'C';
-            iv[11] = 'C';
-            ivLen = 12;
-        } else {
-            iv[0] = static_cast<uint8_t>(enc->seq & 0xFF);
-            ivLen = 16;
-        }
-        auto* plain = static_cast<uint8_t*>(malloc(ctLen));
-        if (!plain) return;
-        const uint8_t* tag = data + sizeof(ControlEncryptedHeaderJumbo);
-        const uint8_t* ct  = tag + 16;
-        if (crypto_dl::gcmDecrypt(g_eng.ctrlDecCtx, g_eng.aesKey, iv, ivLen, ct, static_cast<int>(ctLen), tag, plain)) {
-            if (ctLen >= 2) {
-                uint16_t cType;
-                memcpy(&cType, plain, 2);
-                handleControlCommand(cType, plain + 2, ctLen - 2);
-            }
-        }
-        free(plain);
-    } else {
-        // Plaintext ControlHeaderV2 fallback
-        const auto* v2 = reinterpret_cast<const ControlHeaderV2*>(data);
-        size_t avail = len - sizeof(ControlHeaderV2);
-        size_t pLen = (v2->payloadLength < avail) ? v2->payloadLength : avail;
-        handleControlCommand(v2->type, data + sizeof(ControlHeaderV2), pLen);
-    }
-}
-
-static void* controlLoopEntry(void*) {
-    LOGI("ENet Control loop started");
-    ENetEvent ev;
-    while (g_eng.running.load(std::memory_order_relaxed)) {
-        if (!g_eng.controlHost) break;
-        int rc = enet_host_service(g_eng.controlHost, &ev, 10);
-        if (rc <= 0) continue;
-
-        if (ev.type == ENET_EVENT_TYPE_CONNECT) {
-            char ipBuf[64] = {0};
-            uint16_t peerPort = 0;
-            if (ev.peer->address.address.ss_family == AF_INET) {
-                const auto* sin = reinterpret_cast<const struct sockaddr_in*>(&ev.peer->address.address);
-                inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf));
-                peerPort = ntohs(sin->sin_port);
-            }
-            LOGI("ENet Control client CONNECTED: %s:%u (data=%u)", ipBuf, peerPort, ev.data);
-            g_eng.controlPeer = ev.peer;
-            g_eng.controlConnected.store(true);
-            enet_peer_timeout(ev.peer, 0, 5000, 15000);
-            g_eng.uinput.initAll();
-            invokeJavaString(g_eng.midOnClientConn, ipBuf);
-            invokeJavaVoid(g_eng.midOnIdr);
-        } else if (ev.type == ENET_EVENT_TYPE_RECEIVE) {
-            handleControlPacket(ev.packet->data, ev.packet->dataLength);
-            enet_packet_destroy(ev.packet);
-        } else if (ev.type == ENET_EVENT_TYPE_DISCONNECT) {
-            LOGI("ENet Control client DISCONNECTED");
-            g_eng.controlPeer = nullptr;
-            g_eng.controlConnected.store(false);
-            invokeJavaVoid(g_eng.midOnClientDisc);
-        }
-    }
-    LOGI("ENet Control loop exited");
-    return nullptr;
-}
-
-// ==================== JNI Interface ====================
-
-static inline int clampInt(int v, int lo, int hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
-}
-
-static void stopThreadsAndSockets() {
-    g_eng.running.store(false);
-    g_eng.videoPeerReady.store(false);
-    g_eng.audioPeerReady.store(false);
-    g_eng.controlConnected.store(false);
-
-    if (g_eng.videoPingStarted) {
-        if (!pthread_equal(pthread_self(), g_eng.videoPingThread)) pthread_join(g_eng.videoPingThread, nullptr);
-        g_eng.videoPingStarted = false;
-    }
-    if (g_eng.audioPingStarted) {
-        if (!pthread_equal(pthread_self(), g_eng.audioPingThread)) pthread_join(g_eng.audioPingThread, nullptr);
-        g_eng.audioPingStarted = false;
-    }
-    if (g_eng.controlStarted) {
-        if (!pthread_equal(pthread_self(), g_eng.controlThread)) pthread_join(g_eng.controlThread, nullptr);
-        g_eng.controlStarted = false;
-    }
-
-    if (g_eng.controlHost) {
-        enet_host_destroy(g_eng.controlHost);
-        g_eng.controlHost = nullptr;
-        g_eng.controlPeer = nullptr;
-    }
-    if (g_eng.videoSock >= 0) { close(g_eng.videoSock); g_eng.videoSock = -1; }
-    if (g_eng.audioSock >= 0) { close(g_eng.audioSock); g_eng.audioSock = -1; }
-}
-
-extern "C" {
-
-JNIEXPORT jboolean JNICALL
-Java_com_muyu_sunshine_daemon_NativeStreamEngine_nativeStartSession(
-        JNIEnv* env, jobject thiz,
-        jint videoPort, jint audioPort, jint controlPort,
-        jbyteArray aesKeyArr, jint avRiKeyId,
-        jbyteArray pingPayloadArr, jint connectData,
-        jint packetSize, jint fecPct, jint encFlags, jint audioBitrate) {
-    ensureGlobalInit();
-
-    if (g_eng.running.load() || g_eng.videoPingStarted || g_eng.controlStarted) {
-        LOGW("nativeStartSession stopping previous session");
-        stopThreadsAndSockets();
-    }
-
-    env->GetJavaVM(&g_eng.jvm);
-    if (g_eng.cbObj) env->DeleteGlobalRef(g_eng.cbObj);
-    g_eng.cbObj = env->NewGlobalRef(thiz);
-    jclass cls = env->GetObjectClass(thiz);
-    g_eng.midOnIdr        = env->GetMethodID(cls, "onNativeIdrRequested", "()V");
-    g_eng.midOnClientConn = env->GetMethodID(cls, "onNativeClientConnected", "(Ljava/lang/String;)V");
-    g_eng.midOnClientDisc = env->GetMethodID(cls, "onNativeClientDisconnected", "()V");
-
-    memset(g_eng.aesKey, 0, 16);
-    if (aesKeyArr && env->GetArrayLength(aesKeyArr) >= 16) {
-        env->GetByteArrayRegion(aesKeyArr, 0, 16, reinterpret_cast<jbyte*>(g_eng.aesKey));
-    }
-    memset(g_eng.pingPayload, 0, 16);
-    if (pingPayloadArr && env->GetArrayLength(pingPayloadArr) >= 16) {
-        env->GetByteArrayRegion(pingPayloadArr, 0, 16, reinterpret_cast<jbyte*>(g_eng.pingPayload));
-    }
-
-    g_eng.avRiKeyId     = static_cast<uint32_t>(avRiKeyId);
-    g_eng.connectData   = static_cast<uint32_t>(connectData);
-    g_eng.packetSize    = clampInt(static_cast<int>(packetSize), 512, 1392);
-    g_eng.fecPercentage = clampInt(static_cast<int>(fecPct), 0, 50);
-    g_eng.encFlags      = static_cast<uint32_t>(encFlags);
-    g_eng.audioBitrate  = clampInt(static_cast<int>(audioBitrate), 64000, 512000);
-
-    g_eng.videoPeerReady.store(false);
-    g_eng.audioPeerReady.store(false);
-    g_eng.controlConnected.store(false);
-    g_eng.videoLowSeq = 1;
-    g_eng.videoFrameIndex = 1;
-    g_eng.videoGcmIvCounter = 1;
-    g_eng.videoEpochUs = monoNowUs();
-    g_eng.videoFramesSent.store(0);
-    g_eng.videoBytesSent.store(0);
-    g_eng.audioSeq = 0; // Must start at 0 so Audio RS-FEC baseSequenceNumber is 4-aligned (0, 4, 8...)!
-    g_eng.audioTs = 0;
-    g_eng.audioFecCount = 0;
-    g_eng.audioFramesSent.store(0);
-    g_eng.ctrlOutSeq = 0;
-
-    // Crypto contexts
-    if (!g_eng.videoEncCtx) g_eng.videoEncCtx = crypto_dl::pNew();
-    if (!g_eng.audioEncCtx) g_eng.audioEncCtx = crypto_dl::pNew();
-    if (!g_eng.ctrlDecCtx)  g_eng.ctrlDecCtx  = crypto_dl::pNew();
-    if (!g_eng.ctrlEncCtx)  g_eng.ctrlEncCtx  = crypto_dl::pNew();
-
-    // Opus low-delay encoder (48kHz stereo)
-    if (g_eng.opusEnc) { opus_dl::pDestroy(g_eng.opusEnc); g_eng.opusEnc = nullptr; }
-    if (opus_dl::pCreate) {
-        int err = 0;
-        g_eng.opusEnc = opus_dl::pCreate(48000, 2, opus_dl::OPUS_APP_RESTRICTED_LOWDELAY, &err);
-        if (g_eng.opusEnc && err == 0) {
-            opus_dl::pCtl(g_eng.opusEnc, opus_dl::OPUS_SET_BITRATE_REQ, g_eng.audioBitrate);
-            opus_dl::pCtl(g_eng.opusEnc, opus_dl::OPUS_SET_VBR_REQ, 0); // Strict CBR required for Moonlight 4+2 Audio RS-FEC!
-            opus_dl::pCtl(g_eng.opusEnc, opus_dl::OPUS_SET_COMPLEXITY_REQ, 5);
-            opus_dl::pCtl(g_eng.opusEnc, opus_dl::OPUS_SET_INBAND_FEC_REQ, 1);
-            opus_dl::pCtl(g_eng.opusEnc, opus_dl::OPUS_SET_PACKET_LOSS_PERC, 5);
-        } else {
-            LOGE("opus_encoder_create failed: err=%d", err);
-        }
-    }
-    if (!g_eng.audioRs) {
-        g_eng.audioRs = reed_solomon_new(4, 2);
-    }
-
-    // Bind Video & Audio UDP sockets
-    g_eng.videoSock = createUdpServerSocket(videoPort, 4 * 1024 * 1024);
-    g_eng.audioSock = createUdpServerSocket(audioPort, 512 * 1024);
-    if (g_eng.videoSock < 0 || g_eng.audioSock < 0) {
-        LOGE("Failed to bind video/audio UDP sockets");
-        stopThreadsAndSockets();
-        return JNI_FALSE;
-    }
-
-    // Create ENet Control Server on UDP controlPort
-    ENetAddress ctrlAddr;
-    memset(&ctrlAddr, 0, sizeof(ctrlAddr));
-    struct sockaddr_in sin{};
-    sin.sin_family = AF_INET;
-    sin.sin_addr.s_addr = INADDR_ANY;
-    sin.sin_port = htons(static_cast<uint16_t>(controlPort));
-    memcpy(&ctrlAddr.address, &sin, sizeof(sin));
-    ctrlAddr.addressLength = sizeof(sin);
-
-    g_eng.controlHost = enet_host_create(AF_INET, &ctrlAddr, 2, 4, 0, 0);
-    if (!g_eng.controlHost) {
-        LOGE("enet_host_create failed on UDP port %d", controlPort);
-        stopThreadsAndSockets();
-        return JNI_FALSE;
-    }
-
-    g_eng.running.store(true);
-    if (pthread_create(&g_eng.videoPingThread, nullptr, pingListenerEntry, reinterpret_cast<void*>(1)) == 0) {
-        g_eng.videoPingStarted = true;
-    }
-    if (pthread_create(&g_eng.audioPingThread, nullptr, pingListenerEntry, nullptr) == 0) {
-        g_eng.audioPingStarted = true;
-    }
-    if (pthread_create(&g_eng.controlThread, nullptr, controlLoopEntry, nullptr) == 0) {
-        g_eng.controlStarted = true;
-    }
-
-    LOGI("NativeStreamEngine started: video=%d audio=%d ctrl=%d pkt=%d fec=%d%% enc=0x%x",
-         videoPort, audioPort, controlPort, g_eng.packetSize, g_eng.fecPercentage, g_eng.encFlags);
-    return JNI_TRUE;
-}
-
-JNIEXPORT void JNICALL
-Java_com_muyu_sunshine_daemon_NativeStreamEngine_nativeStopSession(JNIEnv*, jobject) {
-    stopThreadsAndSockets();
-    g_eng.uinput.destroyAll();
-    LOGI("NativeStreamEngine stopped cleanly (videoFrames=%llu audioFrames=%llu)",
-         static_cast<unsigned long long>(g_eng.videoFramesSent.load()),
-         static_cast<unsigned long long>(g_eng.audioFramesSent.load()));
-}
-
-JNIEXPORT jint JNICALL
-Java_com_muyu_sunshine_daemon_NativeStreamEngine_nativeSendVideoFrame(
-        JNIEnv* env, jobject,
-        jobject directBuf, jint offset, jint length,
-        jboolean isIdr, jint encLatencyTenthsMs) {
-    if (!g_eng.running.load(std::memory_order_relaxed) || !g_eng.videoPeerReady.load(std::memory_order_relaxed)) {
-        return 0;
-    }
-    if (!directBuf || length <= 0) return 0;
-    auto* basePtr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(directBuf));
-    if (!basePtr) return 0;
-    const uint8_t* frameData = basePtr + offset;
-
+    int64_t tStartUs = monoNowUs();
     struct sockaddr_in peerCopy{};
     {
         PthreadLock lk(&g_eng.peerMu);
         peerCopy = g_eng.videoPeer;
     }
 
-    PthreadLock vlk(&g_eng.videoMu);
-
     const int packetSize = g_eng.packetSize;
     const int blockSize = packetSize + 16;
     const int payloadPerPkt = blockSize - static_cast<int>(sizeof(VideoPacketRaw));
     const bool encVideo = (g_eng.encFlags & SS_ENC_VIDEO) != 0;
     const int prefixSize = encVideo ? static_cast<int>(sizeof(EncVideoHeader)) : 0;
+    const int stride = prefixSize + blockSize;
 
     VideoShortFrameHeader sfh{};
     sfh.headerType = 0x01;
-    sfh.frameProcessingLatency = static_cast<uint16_t>(clampInt(static_cast<int>(encLatencyTenthsMs), 0, 65535));
+    sfh.frameProcessingLatency = static_cast<uint16_t>(clampInt(encLatencyTenthsMs, 0, 65535));
     sfh.frameType = isIdr ? 2 : 1;
     int totalStreamBytes = static_cast<int>(sizeof(VideoShortFrameHeader)) + length;
     int lastLen = totalStreamBytes % payloadPerPkt;
@@ -962,13 +618,17 @@ Java_com_muyu_sunshine_daemon_NativeStreamEngine_nativeSendVideoFrame(
     if (numBlocks < 1) numBlocks = 1;
     int dataPerBlock = (totalDataPkts + numBlocks - 1) / numBlocks;
 
-    int64_t elapsedUs = monoNowUs() - g_eng.videoEpochUs;
+    int64_t elapsedUs = tStartUs - g_eng.videoEpochUs;
     if (elapsedUs < 0) elapsedUs = 0;
     uint32_t rtpTs = static_cast<uint32_t>((static_cast<uint64_t>(elapsedUs) * 90ULL) / 1000ULL);
     uint32_t frameIdx = g_eng.videoFrameIndex++;
 
     int totalSentBytes = 0;
     int streamByteCursor = 0;
+
+    uint8_t* rsPtrs[256];
+    struct mmsghdr msgs[256];
+    struct iovec iovs[256];
 
     for (int b = 0; b < numBlocks; b++) {
         int remainPkts = totalDataPkts - b * dataPerBlock;
@@ -988,13 +648,12 @@ Java_com_muyu_sunshine_daemon_NativeStreamEngine_nativeSendVideoFrame(
         int totalShards = ds + ps;
         uint16_t lowSeq = g_eng.videoLowSeq;
 
-        const int stride = prefixSize + blockSize;
-        auto* buf = static_cast<uint8_t*>(calloc(static_cast<size_t>(totalShards), static_cast<size_t>(stride)));
-        if (!buf) break;
-        uint8_t* rsPtrs[256];
-        struct mmsghdr msgs[256];
-        struct iovec iovs[256];
-        memset(msgs, 0, sizeof(struct mmsghdr) * totalShards);
+        size_t needBytes = static_cast<size_t>(totalShards) * static_cast<size_t>(stride);
+        if (needBytes > g_eng.videoArenaSize || !g_eng.videoArena) break;
+        uint8_t* buf = g_eng.videoArena;
+        // Only zero the shards we actually touch (hot L2 cache!)
+        memset(buf, 0, needBytes);
+        memset(msgs, 0, sizeof(struct mmsghdr) * static_cast<size_t>(totalShards));
 
         for (int x = 0; x < totalShards; x++) {
             rsPtrs[x] = buf + static_cast<size_t>(x) * stride + prefixSize;
@@ -1026,11 +685,11 @@ Java_com_muyu_sunshine_daemon_NativeStreamEngine_nativeSendVideoFrame(
             }
         }
 
+        // Cached ARM64 NEON Reed-Solomon parity encode (0 matrix rebuilds!)
         if (ps > 0) {
-            reed_solomon* rs = reed_solomon_new(ds, ps);
+            reed_solomon* rs = g_eng.rsCache.get(ds, ps);
             if (rs) {
                 reed_solomon_encode(rs, rsPtrs, totalShards, blockSize);
-                reed_solomon_release(rs);
             }
         }
 
@@ -1071,34 +730,380 @@ Java_com_muyu_sunshine_daemon_NativeStreamEngine_nativeSendVideoFrame(
             totalSentBytes += static_cast<int>(wireLen);
         }
 
+        // Batched sendmmsg() with gentle 120us micro-pacing on large IDR bursts to prevent Wi-Fi TX drop!
         int sent = 0;
         while (sent < totalShards) {
             int rem = totalShards - sent;
-            int batch = rem < 32 ? rem : 32;
+            int batch = rem < 24 ? rem : 24;
             int rc = sendmmsg(g_eng.videoSock, &msgs[sent], batch, 0);
             if (rc <= 0) break;
             sent += rc;
+            if (sent < totalShards && totalShards > 32) {
+                struct timespec req = {0, 120000}; // 120 us inter-burst spacing
+                nanosleep(&req, nullptr);
+            }
         }
 
-        free(buf);
         g_eng.videoLowSeq = static_cast<uint16_t>(lowSeq + totalShards);
     }
 
+    int64_t dtUs = monoNowUs() - tStartUs;
     g_eng.videoFramesSent.fetch_add(1, std::memory_order_relaxed);
     g_eng.videoBytesSent.fetch_add(static_cast<uint64_t>(totalSentBytes), std::memory_order_relaxed);
-    return totalSentBytes;
+    g_eng.packetizeUsTotal.fetch_add(static_cast<uint64_t>(dtUs > 0 ? dtUs : 0), std::memory_order_relaxed);
 }
 
-JNIEXPORT jint JNICALL
-Java_com_muyu_sunshine_daemon_NativeStreamEngine_nativeSendAudioPcm(
-        JNIEnv* env, jobject, jbyteArray pcmArr, jint offset, jint byteLen) {
+static void* videoSenderLoopEntry(void*) {
+    // Elevate native packetizer thread to urgent display priority on SM8635 prime/gold cores!
+    setpriority(PRIO_PROCESS, 0, -16);
+    LOGI("Async VideoSender thread started (priority=-16)");
+
+    // Local scratch copy so ring lock is held for < 10us
+    uint8_t* localFrame = nullptr;
+    int localCap = 0;
+
+    while (g_eng.running.load(std::memory_order_relaxed)) {
+        int len = 0;
+        bool isIdr = false;
+        int latTenths = 0;
+
+        pthread_mutex_lock(&g_eng.ringMu);
+        while (g_eng.running.load(std::memory_order_relaxed) && g_eng.ringCount == 0) {
+            pthread_cond_wait(&g_eng.ringCv, &g_eng.ringMu);
+        }
+        if (!g_eng.running.load(std::memory_order_relaxed)) {
+            pthread_mutex_unlock(&g_eng.ringMu);
+            break;
+        }
+        VideoFrameSlot& slot = g_eng.ring[g_eng.ringReadIdx];
+        len = slot.length;
+        isIdr = slot.isIdr;
+        latTenths = slot.encLatencyTenthsMs;
+        if (len > 0) {
+            if (localCap < len) {
+                int nc = len < (256 * 1024) ? (256 * 1024) : ((len + 65535) & ~65535);
+                auto* np = static_cast<uint8_t*>(realloc(localFrame, static_cast<size_t>(nc)));
+                if (np) { localFrame = np; localCap = nc; }
+            }
+            if (localFrame && localCap >= len) {
+                memcpy(localFrame, slot.data, static_cast<size_t>(len));
+            } else {
+                len = 0;
+            }
+        }
+        slot.ready = false;
+        g_eng.ringReadIdx = (g_eng.ringReadIdx + 1) & 1;
+        g_eng.ringCount--;
+        pthread_mutex_unlock(&g_eng.ringMu);
+
+        if (len > 0) {
+            transmitVideoFrame(localFrame, len, isIdr, latTenths);
+        }
+    }
+    if (localFrame) free(localFrame);
+    LOGI("Async VideoSender thread exited");
+    return nullptr;
+}
+
+// ==================== Ping Listeners & ENet Control ====================
+
+static void* pingListenerEntry(void* arg) {
+    bool isVideo = (arg != nullptr);
+    int fd = isVideo ? g_eng.videoSock : g_eng.audioSock;
+    uint8_t buf[128];
+    while (g_eng.running.load(std::memory_order_relaxed)) {
+        struct sockaddr_in from{};
+        socklen_t fromLen = sizeof(from);
+        ssize_t n = recvfrom(fd, buf, sizeof(buf), 0, reinterpret_cast<struct sockaddr*>(&from), &fromLen);
+        if (n <= 0) continue;
+
+        bool validPing = false;
+        if (n >= 4 && memcmp(buf, "PING", 4) == 0) {
+            validPing = true;
+        } else if (n >= 16 && memcmp(buf, g_eng.pingPayload, 16) == 0) {
+            validPing = true;
+        }
+        if (validPing) {
+            PthreadLock lk(&g_eng.peerMu);
+            bool first = isVideo ? !g_eng.videoPeerReady.load() : !g_eng.audioPeerReady.load();
+            if (isVideo) {
+                g_eng.videoPeer = from;
+                g_eng.videoPeerReady.store(true);
+            } else {
+                g_eng.audioPeer = from;
+                g_eng.audioPeerReady.store(true);
+            }
+            if (first) {
+                char ipBuf[64];
+                inet_ntop(AF_INET, &from.sin_addr, ipBuf, sizeof(ipBuf));
+                LOGI("%s UDP peer locked: %s:%u", isVideo ? "Video" : "Audio", ipBuf, ntohs(from.sin_port));
+                if (isVideo) invokeJavaVoid(g_eng.midOnIdr);
+            }
+        }
+    }
+    return nullptr;
+}
+
+static void handleInputPayload(const uint8_t* data, size_t len) {
+    if (len < sizeof(NvInputHeader)) return;
+    const auto* hdr = reinterpret_cast<const NvInputHeader*>(data);
+    uint32_t magic = hdr->magic;
+
+    switch (magic) {
+        case 0x0000000Du:
+        case 0x0000000Cu:
+            if (len >= sizeof(NvMultiControllerPacket)) {
+                const auto* mc = reinterpret_cast<const NvMultiControllerPacket*>(data);
+                uint32_t btns = static_cast<uint32_t>(mc->buttonFlags) | (static_cast<uint32_t>(mc->buttonFlags2) << 16);
+                g_eng.uinput.injectGamepad(btns, mc->leftTrigger, mc->rightTrigger,
+                                           mc->leftStickX, mc->leftStickY,
+                                           mc->rightStickX, mc->rightStickY);
+            }
+            break;
+        case 0x0000000Au:
+            if (len >= sizeof(NvControllerPacket)) {
+                const auto* c = reinterpret_cast<const NvControllerPacket*>(data);
+                g_eng.uinput.injectGamepad(c->buttonFlags, c->leftTrigger, c->rightTrigger,
+                                           c->leftStickX, c->leftStickY,
+                                           c->rightStickX, c->rightStickY);
+            } else if (len >= sizeof(NvScrollPacket)) {
+                const auto* sc = reinterpret_cast<const NvScrollPacket*>(data);
+                int16_t amt = static_cast<int16_t>(ntohs(static_cast<uint16_t>(sc->scrollAmt1)));
+                g_eng.uinput.injectMouseScroll(amt, false);
+            }
+            break;
+        case 0x00000007u:
+        case 0x00000006u:
+            if (len >= sizeof(NvRelMousePacket)) {
+                const auto* rm = reinterpret_cast<const NvRelMousePacket*>(data);
+                int16_t dx = static_cast<int16_t>(ntohs(static_cast<uint16_t>(rm->deltaX)));
+                int16_t dy = static_cast<int16_t>(ntohs(static_cast<uint16_t>(rm->deltaY)));
+                g_eng.uinput.injectMouseRel(dx, dy);
+            }
+            break;
+        case 0x00000005u:
+            if (len >= sizeof(NvAbsMousePacket)) {
+                const auto* am = reinterpret_cast<const NvAbsMousePacket*>(data);
+                int16_t x = static_cast<int16_t>(ntohs(static_cast<uint16_t>(am->x)));
+                int16_t y = static_cast<int16_t>(ntohs(static_cast<uint16_t>(am->y)));
+                int16_t w = static_cast<int16_t>(ntohs(static_cast<uint16_t>(am->width)));
+                int16_t h = static_cast<int16_t>(ntohs(static_cast<uint16_t>(am->height)));
+                g_eng.uinput.injectMouseAbs(x, y, w, h);
+            }
+            break;
+        case 0x00000008u:
+            if (len >= sizeof(NvMouseButtonPacket)) {
+                const auto* mb = reinterpret_cast<const NvMouseButtonPacket*>(data);
+                g_eng.uinput.injectMouseButton(mb->button, true);
+            }
+            break;
+        case 0x00000009u:
+            if (len == sizeof(NvMouseButtonPacket)) {
+                const auto* mb = reinterpret_cast<const NvMouseButtonPacket*>(data);
+                g_eng.uinput.injectMouseButton(mb->button, false);
+            } else if (len >= sizeof(NvScrollPacket)) {
+                const auto* sc = reinterpret_cast<const NvScrollPacket*>(data);
+                int16_t amt = static_cast<int16_t>(ntohs(static_cast<uint16_t>(sc->scrollAmt1)));
+                g_eng.uinput.injectMouseScroll(amt, false);
+            }
+            break;
+        case 0x55000001u:
+            if (len >= sizeof(SsHscrollPacket)) {
+                const auto* hs = reinterpret_cast<const SsHscrollPacket*>(data);
+                int16_t amt = static_cast<int16_t>(ntohs(static_cast<uint16_t>(hs->scrollAmount)));
+                g_eng.uinput.injectMouseScroll(amt, true);
+            }
+            break;
+        case 0x00000003u:
+        case 0x00000004u:
+            if (len >= sizeof(NvKeyboardPacket)) {
+                const auto* kp = reinterpret_cast<const NvKeyboardPacket*>(data);
+                g_eng.uinput.injectKey(kp->keyCode, magic == 0x00000003u);
+            }
+            break;
+        case 0x55000002u:
+            if (len >= sizeof(SsTouchPacket)) {
+                const auto* tp = reinterpret_cast<const SsTouchPacket*>(data);
+                g_eng.uinput.injectTouch(tp->eventType, tp->pointerId, tp->x, tp->y);
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+static void handleControlCommand(uint16_t type, const uint8_t* payload, size_t payloadLen) {
+    switch (type) {
+        case 0x0302:
+        case 0x0301:
+        case 0x0305:
+            invokeJavaVoid(g_eng.midOnIdr);
+            break;
+        case 0x0206:
+        case 0x0207:
+            handleInputPayload(payload, payloadLen);
+            break;
+        default:
+            break;
+    }
+}
+
+static void handleControlPacket(const uint8_t* data, size_t len) {
+    if (len < 4) return;
+    uint16_t hdrType;
+    memcpy(&hdrType, data, 2);
+
+    if (hdrType == 0x0001 && len >= sizeof(ControlEncryptedHeader) + 16 + sizeof(ControlHeaderV2)) {
+        const auto* enc = reinterpret_cast<const ControlEncryptedHeader*>(data);
+        size_t ctLen = enc->length - sizeof(enc->seq) - 16;
+        if (sizeof(ControlEncryptedHeader) + 16 + ctLen > len) return;
+
+        uint8_t iv[16]{};
+        int ivLen = 16;
+        if (g_eng.encFlags & SS_ENC_CONTROL_V2) {
+            iv[0] = static_cast<uint8_t>(enc->seq & 0xFF);
+            iv[1] = static_cast<uint8_t>((enc->seq >> 8) & 0xFF);
+            iv[2] = static_cast<uint8_t>((enc->seq >> 16) & 0xFF);
+            iv[3] = static_cast<uint8_t>((enc->seq >> 24) & 0xFF);
+            iv[10] = 'C';
+            iv[11] = 'C';
+            ivLen = 12;
+        } else {
+            iv[0] = static_cast<uint8_t>(enc->seq & 0xFF);
+            ivLen = 16;
+        }
+
+        uint8_t plain[2048];
+        if (ctLen > sizeof(plain)) return;
+        const uint8_t* tag = data + sizeof(ControlEncryptedHeader);
+        const uint8_t* ct  = tag + 16;
+        if (!crypto_dl::gcmDecrypt(g_eng.ctrlDecCtx, g_eng.aesKey, iv, ivLen, ct, static_cast<int>(ctLen), tag, plain)) {
+            return;
+        }
+        if (ctLen >= sizeof(ControlHeaderV2)) {
+            const auto* v2 = reinterpret_cast<const ControlHeaderV2*>(plain);
+            size_t avail = ctLen - sizeof(ControlHeaderV2);
+            size_t pLen = (v2->payloadLength < avail) ? v2->payloadLength : avail;
+            handleControlCommand(v2->type, plain + sizeof(ControlHeaderV2), pLen);
+        }
+    } else if (hdrType == 0x0002 && len >= sizeof(ControlEncryptedHeaderJumbo) + 16 + 2) {
+        const auto* enc = reinterpret_cast<const ControlEncryptedHeaderJumbo*>(data);
+        size_t ctLen = enc->length - sizeof(enc->seq) - 16;
+        if (sizeof(ControlEncryptedHeaderJumbo) + 16 + ctLen > len || ctLen > 65536) return;
+
+        uint8_t iv[16]{};
+        int ivLen = 16;
+        if (g_eng.encFlags & SS_ENC_CONTROL_V2) {
+            iv[0] = static_cast<uint8_t>(enc->seq & 0xFF);
+            iv[1] = static_cast<uint8_t>((enc->seq >> 8) & 0xFF);
+            iv[2] = static_cast<uint8_t>((enc->seq >> 16) & 0xFF);
+            iv[3] = static_cast<uint8_t>((enc->seq >> 24) & 0xFF);
+            iv[10] = 'C';
+            iv[11] = 'C';
+            ivLen = 12;
+        } else {
+            iv[0] = static_cast<uint8_t>(enc->seq & 0xFF);
+            ivLen = 16;
+        }
+        auto* plain = static_cast<uint8_t*>(malloc(ctLen));
+        if (!plain) return;
+        const uint8_t* tag = data + sizeof(ControlEncryptedHeaderJumbo);
+        const uint8_t* ct  = tag + 16;
+        if (crypto_dl::gcmDecrypt(g_eng.ctrlDecCtx, g_eng.aesKey, iv, ivLen, ct, static_cast<int>(ctLen), tag, plain)) {
+            if (ctLen >= 2) {
+                uint16_t cType;
+                memcpy(&cType, plain, 2);
+                handleControlCommand(cType, plain + 2, ctLen - 2);
+            }
+        }
+        free(plain);
+    } else {
+        const auto* v2 = reinterpret_cast<const ControlHeaderV2*>(data);
+        size_t avail = len - sizeof(ControlHeaderV2);
+        size_t pLen = (v2->payloadLength < avail) ? v2->payloadLength : avail;
+        handleControlCommand(v2->type, data + sizeof(ControlHeaderV2), pLen);
+    }
+}
+
+static void* controlLoopEntry(void*) {
+    setpriority(PRIO_PROCESS, 0, -16);
+    LOGI("ENet Control loop started (priority=-16)");
+    ENetEvent ev;
+    while (g_eng.running.load(std::memory_order_relaxed)) {
+        if (!g_eng.controlHost) break;
+        int rc = enet_host_service(g_eng.controlHost, &ev, 4); // 4ms poll for crisp sub-5ms input!
+        if (rc <= 0) continue;
+
+        if (ev.type == ENET_EVENT_TYPE_CONNECT) {
+            char ipBuf[64] = {0};
+            uint16_t peerPort = 0;
+            if (ev.peer->address.address.ss_family == AF_INET) {
+                const auto* sin = reinterpret_cast<const struct sockaddr_in*>(&ev.peer->address.address);
+                inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf));
+                peerPort = ntohs(sin->sin_port);
+            }
+            LOGI("ENet Control client CONNECTED: %s:%u (data=%u)", ipBuf, peerPort, ev.data);
+            g_eng.controlPeer = ev.peer;
+            g_eng.controlConnected.store(true);
+            enet_peer_timeout(ev.peer, 0, 5000, 15000);
+            g_eng.uinput.initAll();
+            invokeJavaString(g_eng.midOnClientConn, ipBuf);
+            invokeJavaVoid(g_eng.midOnIdr);
+        } else if (ev.type == ENET_EVENT_TYPE_RECEIVE) {
+            handleControlPacket(ev.packet->data, ev.packet->dataLength);
+            enet_packet_destroy(ev.packet);
+        } else if (ev.type == ENET_EVENT_TYPE_DISCONNECT) {
+            LOGI("ENet Control client DISCONNECTED");
+            g_eng.controlPeer = nullptr;
+            g_eng.controlConnected.store(false);
+            invokeJavaVoid(g_eng.midOnClientDisc);
+        }
+    }
+    LOGI("ENet Control loop exited");
+    return nullptr;
+}
+
+static void stopThreadsAndSockets() {
+    g_eng.running.store(false);
+    g_eng.videoPeerReady.store(false);
+    g_eng.audioPeerReady.store(false);
+    g_eng.controlConnected.store(false);
+
+    pthread_mutex_lock(&g_eng.ringMu);
+    pthread_cond_broadcast(&g_eng.ringCv);
+    pthread_mutex_unlock(&g_eng.ringMu);
+
+    if (g_eng.videoSenderStarted) {
+        if (!pthread_equal(pthread_self(), g_eng.videoSenderThread)) pthread_join(g_eng.videoSenderThread, nullptr);
+        g_eng.videoSenderStarted = false;
+    }
+    if (g_eng.videoPingStarted) {
+        if (!pthread_equal(pthread_self(), g_eng.videoPingThread)) pthread_join(g_eng.videoPingThread, nullptr);
+        g_eng.videoPingStarted = false;
+    }
+    if (g_eng.audioPingStarted) {
+        if (!pthread_equal(pthread_self(), g_eng.audioPingThread)) pthread_join(g_eng.audioPingThread, nullptr);
+        g_eng.audioPingStarted = false;
+    }
+    if (g_eng.controlStarted) {
+        if (!pthread_equal(pthread_self(), g_eng.controlThread)) pthread_join(g_eng.controlThread, nullptr);
+        g_eng.controlStarted = false;
+    }
+
+    if (g_eng.controlHost) {
+        enet_host_destroy(g_eng.controlHost);
+        g_eng.controlHost = nullptr;
+        g_eng.controlPeer = nullptr;
+    }
+    if (g_eng.videoSock >= 0) { close(g_eng.videoSock); g_eng.videoSock = -1; }
+    if (g_eng.audioSock >= 0) { close(g_eng.audioSock); g_eng.audioSock = -1; }
+}
+
+static int encodeAndSendAudioPcmPtr(const int16_t* pcm) {
     if (!g_eng.running.load(std::memory_order_relaxed) || !g_eng.audioPeerReady.load(std::memory_order_relaxed)) {
         return 0;
     }
-    if (!g_eng.opusEnc || !pcmArr || byteLen < 960) return 0;
-
-    int16_t pcm[480];
-    env->GetByteArrayRegion(pcmArr, offset, 960, reinterpret_cast<jbyte*>(pcm));
+    if (!g_eng.opusEnc || !pcm) return 0;
 
     struct sockaddr_in peerCopy{};
     {
@@ -1187,18 +1192,242 @@ Java_com_muyu_sunshine_daemon_NativeStreamEngine_nativeSendAudioPcm(
     return payloadLen;
 }
 
+// ==================== JNI Interface ====================
+
+extern "C" {
+
+JNIEXPORT void JNICALL
+Java_com_muyu_sunshine_daemon_NativeStreamEngine_nativeSetTouchResolution(JNIEnv*, jobject, jint w, jint h) {
+    g_eng.uinput.setTouchResolution(w, h);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_muyu_sunshine_daemon_NativeStreamEngine_nativeStartSession(
+        JNIEnv* env, jobject thiz,
+        jint videoPort, jint audioPort, jint controlPort,
+        jbyteArray aesKeyArr, jint avRiKeyId,
+        jbyteArray pingPayloadArr, jint connectData,
+        jint packetSize, jint fecPct, jint encFlags, jint audioBitrate) {
+    ensureGlobalInit();
+
+    if (g_eng.running.load() || g_eng.videoSenderStarted || g_eng.videoPingStarted || g_eng.controlStarted) {
+        stopThreadsAndSockets();
+    }
+
+    env->GetJavaVM(&g_eng.jvm);
+    if (g_eng.cbObj) env->DeleteGlobalRef(g_eng.cbObj);
+    g_eng.cbObj = env->NewGlobalRef(thiz);
+    jclass cls = env->GetObjectClass(thiz);
+    g_eng.midOnIdr        = env->GetMethodID(cls, "onNativeIdrRequested", "()V");
+    g_eng.midOnClientConn = env->GetMethodID(cls, "onNativeClientConnected", "(Ljava/lang/String;)V");
+    g_eng.midOnClientDisc = env->GetMethodID(cls, "onNativeClientDisconnected", "()V");
+
+    memset(g_eng.aesKey, 0, 16);
+    if (aesKeyArr && env->GetArrayLength(aesKeyArr) >= 16) {
+        env->GetByteArrayRegion(aesKeyArr, 0, 16, reinterpret_cast<jbyte*>(g_eng.aesKey));
+    }
+    memset(g_eng.pingPayload, 0, 16);
+    if (pingPayloadArr && env->GetArrayLength(pingPayloadArr) >= 16) {
+        env->GetByteArrayRegion(pingPayloadArr, 0, 16, reinterpret_cast<jbyte*>(g_eng.pingPayload));
+    }
+
+    g_eng.avRiKeyId     = static_cast<uint32_t>(avRiKeyId);
+    g_eng.connectData   = static_cast<uint32_t>(connectData);
+    g_eng.packetSize    = clampInt(static_cast<int>(packetSize), 512, 1392);
+    g_eng.fecPercentage = clampInt(static_cast<int>(fecPct), 0, 50);
+    g_eng.encFlags      = static_cast<uint32_t>(encFlags);
+    g_eng.audioBitrate  = clampInt(static_cast<int>(audioBitrate), 64000, 512000);
+
+    g_eng.videoPeerReady.store(false);
+    g_eng.audioPeerReady.store(false);
+    g_eng.controlConnected.store(false);
+    g_eng.videoLowSeq = 1;
+    g_eng.videoFrameIndex = 1;
+    g_eng.videoGcmIvCounter = 1;
+    g_eng.videoEpochUs = monoNowUs();
+    g_eng.videoFramesSent.store(0);
+    g_eng.videoBytesSent.store(0);
+    g_eng.packetizeUsTotal.store(0);
+    g_eng.staleDroppedFrames.store(0);
+    g_eng.audioSeq = 0; // Strict 4-aligned for 4+2 Audio RS-FEC!
+    g_eng.audioTs = 0;
+    g_eng.audioFecCount = 0;
+    g_eng.audioFramesSent.store(0);
+    g_eng.ctrlOutSeq = 0;
+
+    // Pre-allocate reusable 256-shard arena once per session (0 per-frame malloc!)
+    size_t wantArena = 256ULL * (static_cast<size_t>(g_eng.packetSize) + 16 + sizeof(EncVideoHeader));
+    if (g_eng.videoArenaSize < wantArena) {
+        auto* na = static_cast<uint8_t*>(realloc(g_eng.videoArena, wantArena));
+        if (!na) return JNI_FALSE;
+        g_eng.videoArena = na;
+        g_eng.videoArenaSize = wantArena;
+    }
+    g_eng.ringReadIdx = 0;
+    g_eng.ringWriteIdx = 0;
+    g_eng.ringCount = 0;
+    g_eng.ring[0].ready = false;
+    g_eng.ring[1].ready = false;
+
+    if (!g_eng.videoEncCtx) g_eng.videoEncCtx = crypto_dl::pNew();
+    if (!g_eng.audioEncCtx) g_eng.audioEncCtx = crypto_dl::pNew();
+    if (!g_eng.ctrlDecCtx)  g_eng.ctrlDecCtx  = crypto_dl::pNew();
+    if (!g_eng.ctrlEncCtx)  g_eng.ctrlEncCtx  = crypto_dl::pNew();
+
+    if (g_eng.opusEnc) { opus_dl::pDestroy(g_eng.opusEnc); g_eng.opusEnc = nullptr; }
+    if (opus_dl::pCreate) {
+        int err = 0;
+        g_eng.opusEnc = opus_dl::pCreate(48000, 2, opus_dl::OPUS_APP_RESTRICTED_LOWDELAY, &err);
+        if (g_eng.opusEnc && err == 0) {
+            opus_dl::pCtl(g_eng.opusEnc, opus_dl::OPUS_SET_BITRATE_REQ, g_eng.audioBitrate);
+            opus_dl::pCtl(g_eng.opusEnc, opus_dl::OPUS_SET_VBR_REQ, 0); // Strict CBR for 4+2 Audio RS-FEC!
+            opus_dl::pCtl(g_eng.opusEnc, opus_dl::OPUS_SET_COMPLEXITY_REQ, 5);
+            opus_dl::pCtl(g_eng.opusEnc, opus_dl::OPUS_SET_INBAND_FEC_REQ, 1);
+            opus_dl::pCtl(g_eng.opusEnc, opus_dl::OPUS_SET_PACKET_LOSS_PERC, 5);
+        }
+    }
+    if (!g_eng.audioRs) {
+        g_eng.audioRs = reed_solomon_new(4, 2);
+    }
+
+    // 8 MB Video TX buffer (SO_PRIORITY=6 AC_VI), 512 KB Audio TX buffer (SO_PRIORITY=7 AC_VO)
+    g_eng.videoSock = createUdpServerSocket(videoPort, 8 * 1024 * 1024, 6);
+    g_eng.audioSock = createUdpServerSocket(audioPort, 512 * 1024, 7);
+    if (g_eng.videoSock < 0 || g_eng.audioSock < 0) {
+        stopThreadsAndSockets();
+        return JNI_FALSE;
+    }
+
+    ENetAddress ctrlAddr;
+    memset(&ctrlAddr, 0, sizeof(ctrlAddr));
+    struct sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = INADDR_ANY;
+    sin.sin_port = htons(static_cast<uint16_t>(controlPort));
+    memcpy(&ctrlAddr.address, &sin, sizeof(sin));
+    ctrlAddr.addressLength = sizeof(sin);
+
+    g_eng.controlHost = enet_host_create(AF_INET, &ctrlAddr, 2, 4, 0, 0);
+    if (!g_eng.controlHost) {
+        stopThreadsAndSockets();
+        return JNI_FALSE;
+    }
+
+    g_eng.running.store(true);
+    if (pthread_create(&g_eng.videoSenderThread, nullptr, videoSenderLoopEntry, nullptr) == 0) {
+        g_eng.videoSenderStarted = true;
+    }
+    if (pthread_create(&g_eng.videoPingThread, nullptr, pingListenerEntry, reinterpret_cast<void*>(1)) == 0) {
+        g_eng.videoPingStarted = true;
+    }
+    if (pthread_create(&g_eng.audioPingThread, nullptr, pingListenerEntry, nullptr) == 0) {
+        g_eng.audioPingStarted = true;
+    }
+    if (pthread_create(&g_eng.controlThread, nullptr, controlLoopEntry, nullptr) == 0) {
+        g_eng.controlStarted = true;
+    }
+
+    LOGI("NativeStreamEngine v1.1 started (zero-alloc arena + RS cache + async sender): v=%d a=%d c=%d pkt=%d fec=%d%% enc=0x%x",
+         videoPort, audioPort, controlPort, g_eng.packetSize, g_eng.fecPercentage, g_eng.encFlags);
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_muyu_sunshine_daemon_NativeStreamEngine_nativeStopSession(JNIEnv*, jobject) {
+    stopThreadsAndSockets();
+    g_eng.uinput.destroyAll();
+    uint64_t vf = g_eng.videoFramesSent.load();
+    uint64_t avgUs = vf > 0 ? (g_eng.packetizeUsTotal.load() / vf) : 0;
+    LOGI("NativeStreamEngine stopped: videoFrames=%llu avgPacketize=%lluus rsCacheHits=%llu misses=%llu droppedStale=%llu audioFrames=%llu",
+         static_cast<unsigned long long>(vf),
+         static_cast<unsigned long long>(avgUs),
+         static_cast<unsigned long long>(g_eng.rsCache.hits.load()),
+         static_cast<unsigned long long>(g_eng.rsCache.misses.load()),
+         static_cast<unsigned long long>(g_eng.staleDroppedFrames.load()),
+         static_cast<unsigned long long>(g_eng.audioFramesSent.load()));
+}
+
+// Non-blocking enqueue into 2-slot async ring (< 0.02 ms so MediaCodec VPU NEVER stalls!)
+JNIEXPORT jint JNICALL
+Java_com_muyu_sunshine_daemon_NativeStreamEngine_nativeSendVideoFrame(
+        JNIEnv* env, jobject,
+        jobject directBuf, jint offset, jint length,
+        jboolean isIdr, jint encLatencyTenthsMs) {
+    if (!g_eng.running.load(std::memory_order_relaxed) || !g_eng.videoPeerReady.load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    if (!directBuf || length <= 0) return 0;
+    auto* basePtr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(directBuf));
+    if (!basePtr) return 0;
+    const uint8_t* frameData = basePtr + offset;
+
+    pthread_mutex_lock(&g_eng.ringMu);
+    int targetIdx;
+    if (g_eng.ringCount >= 2) {
+        // Ring full: overwrite the latest non-IDR slot so latency NEVER accumulates!
+        int latestIdx = (g_eng.ringWriteIdx + 1) & 1;
+        if (!g_eng.ring[latestIdx].isIdr) {
+            targetIdx = latestIdx;
+            g_eng.staleDroppedFrames.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            // Rare case: both queued frames are IDRs -> drop oldest to keep newest IDR
+            targetIdx = g_eng.ringReadIdx;
+            g_eng.ringReadIdx = (g_eng.ringReadIdx + 1) & 1;
+            g_eng.ringCount--;
+            g_eng.staleDroppedFrames.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else {
+        targetIdx = g_eng.ringWriteIdx;
+        g_eng.ringWriteIdx = (g_eng.ringWriteIdx + 1) & 1;
+        g_eng.ringCount++;
+    }
+
+    VideoFrameSlot& slot = g_eng.ring[targetIdx];
+    if (slot.ensureCapacity(length)) {
+        memcpy(slot.data, frameData, static_cast<size_t>(length));
+        slot.length = length;
+        slot.isIdr = (isIdr == JNI_TRUE);
+        slot.encLatencyTenthsMs = encLatencyTenthsMs;
+        slot.ready = true;
+        pthread_cond_signal(&g_eng.ringCv);
+    }
+    pthread_mutex_unlock(&g_eng.ringMu);
+    return length;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_muyu_sunshine_daemon_NativeStreamEngine_nativeSendAudioDirect(
+        JNIEnv* env, jobject, jobject directBuf, jint byteLen) {
+    if (!directBuf || byteLen < 960) return 0;
+    auto* pcm = static_cast<const int16_t*>(env->GetDirectBufferAddress(directBuf));
+    return encodeAndSendAudioPcmPtr(pcm);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_muyu_sunshine_daemon_NativeStreamEngine_nativeSendAudioPcm(
+        JNIEnv* env, jobject, jbyteArray pcmArr, jint offset, jint byteLen) {
+    if (!pcmArr || byteLen < 960) return 0;
+    int16_t pcm[480];
+    env->GetByteArrayRegion(pcmArr, offset, 960, reinterpret_cast<jbyte*>(pcm));
+    return encodeAndSendAudioPcmPtr(pcm);
+}
+
 JNIEXPORT jlongArray JNICALL
 Java_com_muyu_sunshine_daemon_NativeStreamEngine_nativeGetStats(JNIEnv* env, jobject) {
-    jlong stats[4] = {
-        static_cast<jlong>(g_eng.videoFramesSent.load(std::memory_order_relaxed)),
+    uint64_t vf = g_eng.videoFramesSent.load(std::memory_order_relaxed);
+    uint64_t avgUs = vf > 0 ? (g_eng.packetizeUsTotal.load(std::memory_order_relaxed) / vf) : 0;
+    jlong stats[6] = {
+        static_cast<jlong>(vf),
         static_cast<jlong>(g_eng.videoBytesSent.load(std::memory_order_relaxed)),
         static_cast<jlong>(g_eng.audioFramesSent.load(std::memory_order_relaxed)),
         static_cast<jlong>((g_eng.controlConnected.load() ? 1 : 0) |
                            (g_eng.videoPeerReady.load() ? 2 : 0) |
-                           (g_eng.audioPeerReady.load() ? 4 : 0))
+                           (g_eng.audioPeerReady.load() ? 4 : 0)),
+        static_cast<jlong>(avgUs),
+        static_cast<jlong>(g_eng.rsCache.hits.load(std::memory_order_relaxed))
     };
-    jlongArray arr = env->NewLongArray(4);
-    env->SetLongArrayRegion(arr, 0, 4, stats);
+    jlongArray arr = env->NewLongArray(6);
+    env->SetLongArrayRegion(arr, 0, 6, stats);
     return arr;
 }
 

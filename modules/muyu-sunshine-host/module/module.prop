@@ -1,6 +1,6 @@
 id=muyu_sunshine_host
 name=Muyu Sunshine GameStream Host (SM8635 Native HW)
-version=v1.0.0
-versionCode=100
+version=v1.1.0
+versionCode=110
 author=ThenGB
-description=Turns Xiaomi Pad 7 Pro (muyu, SM8635) into a native hardware-accelerated Sunshine / Moonlight GameStream Host up to 144 Hz HEVC/HDR10 & H.264 with zero-copy VirtualDisplay capture, ARM64 NEON Reed-Solomon FEC, ARMv8 Crypto AES-GCM/CBC, internal 48 kHz AudioPolicy -> NEON Opus 5ms audio, official Moonlight ENet control + real Linux /dev/uinput virtual Xbox 360 gamepad/mouse/multitouch/keyboard, mDNS auto-discovery, Material 3 app & Quick Settings tile.
+description=Turns Xiaomi Pad 7 Pro (muyu, SM8635) into a native hardware-accelerated Sunshine / Moonlight GameStream Host up to 144 Hz HEVC/HDR10 & H.264 with independent 2nd Screen Virtual Display (exact client aspect ratio, InputFlinger port binding, ALWAYS_UNLOCKED + OWN_FOCUS), Cortex-X4 LTO zero-alloc native engine with 48-slot cached NEON RS-FEC + async 2-slot ring + micro-paced sendmmsg(), zero-copy DirectByteBuffer -> NEON 5ms CBR Opus audio, and /dev/uinput virtual Xbox 360 gamepad/mouse/multitouch/keyboard.

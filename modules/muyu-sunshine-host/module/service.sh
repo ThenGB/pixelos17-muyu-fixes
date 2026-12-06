@@ -40,15 +40,18 @@ if [ -f "$DAEMON_JAR" ] && [ -f "$NATIVE_LIB" ]; then
   # Cleanly stop any previous supervisor + daemon before launching fresh instance
   SUP_PID_FILE="/data/local/tmp/muyu_sunshine_sup.pid"
   if [ -f "$SUP_PID_FILE" ]; then
-    kill "$(cat "$SUP_PID_FILE" 2>/dev/null)" 2>/dev/null || true
+    OLD_SUP=$(cat "$SUP_PID_FILE" 2>/dev/null)
+    [ -n "$OLD_SUP" ] && [ "$OLD_SUP" != "$$" ] && kill "$OLD_SUP" 2>/dev/null || true
     rm -f "$SUP_PID_FILE"
   fi
+  for p in $(pgrep -f "[m]uyu_sunshine_host/service.sh" 2>/dev/null); do
+    [ "$p" != "$$" ] && kill "$p" 2>/dev/null || true
+  done
   pkill -f "[M]uyuSunshineHostd" 2>/dev/null || true
   sleep 0.3
 
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting MuyuSunshineHostd" > "$LOG"
   (
-    echo $$ > "$SUP_PID_FILE"
     while true; do
       CLASSPATH=/data/local/tmp/muyu_sunshined.jar /system/bin/app_process /system/bin \
         --nice-name=MuyuSunshineHostd \
@@ -57,4 +60,5 @@ if [ -f "$DAEMON_JAR" ] && [ -f "$NATIVE_LIB" ]; then
       sleep 3
     done
   ) </dev/null >/dev/null 2>&1 &
+  echo "$!" > "$SUP_PID_FILE"
 fi

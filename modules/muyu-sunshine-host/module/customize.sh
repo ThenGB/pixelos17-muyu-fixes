@@ -1,7 +1,7 @@
 #!/system/bin/sh
 ui_print "============================================================"
-ui_print "  Muyu Sunshine GameStream Host v1.0.0 (SM8635 Native HW)"
-ui_print "  HEVC/HDR10 144Hz • NEON RS-FEC • Opus 5ms • /dev/uinput"
+ui_print "  Muyu Sunshine GameStream Host v1.1.0 (SM8635 Cortex-X4 LTO)"
+ui_print "  2nd Screen VD • 144Hz HEVC/HDR10 • Zero-Alloc RS-FEC • /dev/uinput"
 ui_print "============================================================"
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$MODPATH/service.sh" 0 0 0755

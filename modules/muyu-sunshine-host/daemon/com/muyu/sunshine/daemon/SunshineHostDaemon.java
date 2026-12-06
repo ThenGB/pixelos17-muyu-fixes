@@ -125,6 +125,7 @@ public final class SunshineHostDaemon {
     private static volatile boolean sAutoStartOnBoot = true;
     private static volatile boolean sAutoPairEnabled = false;
     private static volatile String sFixedAutoPin = "1234";
+    private static volatile boolean sGamesOnVirtualDisplay = true; // Launch Moonlight games on exact-aspect 2nd Virtual Display!
 
     private static volatile PairingState sActivePair = null;
     private static volatile LaunchSession sActiveSession = null;
@@ -136,7 +137,7 @@ public final class SunshineHostDaemon {
 
     public static void main(String[] args) {
         try {
-            System.out.println("=== MuyuSunshineHostDaemon v1.0.0 starting ===");
+            System.out.println("=== MuyuSunshineHostDaemon v1.1.0 starting (SM8635 Ultra-Low-Latency + 2nd Screen VD) ===");
             Looper.prepareMainLooper();
 
             Class<?> atCls = Class.forName("android.app.ActivityThread");
@@ -256,6 +257,12 @@ public final class SunshineHostDaemon {
             p.muteLocalAudio = sMuteLocalAudio && p.muteLocalAudio;
             p.turnOffLocalScreen = sTurnOffScreen;
 
+            // Decide Mirror (Display 0) vs Independent 2nd Screen Virtual Display!
+            //   ID 1 = Always Mirror Display 0
+            //   ID 2 = Always Independent 2nd Screen Virtual Display
+            //   ID 100+ (Games) = Respects sGamesOnVirtualDisplay setting!
+            p.useVirtualDisplay = (sess.appId == 2) || (sess.appId >= 100 && sGamesOnVirtualDisplay);
+
             boolean nativeOk = sNative.startSession(
                     PORT_VIDEO, PORT_AUDIO, PORT_CONTROL,
                     sess.aesKey, sess.avRiKeyId,
@@ -270,8 +277,13 @@ public final class SunshineHostDaemon {
                 sNative.stopSession();
                 return;
             }
-            sLastStatusNote = "Streaming " + p.width + "x" + p.height + "@" + p.fps
-                    + " " + (p.useHevc ? "HEVC" : "H.264");
+
+            // Now that the VirtualDisplay exists (displayId > 0 if 2nd Screen!), launch Desktop/Game directly onto it!
+            int targetDisplayId = sCapture.getActiveDisplayId();
+            launchAppOnDisplay(sess.appId, targetDisplayId);
+
+            sLastStatusNote = sCapture.getActiveDisplayLabel() + " • " + p.fps + "fps "
+                    + (p.useHevc ? (p.useHdr10 ? "HEVC HDR10" : "HEVC") : "H.264");
         }
     }
 
@@ -535,7 +547,8 @@ public final class SunshineHostDaemon {
 
     private static List<AppEntry> getAppLibrary() {
         List<AppEntry> list = new ArrayList<>();
-        list.add(new AppEntry(1, "Xiaomi Pad 7 Pro Desktop", ""));
+        list.add(new AppEntry(1, "Xiaomi Pad 7 Pro (Mirror Display)", ""));
+        list.add(new AppEntry(2, "2nd Screen Virtual Display (Independent)", "__VD_HOME__"));
         try {
             PackageManager pm = sCtx.getPackageManager();
             List<ApplicationInfo> apps = pm.getInstalledApplications(0);
@@ -581,10 +594,19 @@ public final class SunshineHostDaemon {
             for (AppEntry e : getAppLibrary()) {
                 if (e.id == appId) { pkg = e.pkg; break; }
             }
-            if (!pkg.isEmpty()) {
+            if (!pkg.isEmpty() && !"__VD_HOME__".equals(pkg)) {
                 Drawable d = sCtx.getPackageManager().getApplicationIcon(pkg);
                 d.setBounds(24, 24, 232, 232);
                 d.draw(c);
+            } else if ("__VD_HOME__".equals(pkg)) {
+                // Crisp dual-monitor emerald+amber icon for 2nd Screen Virtual Display
+                android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                p.setColor(0xFF60A5FA);
+                p.setStyle(android.graphics.Paint.Style.STROKE);
+                p.setStrokeWidth(12f);
+                c.drawRoundRect(26, 52, 168, 160, 18, 18, p);
+                p.setColor(0xFFFBBF24);
+                c.drawRoundRect(88, 96, 230, 204, 18, 18, p);
             } else {
                 android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
                 p.setColor(0xFF34D399);
@@ -626,8 +648,11 @@ public final class SunshineHostDaemon {
             params.muteLocalAudio = (localAudio == 0);
             params.fecPercentage = sFecPct;
 
-            // Wake tablet screen & launch requested Android game if appId != Desktop
-            wakeAndLaunchApp(appId);
+            // Wake tablet screen in Mirror mode; actual game/2nd-screen launch happens on target display in onRtspPlay()
+            if (appId == 1) {
+                try { Runtime.getRuntime().exec(new String[]{"/system/bin/input", "keyevent", "KEYCODE_WAKEUP"}); }
+                catch (Throwable ignored) {}
+            }
 
             if (sCapture.isRunning()) stopActiveStream();
 
@@ -649,22 +674,39 @@ public final class SunshineHostDaemon {
         }
     }
 
-    private static void wakeAndLaunchApp(int appId) {
+    private static void launchAppOnDisplay(int appId, int displayId) {
         try {
-            Runtime.getRuntime().exec(new String[]{"/system/bin/input", "keyevent", "KEYCODE_WAKEUP"});
-            if (appId > 1) {
+            if (displayId <= 0) {
+                Runtime.getRuntime().exec(new String[]{"/system/bin/input", "keyevent", "KEYCODE_WAKEUP"});
+            }
+            if (appId == 2 && displayId > 0) {
+                // Launch secondary/home launcher directly onto our independent 2nd Screen Virtual Display!
+                Runtime.getRuntime().exec(new String[]{
+                    "/system/bin/am", "start", "--display", String.valueOf(displayId),
+                    "-a", "android.intent.action.MAIN", "-c", "android.intent.category.SECONDARY_HOME"
+                });
+                System.out.println("[SunshineHost] Launched 2nd Screen Desktop on displayId=" + displayId);
+                return;
+            }
+            if (appId >= 100) {
                 for (AppEntry e : getAppLibrary()) {
                     if (e.id == appId && !e.pkg.isEmpty()) {
                         Intent li = sCtx.getPackageManager().getLaunchIntentForPackage(e.pkg);
-                        if (li != null) {
-                            li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                            sCtx.startActivity(li);
+                        if (li != null && li.getComponent() != null) {
+                            String cmp = li.getComponent().flattenToShortString();
+                            Runtime.getRuntime().exec(new String[]{
+                                "/system/bin/am", "start", "--display", String.valueOf(displayId),
+                                "-n", cmp
+                            });
+                            System.out.println("[SunshineHost] Launched game " + cmp + " on displayId=" + displayId);
                         }
                         break;
                     }
                 }
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            System.err.println("[SunshineHost] launchAppOnDisplay warn: " + t);
+        }
     }
 
     // ==================== Local Control API (127.0.0.1:47991) ====================
@@ -742,6 +784,7 @@ public final class SunshineHostDaemon {
                 if (q.containsKey("autoBoot")) sAutoStartOnBoot = !"0".equals(q.get("autoBoot"));
                 if (q.containsKey("autoPair")) sAutoPairEnabled = "1".equals(q.get("autoPair"));
                 if (q.containsKey("autoPin") && q.get("autoPin").length() == 4) sFixedAutoPin = q.get("autoPin");
+                if (q.containsKey("gamesOnVd")) sGamesOnVirtualDisplay = !"0".equals(q.get("gamesOnVd"));
                 saveConfig();
             }
 
@@ -768,19 +811,26 @@ public final class SunshineHostDaemon {
             o.put("autoStartOnBoot", sAutoStartOnBoot);
             o.put("autoPairEnabled", sAutoPairEnabled);
             o.put("autoPin", sFixedAutoPin);
+            o.put("gamesOnVirtualDisplay", sGamesOnVirtualDisplay);
 
             PairingState ps = sActivePair;
             o.put("pairPending", ps != null && ps.submittedPin == null && !ps.cancelled);
             o.put("pairClientIp", ps != null ? ps.clientIp : "");
             o.put("pairClientName", ps != null ? ps.clientName : "");
 
-            long[] ns = sNative != null ? sNative.getStats() : new long[]{0, 0, 0, 0};
+            long[] ns = sNative != null ? sNative.getStats() : new long[]{0, 0, 0, 0, 0, 0};
             o.put("videoFrames", ns[0]);
             o.put("videoBytes", ns[1]);
             o.put("audioFrames", ns[2]);
+            o.put("avgPacketizeUs", ns.length >= 5 ? ns[4] : 0);
+            o.put("rsCacheHits", ns.length >= 6 ? ns[5] : 0);
             o.put("liveFps", sCapture != null ? Math.round(sCapture.getLastFps() * 10f) / 10f : 0f);
+            o.put("liveMbps", sCapture != null ? Math.round(sCapture.getLastMbps() * 10f) / 10f : 0f);
             o.put("encodeMs", sCapture != null ? Math.round(sCapture.getLastEncodeMs() * 10f) / 10f : 0f);
             o.put("codecName", sCapture != null ? sCapture.getActiveCodecName() : "");
+            o.put("displayLabel", sCapture != null ? sCapture.getActiveDisplayLabel() : "");
+            o.put("virtualDisplayActive", sCapture != null && sCapture.isVirtualDisplayActive());
+            o.put("virtualDisplayId", sCapture != null ? sCapture.getActiveDisplayId() : 0);
 
             JSONArray paired = new JSONArray();
             for (CertStore.PairedClient pc : sCerts.getPairedClients()) {
@@ -790,7 +840,7 @@ public final class SunshineHostDaemon {
                 paired.put(po);
             }
             o.put("pairedClients", paired);
-            o.put("gameCount", Math.max(0, getAppLibrary().size() - 1));
+            o.put("gameCount", Math.max(0, getAppLibrary().size() - 2));
             return o.toString();
         } catch (Throwable t) {
             return "{\"ok\":false}";
@@ -817,6 +867,7 @@ public final class SunshineHostDaemon {
             sAutoStartOnBoot = o.optBoolean("autoStartOnBoot", sAutoStartOnBoot);
             sAutoPairEnabled = o.optBoolean("autoPairEnabled", sAutoPairEnabled);
             sFixedAutoPin = o.optString("autoPin", sFixedAutoPin);
+            sGamesOnVirtualDisplay = o.optBoolean("gamesOnVirtualDisplay", sGamesOnVirtualDisplay);
         } catch (Throwable ignored) {}
     }
 
@@ -831,6 +882,7 @@ public final class SunshineHostDaemon {
             o.put("autoStartOnBoot", sAutoStartOnBoot);
             o.put("autoPairEnabled", sAutoPairEnabled);
             o.put("autoPin", sFixedAutoPin);
+            o.put("gamesOnVirtualDisplay", sGamesOnVirtualDisplay);
             try (FileOutputStream out = new FileOutputStream(CONFIG_FILE)) {
                 out.write(o.toString(2).getBytes(StandardCharsets.UTF_8));
             }

@@ -53,13 +53,23 @@ public final class NativeStreamEngine {
         return nativeSendVideoFrame(directBuf, offset, length, isIdr, encLatencyTenthsMs);
     }
 
+    public void setTouchResolution(int w, int h) {
+        if (!sLoaded) return;
+        nativeSetTouchResolution(w, h);
+    }
+
+    public int sendAudioDirect(ByteBuffer directPcmBuf, int byteLen) {
+        if (!sLoaded) return 0;
+        return nativeSendAudioDirect(directPcmBuf, byteLen);
+    }
+
     public int sendAudioPcm(byte[] pcm, int offset, int byteLen) {
         if (!sLoaded) return 0;
         return nativeSendAudioPcm(pcm, offset, byteLen);
     }
 
     public long[] getStats() {
-        if (!sLoaded) return new long[]{0, 0, 0, 0};
+        if (!sLoaded) return new long[]{0, 0, 0, 0, 0, 0};
         return nativeGetStats();
     }
 
@@ -89,6 +99,10 @@ public final class NativeStreamEngine {
 
     private native int nativeSendVideoFrame(
             ByteBuffer directBuf, int offset, int length, boolean isIdr, int encLatencyTenthsMs);
+
+    private native void nativeSetTouchResolution(int w, int h);
+
+    private native int nativeSendAudioDirect(ByteBuffer directBuf, int byteLen);
 
     private native int nativeSendAudioPcm(byte[] pcm, int offset, int byteLen);
 

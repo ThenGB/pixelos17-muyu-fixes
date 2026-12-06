@@ -146,6 +146,8 @@ public final class AudioRouterDaemon {
     private static volatile int sLastUsbBpSr = 0;
     private static volatile int sLastUsbBpEnc = 0;
     private static volatile int sLastUsbBpBeh = -1;
+    private static volatile int sLastLoggedUsbPortId = -1;
+    private static volatile int sUsbBpRetryCount = 0;
     private static volatile long sLastUsbSwitchMs = 0L;
     private static volatile int sDesiredBtMusicSr = 0;
     private static volatile int sDesiredBtMusicBits = 0;
@@ -265,7 +267,7 @@ public final class AudioRouterDaemon {
             watcherThread.setDaemon(true);
             watcherThread.start();
 
-            Log.i(TAG, "MuyuAudioRouterd v2.4.0 (True Bit-Perfect + Dynamic Per-Song Rate) started on 127.0.0.1:" + PORT);
+            Log.i(TAG, "MuyuAudioRouterd v2.4.1 (True Single-Port USB Bit-Perfect + Dynamic Per-Song Rate) started on 127.0.0.1:" + PORT);
             Looper.loop();
         } catch (Throwable t) {
             Log.e(TAG, "Fatal error in AudioRouterDaemon", t);
@@ -341,6 +343,8 @@ public final class AudioRouterDaemon {
                             sLastUsbBpSr = 0;
                             sLastUsbBpEnc = 0;
                             sLastUsbBpBeh = -1;
+                            sLastLoggedUsbPortId = -1;
+                            sUsbBpRetryCount = 0;
                             scheduleAdaptiveBitPerfectCheck(true);
                         }
                     }, 450);
@@ -1496,11 +1500,16 @@ public final class AudioRouterDaemon {
         if (sAudio == null || usbDev == null || targetUid <= 1000) return;
         try {
             int portId = usbDev.getId();
+            if (trackChanged || portId != sLastUsbBpPortId || targetUid != sLastUsbBpUid
+                    || trackSr != sLastUsbBpSr || trackEnc != sLastUsbBpEnc) {
+                sUsbBpRetryCount = 0;
+            }
             // Already applied identically for this (port, uid, trackSr, trackEnc) and AudioFlinger matches? Skip!
             if (portId == sLastUsbBpPortId && targetUid == sLastUsbBpUid
                     && trackSr == sLastUsbBpSr && trackEnc == sLastUsbBpEnc) {
                 if (sCachedHalSampleRate == trackSr) return;
-                if (!trackChanged && (System.currentTimeMillis() - sLastUsbSwitchMs) < 2500L) return;
+                if (sUsbBpRetryCount >= 2) return;
+                if (!trackChanged && (System.currentTimeMillis() - sLastUsbSwitchMs) < 1800L) return;
             }
             long now = System.currentTimeMillis();
             if ((now - sLastUsbSwitchMs) < 350L) return;
@@ -1512,10 +1521,36 @@ public final class AudioRouterDaemon {
             }
             List<?> supported = (List<?>) supportedObj;
 
+            // Log full USB DAC supported mixer attributes once per plugged-in DAC for clear diagnostics
+            if (portId != sLastLoggedUsbPortId) {
+                sLastLoggedUsbPortId = portId;
+                StringBuilder sb = new StringBuilder();
+                int bpCnt = 0;
+                for (Object cand : supported) {
+                    Object fo = callNoArg(cand, "getFormat");
+                    Integer bo = (Integer) callNoArg(cand, "getMixerBehavior");
+                    if (fo instanceof AudioFormat) {
+                        AudioFormat af = (AudioFormat) fo;
+                        int b = bo != null ? bo : 0;
+                        if (b == 1) bpCnt++;
+                        if (sb.length() < 420) {
+                            if (sb.length() > 0) sb.append(", ");
+                            sb.append(af.getSampleRate()).append("/e").append(af.getEncoding())
+                              .append("/c").append(af.getChannelCount())
+                              .append(b == 1 ? "[BP]" : "[DEF]");
+                        }
+                    }
+                }
+                Log.i(TAG, "USB DAC connected: " + cleanShortDeviceName(usbDev) + " (port=" + portId
+                        + ", totalAttrs=" + supported.size() + ", bpAttrs=" + bpCnt + "): " + sb);
+            }
+
             // 3-Tier Adaptive True Bit-Perfect Matcher:
             //   Tier 1: MIXER_BEHAVIOR_BIT_PERFECT (1) with EXACT (trackSr, trackEnc, stereo/ch) -> True Bypass!
             //   Tier 2: MIXER_BEHAVIOR_DEFAULT (0) with EXACT trackSr + highest lossless PCM bit-depth -> 0% resampling!
             //   Tier 3: MIXER_BEHAVIOR_DEFAULT (0) with cleanest integer multiple/divisor of trackSr!
+            // Safety: if Tier 1 BIT_PERFECT was tried once and HAL did not switch to trackSr, fall back cleanly to Tier 2!
+            boolean allowTier1 = !(sUsbBpRetryCount >= 1 && sLastUsbBpBeh == 1);
             Object tier1 = null;
             Object tier2 = null;
             int tier2DepthRank = -1;
@@ -1535,7 +1570,7 @@ public final class AudioRouterDaemon {
                 if (cCh != wantChCount && cCh != 2) continue;
 
                 // Tier 1: Exact BIT_PERFECT bypass (requires exact format + rate + channel match in APM!)
-                if (beh == 1 && cSr == trackSr && cEnc == trackEnc && cCh == wantChCount) {
+                if (allowTier1 && beh == 1 && cSr == trackSr && cEnc == trackEnc && cCh == wantChCount) {
                     tier1 = cand;
                     break;
                 }
@@ -1595,6 +1630,7 @@ public final class AudioRouterDaemon {
                 sLastUsbBpSr = trackSr;
                 sLastUsbBpEnc = trackEnc;
                 sLastUsbBpBeh = chosenBeh;
+                sUsbBpRetryCount++;
                 sLastUsbSwitchMs = System.currentTimeMillis();
                 sActiveBpPathLabel = (chosenBeh == 1)
                         ? ("USB Bit-Perfect Bypass (" + formatKhz(chosenFmt.getSampleRate()) + " / " + javaEncodingToBits(chosenFmt.getEncoding()) + "-bit)")

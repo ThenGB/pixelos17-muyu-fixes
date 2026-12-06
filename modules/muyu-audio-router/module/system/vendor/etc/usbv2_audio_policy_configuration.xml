@@ -13,7 +13,7 @@
      See the License for the specific language governing permissions and
      limitations under the License.
 -->
-<!-- USB Audio HAL Audio Policy Configuration file (True Bit-Perfect enabled for muyu) -->
+<!-- USB Audio HAL Audio Policy Configuration file (Official AOSP single-mixPort BIT_PERFECT for muyu) -->
 
 <module name="usbv2" halVersion="2.0">
     <mixPorts>
@@ -21,8 +21,11 @@
             <profile name="" format="AUDIO_FORMAT_PCM_16_BIT"
                      samplingRates="44100" channelMasks="AUDIO_CHANNEL_OUT_STEREO"/>
         </mixPort>
-        <mixPort name="usb_device output" role="source"/>
-        <mixPort name="usb_device bit_perfect" role="source" flags="AUDIO_OUTPUT_FLAG_BIT_PERFECT"/>
+        <!-- Single mixPort with AUDIO_OUTPUT_FLAG_BIT_PERFECT:
+             SwAudioOutputDescriptor strips 0x100000 by default for normal mixer playback,
+             IOProfile::refreshMixerBehaviors() exposes BOTH DEFAULT & BIT_PERFECT, and
+             setPreferredMixerAttributes() cleanly calls reopenOutput() on the SAME ALSA device! -->
+        <mixPort name="usb_device output" role="source" flags="AUDIO_OUTPUT_FLAG_BIT_PERFECT"/>
         <mixPort name="usb_device input" role="sink"/>
     </mixPorts>
     <devicePorts>
@@ -39,9 +42,9 @@
         <route type="mix" sink="USB Host Out"
                sources="usb_accessory output"/>
         <route type="mix" sink="USB Device Out"
-               sources="usb_device output,usb_device bit_perfect"/>
+               sources="usb_device output"/>
         <route type="mix" sink="USB Headset Out"
-               sources="usb_device output,usb_device bit_perfect"/>
+               sources="usb_device output"/>
         <route type="mix" sink="usb_device input"
                sources="USB Device In,USB Headset In"/>
     </routes>

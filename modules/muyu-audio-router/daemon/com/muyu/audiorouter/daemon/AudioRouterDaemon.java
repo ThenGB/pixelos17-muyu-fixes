@@ -218,7 +218,7 @@ public final class AudioRouterDaemon {
     private static volatile String sActiveProfileStatus = "Default Profile";
     private static volatile String sLastError = "";
 
-    private static final ExecutorService sHttpPool = Executors.newFixedThreadPool(10);
+    private static final ExecutorService sHttpPool = Executors.newFixedThreadPool(6);
 
     private static final class PlayingAppInfo {
         final String pkg;
@@ -289,7 +289,7 @@ public final class AudioRouterDaemon {
             watcherThread.setDaemon(true);
             watcherThread.start();
 
-            Log.i(TAG, "MuyuAudioRouterd v2.8.0 (Zero-Fork Idle + True Multi-Rate BT/USB + Dolby FX + LC3) started on 127.0.0.1:" + PORT);
+            Log.i(TAG, "MuyuAudioRouterd v2.9.0 (Zero-Fork Idle + True Multi-Rate BT/USB + Dolby FX + LC3) started on 127.0.0.1:" + PORT);
             Looper.loop();
         } catch (Throwable t) {
             Log.e(TAG, "Fatal error in AudioRouterDaemon", t);
@@ -376,7 +376,17 @@ public final class AudioRouterDaemon {
                 }
 
                 @Override
-                public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+                public void onAudioDevicesRemoved(final AudioDeviceInfo[] removedDevices) {
+                    boolean btRemoved = false;
+                    if (removedDevices != null) {
+                        for (AudioDeviceInfo d : removedDevices) {
+                            if (d != null && d.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) {
+                                btRemoved = true;
+                                break;
+                            }
+                        }
+                    }
+                    final boolean fBtRemoved = btRemoved;
                     sMainHandler.postDelayed(new Runnable() {
                         @Override
                         public void run() {
@@ -391,7 +401,13 @@ public final class AudioRouterDaemon {
                             sLastDaemonBtMusicSr = 0;
                             sPendingBtTrackSr = 0;
                             sLastBtDumpProbeMs = 0L;
+                            if (fBtRemoved) {
+                                sPushedBtCodecInfo = new JSONObject();
+                                sPushedBtCodecMs = 0L;
+                                sCachedBtDumpCodec = new JSONObject();
+                            }
                             notifyBtBridgeEvent(true);
+                            scheduleAdaptiveBitPerfectCheck(true);
                         }
                     }, 200);
                 }

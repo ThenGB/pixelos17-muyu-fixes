@@ -949,6 +949,8 @@ public final class KbdOsdEntry {
                     if (sSidebar != null) sSidebar.pollOnceNow();
                 } else if ("sidebar_open".equals(mode)) {
                     if (sSidebar != null) sSidebar.openSidebar();
+                } else if ("sidebar_picker".equals(mode)) {
+                    if (sSidebar != null) sSidebar.openSidebarWithDevicePicker();
                 } else if ("sidebar_close".equals(mode)) {
                     if (sSidebar != null) sSidebar.closeSidebar();
                 } else if ("hide".equals(mode)) {
@@ -3435,6 +3437,7 @@ public final class KbdOsdEntry {
         private final WindowManager.LayoutParams mPanelLp;
         private boolean mPanelAttached = false;
         private boolean mPanelOpen = false;
+        private boolean mDevicePickerOpen = false;
         private ThickPillSliderView mMasterSliderRef = null;
         private TextView mMasterPctRef = null;
 
@@ -3834,6 +3837,11 @@ public final class KbdOsdEntry {
             }
         }
 
+        void openSidebarWithDevicePicker() {
+            mDevicePickerOpen = true;
+            openSidebar();
+        }
+
         void openSidebar() {
             mPanelOpen = true;
             mLastSidebarSig = "";
@@ -3870,6 +3878,8 @@ public final class KbdOsdEntry {
 
         void closeSidebar() {
             mPanelOpen = false;
+            mDevicePickerOpen = false;
+            mLastSidebarSig = "";
             if (!mPanelAttached) {
                 if (mSidebarEnabled) {
                     syncEdgeBoundsForCurrentScreen();
@@ -4042,12 +4052,21 @@ public final class KbdOsdEntry {
             topLine.setGravity(Gravity.CENTER_VERTICAL);
 
             TextView tvDev = new TextView(mCtx);
-            tvDev.setText(devName);
+            tvDev.setText(devName + (mDevicePickerOpen ? " ▴" : " ▾"));
             tvDev.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
             tvDev.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-            tvDev.setTextColor(cTxt);
+            tvDev.setTextColor(mDevicePickerOpen ? cAcc : cTxt);
             tvDev.setSingleLine(true);
             tvDev.setEllipsize(TextUtils.TruncateAt.END);
+            tvDev.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    mDevicePickerOpen = !mDevicePickerOpen;
+                    mLastSidebarSig = "";
+                    rebuildSidebarContent(sLastMixerJson != null ? sLastMixerJson : json);
+                    positionPanelAnchoredToEdge();
+                }
+            });
             topLine.addView(tvDev, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             TextView bpBadge = makeSmallPill(
@@ -4110,6 +4129,44 @@ public final class KbdOsdEntry {
                 infoCard.addView(tvIdle);
             }
             mPanelRoot.addView(infoCard);
+
+            // 2b. Inline 1-Tap Output Device Switcher (expands right below Hero Card when device name tapped!)
+            if (mDevicePickerOpen) {
+                LinearLayout pickCard = makeSidebarCard(cCard);
+                TextView tvPickHdr = new TextView(mCtx);
+                tvPickHdr.setText("SWITCH OUTPUT DEVICE");
+                tvPickHdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.2f);
+                tvPickHdr.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                tvPickHdr.setTextColor(cSub);
+                tvPickHdr.setPadding(0, 0, 0, dp(mCtx, 4));
+                pickCard.addView(tvPickHdr);
+
+                JSONObject activeDevObj = null;
+                JSONArray actDevs = json != null ? json.optJSONArray("activePlaybackDevices") : null;
+                if (actDevs != null && actDevs.length() > 0) activeDevObj = actDevs.optJSONObject(0);
+                int curOutType = tel != null ? tel.optInt("activeDeviceType", 0) : 0;
+                String curOutAddr = activeDevObj != null ? activeDevObj.optString("address", "") : "";
+
+                // Always offer System Default (Auto) first
+                addSidebarOutputChoice(pickCard, "System Default (Auto)", 0, "", false, cAcc, cOnAcc, cPillOff, cTxt);
+
+                JSONArray outs = json != null ? json.optJSONArray("outputs") : null;
+                if (outs != null) {
+                    int shown = 0;
+                    for (int i = 0; i < outs.length() && shown < 5; i++) {
+                        JSONObject o = outs.optJSONObject(i);
+                        if (o == null) continue;
+                        int ot = o.optInt("type", 0);
+                        String oAddr = o.optString("address", "");
+                        String oName = o.optString("name", "Audio Output");
+                        boolean isActive = (ot == curOutType && (curOutAddr.isEmpty() || curOutAddr.equals(oAddr)));
+                        if (!isActive && (ot == 1 || ot == 7)) continue;
+                        addSidebarOutputChoice(pickCard, oName, ot, oAddr, isActive, cAcc, cOnAcc, cPillOff, cTxt);
+                        shown++;
+                    }
+                }
+                mPanelRoot.addView(pickCard);
+            }
 
             // 3. Single-Row 3-Pill Quick Controls: [Auto BP] [Game ULL] [Multi]
             LinearLayout ctrlRow = new LinearLayout(mCtx);
@@ -4449,6 +4506,7 @@ public final class KbdOsdEntry {
             JSONObject tel = json.optJSONObject("telemetry");
             StringBuilder sb = new StringBuilder(128);
             sb.append(mDockedLeft ? 'L' : 'R').append('|');
+            sb.append(mDevicePickerOpen ? 'P' : 'p').append('|');
             sb.append(json.optBoolean("multiAudioFocus", false) ? '1' : '0').append('|');
             if (tel != null) {
                 sb.append(tel.optBoolean("isPlaying", false) ? '1' : '0').append('|')
@@ -4489,6 +4547,46 @@ public final class KbdOsdEntry {
                 mMasterSliderRef.setProgress(pct, true);
                 if (mMasterPctRef != null) mMasterPctRef.setText(pct + "%");
             } catch (Throwable ignored) {}
+        }
+
+        private void addSidebarOutputChoice(LinearLayout parent, final String label, final int type,
+                                            final String addr, boolean active,
+                                            int cAcc, int cOnAcc, int cPillOff, int cTxt) {
+            TextView row = new TextView(mCtx);
+            row.setText((active ? "✓  " : "•  ") + label);
+            row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
+            row.setTypeface(Typeface.create("sans-serif-medium", active ? Typeface.BOLD : Typeface.NORMAL));
+            row.setTextColor(active ? cOnAcc : cTxt);
+            row.setSingleLine(true);
+            row.setEllipsize(TextUtils.TruncateAt.END);
+            row.setPadding(dp(mCtx, 10), dp(mCtx, 7), dp(mCtx, 10), dp(mCtx, 7));
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(active ? cAcc : cPillOff);
+            bg.setCornerRadius(dp(mCtx, 12));
+            row.setBackground(bg);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(mCtx, 4);
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    mDevicePickerOpen = false;
+                    mLastSidebarSig = "";
+                    sMixerIo.execute(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                JSONObject req = new JSONObject();
+                                req.put("type", type);
+                                req.put("address", addr != null ? addr : "");
+                                req.put("name", label);
+                                routerHttpRequest("POST", "/set_default_output", req.toString());
+                                pollOnceNow();
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+                }
+            });
+            parent.addView(row, lp);
         }
 
         private LinearLayout makeSidebarCard(int bgCol) {

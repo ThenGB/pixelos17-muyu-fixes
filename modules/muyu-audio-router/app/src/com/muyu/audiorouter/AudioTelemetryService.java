@@ -25,6 +25,9 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Playing-only live status-bar sample rate, codec & Bit-Perfect notification service.
@@ -37,6 +40,8 @@ public final class AudioTelemetryService extends Service {
     private static final int NOTIF_ID_LIVE = 4702;
 
     private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService mPollExec = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean mPolling = new AtomicBoolean(false);
     private NotificationManager mNm;
     private volatile boolean mRunning = false;
     private String mLastLiveSig = "";
@@ -46,13 +51,19 @@ public final class AudioTelemetryService extends Service {
         @Override
         public void run() {
             if (!mRunning) return;
-            new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    pollOnce();
-                }
-            }).start();
-            mHandler.postDelayed(this, 750);
+            if (mPolling.compareAndSet(false, true)) {
+                mPollExec.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            pollOnce();
+                        } finally {
+                            mPolling.set(false);
+                        }
+                    }
+                });
+            }
+            mHandler.postDelayed(this, 1200);
         }
     };
 
@@ -119,6 +130,7 @@ public final class AudioTelemetryService extends Service {
         if (mNm != null) {
             try { mNm.cancel(NOTIF_ID_LIVE); } catch (Throwable ignored) {}
         }
+        try { mPollExec.shutdownNow(); } catch (Throwable ignored) {}
         super.onDestroy();
     }
 

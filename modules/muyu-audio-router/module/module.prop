@@ -1,6 +1,6 @@
 id=muyu_audio_router
-name=Audio Device Router, Per-App Volume, Multi-Audio & Low-Latency Sync
-version=v2.3.1
-versionCode=231
+name=Audio Device Router, True Bit-Perfect & Low-Latency Sync
+version=v2.4.0
+versionCode=240
 author=ThenGB
-description=Windows-style Output & Mic selector, playing-only Per-App Volume, Multi Audio Focus, simultaneous multi-device output & volume, true multi-layer Bluetooth Game Low-Latency Engine (native Zygisk WCN785x QTI HCI 0xFC0A TTP 45ms + 0x4000 ULL / 0x2000 LL dynamic encoder switch + ADSP aptX Adaptive 48kHz/24-bit sync with zero quality loss + rhythm game detection), live Bit-Perfect & Codec monitor, Android Settings Sound integration, and Mic Test Studio.
+description=True Adaptive Bit-Perfect Audio Engine (vendor usbv2 AUDIO_OUTPUT_FLAG_BIT_PERFECT bypass up to 384 kHz + dynamic per-song sample-rate & format matching for Apple Music, YouTube Music, Tidal, Qobuz, Spotify across USB-C DAC & Bluetooth A2DP aptX Lossless/Adaptive/LDAC/LHDCv5), Windows-style Output & Mic selector, playing-only Per-App Volume, Multi Audio Focus, true 4-layer Bluetooth Game Low-Latency Engine (WCN785x 0xFC0A 45ms ULL), Settings Sound integration, and Mic Test Studio.

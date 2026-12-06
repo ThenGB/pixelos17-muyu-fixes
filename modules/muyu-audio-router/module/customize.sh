@@ -1,16 +1,17 @@
 #!/system/bin/sh
 ui_print "============================================================"
-ui_print " Audio Router, Per-App Volume & BT Game ULL Sync v2.3.1"
-ui_print " Multi-Audio • WCN785x ULL/LL • Live Codec/BP • Settings"
+ui_print " Audio Router, True Bit-Perfect & BT Game ULL Sync v2.4.0"
+ui_print " USB Bit-Perfect 384kHz • Adaptive Per-Song Rate • Game ULL"
 ui_print "============================================================"
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
+set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/uninstall.sh" 0 0 0755
 [ -f "$MODPATH/zygisk/arm64-v8a.so" ] && set_perm "$MODPATH/zygisk/arm64-v8a.so" 0 0 0755
 
 if [ -f "$MODPATH/MuyuAudioRouter.apk" ]; then
-  ui_print "- Installing Audio Router Control Center v2.3.0..."
+  ui_print "- Installing Audio Router Control Center v2.4.0..."
   cp "$MODPATH/MuyuAudioRouter.apk" /data/local/tmp/MuyuAudioRouter.apk 2>/dev/null || true
   pm install -r -g /data/local/tmp/MuyuAudioRouter.apk >/dev/null 2>&1 \
     || pm install -r -g "$MODPATH/MuyuAudioRouter.apk" >/dev/null 2>&1 || true
@@ -22,4 +23,4 @@ fi
 
 mkdir -p /data/adb/muyu_audio_router
 chmod 0755 /data/adb/muyu_audio_router
-ui_print "- Done! Reboot to activate daemon, Low-Latency props & Settings integration."
+ui_print "- Done! Reboot to activate True Bit-Perfect USB/BT policies & daemon."

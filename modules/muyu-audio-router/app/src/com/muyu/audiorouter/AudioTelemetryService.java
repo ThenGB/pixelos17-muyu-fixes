@@ -175,6 +175,8 @@ public final class AudioTelemetryService extends Service {
             }
 
             final int sr = tel.optInt("sampleRateHz", 48000);
+            final int trackSr = tel.optInt("trackSampleRateHz", 0);
+            final String srcLabel = tel.optString("sourceAppLabel", "");
             final int bits = tel.optInt("bitDepth", 24);
             final String dev = tel.optString("activeDeviceName", "Output");
             final String codec = tel.optString("codecName", "PCM");
@@ -184,14 +186,14 @@ public final class AudioTelemetryService extends Service {
             final int latMs = tel.optInt("latencyMs", 0);
             final boolean gameMode = tel.optBoolean("gameModeEngaged", false);
 
-            final String sig = sr + "|" + bits + "|" + dev + "|" + codec + "|" + bpStatus + "|" + latMs + "|" + gameMode;
+            final String sig = sr + "|" + trackSr + "|" + srcLabel + "|" + bits + "|" + dev + "|" + codec + "|" + bpStatus + "|" + latMs + "|" + gameMode;
             if (sig.equals(mLastLiveSig)) return;
             mLastLiveSig = sig;
 
             mHandler.post(new Runnable() {
                 @Override
                 public void run() {
-                    postLiveSampleRateNotification(sr, bits, dev, codec, pipeline, bpAct, bpStatus, latMs, gameMode);
+                    postLiveSampleRateNotification(sr, trackSr, srcLabel, bits, dev, codec, pipeline, bpAct, bpStatus, latMs, gameMode);
                 }
             });
         } catch (Throwable ignored) {
@@ -200,7 +202,7 @@ public final class AudioTelemetryService extends Service {
         }
     }
 
-    private void postLiveSampleRateNotification(int sr, int bits, String dev, String codec,
+    private void postLiveSampleRateNotification(int sr, int trackSr, String srcLabel, int bits, String dev, String codec,
                                                 String pipeline, boolean bpAct, String bpStatus,
                                                 int latMs, boolean gameMode) {
         if (mNm == null) return;
@@ -213,8 +215,12 @@ public final class AudioTelemetryService extends Service {
 
         String srFull = (sr % 1000 == 0) ? (sr / 1000) + " kHz"
                 : String.format(Locale.US, "%.1f kHz", sr / 1000.0);
-        String title = srFull + " • " + bits + "-bit • " + codec;
-        String text = dev + " • Bit-Perfect: " + bpStatus
+        String srcPart = (srcLabel != null && !srcLabel.isEmpty()) ? (" • " + srcLabel) : "";
+        String title = srFull + " • " + bits + "-bit • " + codec + srcPart;
+        String chainPart = (trackSr > 0 && trackSr != sr)
+                ? ("Source " + ((trackSr % 1000 == 0) ? (trackSr / 1000) + "k" : String.format(Locale.US, "%.1fk", trackSr / 1000.0)) + " → " + srFull + " • ")
+                : "";
+        String text = dev + " • " + chainPart + "Bit-Perfect: " + bpStatus
                 + " • " + pipeline
                 + (latMs > 0 ? (" • ~" + latMs + "ms") : "")
                 + (gameMode ? " • Game LL" : "");

@@ -91,6 +91,7 @@ public final class MainActivity extends Activity {
     // Daemon & live state
     private boolean mDaemonOk = false;
     private boolean mMultiAudioFocus = false;
+    private boolean mAutoBitPerfect = true;
     private String mLowLatencyMode = "auto_game";
     private boolean mGameModeEngaged = false;
     private boolean mStatusBarRateNotif = true;
@@ -422,9 +423,15 @@ public final class MainActivity extends Activity {
 
         boolean isPlaying = mTelemetry.optBoolean("isPlaying", false);
         int srHz = mTelemetry.optInt("sampleRateHz", 48000);
+        int trackSrHz = mTelemetry.optInt("trackSampleRateHz", 0);
+        int trackBits = mTelemetry.optInt("trackBitDepth", 16);
+        String srcLabel = mTelemetry.optString("sourceAppLabel", "");
         int bits = mTelemetry.optInt("bitDepth", 24);
         String srText = (srHz % 1000 == 0) ? (srHz / 1000) + " kHz"
                 : String.format(Locale.US, "%.1f kHz", srHz / 1000.0);
+        String trackSrText = trackSrHz > 0
+                ? ((trackSrHz % 1000 == 0) ? (trackSrHz / 1000) + " kHz" : String.format(Locale.US, "%.1f kHz", trackSrHz / 1000.0))
+                : "";
         String codecLabel = mTelemetry.optString("codecName", "PCM");
         String pipeMode = mTelemetry.optString("pipelineMode", "Idle");
         String actDevName = mTelemetry.optString("activeDeviceName", "Built-in Speaker");
@@ -445,7 +452,7 @@ public final class MainActivity extends Activity {
         String rateHeadline = isPlaying
                 ? (srText + "  •  " + bits + "-bit  •  " + codecLabel)
                 : ("Idle  •  " + codecLabel + " on " + actDevName);
-        TextView tvRate = makeText(rateHeadline, 14f, true, isPlaying ? cAccent : cText);
+        TextView tvRate = makeText(rateHeadline, 14f, true, bpAct ? cGood : (isPlaying ? cAccent : cText));
         tvRate.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         telTop.addView(tvRate);
 
@@ -455,6 +462,15 @@ public final class MainActivity extends Activity {
         telTop.addView(makeChip(bpBadgeText, bpBadgeBg, bpBadgeFg));
         telBanner.addView(telTop);
 
+        if (isPlaying && trackSrHz > 0) {
+            String chainTxt = "♫ " + (srcLabel.isEmpty() ? "Playing Source" : srcLabel)
+                    + " (" + trackSrText + " / " + trackBits + "-bit)  →  "
+                    + srText + " / " + bits + "-bit" + (trackSrHz == srHz ? "  1:1 ✓" : "");
+            TextView tvChain = makeText(chainTxt, 12f, true, trackSrHz == srHz ? cGood : cAccent);
+            tvChain.setPadding(0, dp(5), 0, dp(1));
+            telBanner.addView(tvChain);
+        }
+
         String detailStr = "Output: " + actDevName + "  •  " + pipeMode
                 + (latMs > 0 ? ("  •  ~" + latMs + " ms") : "")
                 + (mGameModeEngaged ? "  •  Game LL ✓" : "");
@@ -463,6 +479,25 @@ public final class MainActivity extends Activity {
         telBanner.addView(tvPipe);
         telBanner.addView(makeText(bpReason, 11.5f, false, cTextSub));
         telCard.addView(telBanner);
+
+        // Adaptive Auto True Bit-Perfect master switch
+        final Switch swAutoBp = new Switch(this);
+        swAutoBp.setChecked(mAutoBitPerfect);
+        swAutoBp.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton b, boolean checked) {
+                mAutoBitPerfect = checked;
+                try {
+                    JSONObject req = new JSONObject();
+                    req.put("enabled", checked);
+                    postDaemon("/set_auto_bit_perfect", req,
+                            checked ? "Auto True Bit-Perfect enabled (per-song sample rate)" : "Auto True Bit-Perfect disabled");
+                } catch (Throwable ignored) {}
+            }
+        });
+        telCard.addView(makeSwitchRow("Auto True Bit-Perfect (Per-Song Rate)",
+                "Detects active track in Apple Music, YouTube Music, etc. and adapts USB DAC (Bypass up to 384 kHz) & BT A2DP (44.1 Lossless / 48 / 96 kHz)",
+                swAutoBp));
 
         // Status Bar Sample Rate Notification switch
         final Switch swRateNotif = new Switch(this);
@@ -660,8 +695,8 @@ public final class MainActivity extends Activity {
         final Switch swBitPerfect = new Switch(this);
         swBitPerfect.setChecked(defOut.optInt("mixerBehavior", 0) == 1);
         String bpSub = anyBitPerfect
-                ? "Supported on connected USB DAC (MIXER_BEHAVIOR_BIT_PERFECT available)"
-                : "Not exposed by current output/HAL (HIDL 7.1 — use UAPP/HiBy Direct USB for USB DAC bit-perfect)";
+                ? "USB DAC True Bit-Perfect Bypass ready (AUDIO_OUTPUT_FLAG_BIT_PERFECT up to 384 kHz)"
+                : "USB Bit-Perfect Bypass activates automatically when a USB-C DAC is connected; BT A2DP uses adaptive 1:1 rate";
         fmtCard.addView(makeSwitchRow("Bit-Perfect Mixer Mode", bpSub, swBitPerfect));
 
         // Action Buttons Row: Apply + Speaker Stereo L/R Test
@@ -1778,6 +1813,7 @@ public final class MainActivity extends Activity {
                         mDaemonOk = true;
                         mActiveStatus = res.optString("activeStatus", "Default Profile");
                         mMultiAudioFocus = res.optBoolean("multiAudioFocus", false);
+                        mAutoBitPerfect = res.optBoolean("autoBitPerfect", true);
                         mLowLatencyMode = res.optString("lowLatencyMode", "auto_game");
                         mGameModeEngaged = res.optBoolean("gameModeEngaged", false);
                         mStatusBarRateNotif = res.optBoolean("statusBarRateNotif", true);

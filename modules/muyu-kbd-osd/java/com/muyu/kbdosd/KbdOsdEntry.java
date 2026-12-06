@@ -16,6 +16,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.graphics.Canvas;
@@ -24,6 +25,7 @@ import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
@@ -37,6 +39,8 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.text.TextUtils;
+import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Choreographer;
@@ -52,6 +56,7 @@ import android.view.animation.DecelerateInterpolator;
 import android.view.animation.PathInterpolator;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 
@@ -70,6 +75,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -153,7 +159,7 @@ public final class KbdOsdEntry {
                     installVolumeChangeReceiver(app);
                     installPreviewReceiver(app);
                     scheduleVolumeCallbackHook();
-                    Log.i(TAG, "Adaptive Keyboard OSD v2.3.0 (+ Non-Interruptive Side Mixer, 144Hz Spring, Audio Sidebar & BT Game LL Bridge) installed in " + app.getPackageName());
+                    Log.i(TAG, "Adaptive Keyboard OSD v2.5.0 (+ Dockable L/R Audio Sidebar, Adaptive BT Bit-Perfect & Game ULL Bridge) installed in " + app.getPackageName());
                 } catch (Throwable t) {
                     Log.e(TAG, "Failed to install KbdOsdEntry", t);
                 }
@@ -2882,25 +2888,34 @@ public final class KbdOsdEntry {
     }
 
     // =========================================================================
-    // COLLAPSIBLE SIDE AUDIO MONITOR SIDEBAR (REPLACES STATUS BAR OVERLAY!)
+    // REFINED DOCKABLE LEFT/RIGHT AUDIO SIDEBAR (2D DRAG + ANCHORED SPAWN!)
     // =========================================================================
 
     private static final class AudioSidebarController {
-        private static final long POLL_INTERVAL_MS = 1800L;
+        private static final long POLL_INTERVAL_MS = 1600L;
+        private static final String PREFS_NAME = "muyu_audio_sidebar_v2";
+        private static final String KEY_DOCKED_LEFT = "docked_left";
+        private static final String KEY_EDGE_Y_FRAC = "edge_y_frac";
 
         private final Context mCtx;
         private final WindowManager mWm;
         private final PowerManager mPm;
         private final KeyguardManager mKm;
+        private final SharedPreferences mPrefs;
 
-        // 1. Collapsed draggable edge toggle button (proper show/hide handle!)
+        // 1. Collapsed 2D-draggable edge pill (supports Left or Right edge docking + inward swipe!)
         private final LinearLayout mEdgeTab;
         private final View mEdgeDot;
+        private final TextView mEdgeRate;
         private final TextView mEdgeArrow;
         private final WindowManager.LayoutParams mEdgeLp;
         private boolean mEdgeAttached = false;
+        private boolean mDockedLeft = false;
+        private float mEdgeYFrac = 0.28f;
+        private boolean mIsDraggingEdge = false;
+        private ValueAnimator mEdgeSnapAnim = null;
 
-        // 2. Expanded full-detail Side Audio Sidebar panel
+        // 2. Expanded frosted-glass Side Audio Sidebar panel (spawns anchored right at edge tab!)
         private final LinearLayout mPanelRoot;
         private final WindowManager.LayoutParams mPanelLp;
         private boolean mPanelAttached = false;
@@ -2911,6 +2926,8 @@ public final class KbdOsdEntry {
         private boolean mLastPlaying = false;
         private boolean mLastBpOn = false;
         private boolean mLastGameLl = false;
+        private int mLastSrHz = 0;
+        private int mFailStreak = 0;
 
         private final Runnable mPollTick = new Runnable() {
             @Override
@@ -2926,21 +2943,53 @@ public final class KbdOsdEntry {
             mWm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
             mPm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
             mKm = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+            mPrefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            mDockedLeft = mPrefs.getBoolean(KEY_DOCKED_LEFT, false);
+            mEdgeYFrac = Math.max(0.08f, Math.min(0.86f, mPrefs.getFloat(KEY_EDGE_Y_FRAC, 0.28f)));
 
-            // Build sleek vertical right-edge handle (draggable up/down, tap to open full sidebar!)
+            // Build refined floating edge handle pill
             mEdgeTab = new LinearLayout(ctx);
             mEdgeTab.setOrientation(LinearLayout.VERTICAL);
             mEdgeTab.setGravity(Gravity.CENTER);
-            mEdgeTab.setPadding(dp(ctx, 7), dp(ctx, 10), dp(ctx, 5), dp(ctx, 10));
+            mEdgeTab.setElevation(dp(ctx, 6));
+            // Exclude our edge handle from Android System Edge Back Gesture so horizontal
+            // dragging from the right/left edge is NEVER stolen by Back Gesture!
+            mEdgeTab.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+                @Override
+                public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int orr, int ob) {
+                    int w = r - l;
+                    int h = b - t;
+                    if (w > 0 && h > 0) {
+                        try {
+                            Method mExcl = findMethod(View.class, "setSystemGestureExclusionRects", List.class);
+                            if (mExcl != null) {
+                                mExcl.invoke(v, Collections.singletonList(new Rect(0, 0, w, h)));
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            });
 
             mEdgeDot = new View(ctx);
-            int dSz = dp(ctx, 6);
+            int dSz = dp(ctx, 6.5f);
             LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(dSz, dSz);
-            dLp.setMargins(0, 0, 0, dp(ctx, 6));
+            dLp.setMargins(0, 0, 0, dp(ctx, 4));
             mEdgeTab.addView(mEdgeDot, dLp);
 
+            mEdgeRate = new TextView(ctx);
+            mEdgeRate.setText("");
+            mEdgeRate.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f);
+            mEdgeRate.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+            mEdgeRate.setIncludeFontPadding(false);
+            mEdgeRate.setGravity(Gravity.CENTER);
+            mEdgeRate.setVisibility(View.GONE);
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rLp.setMargins(0, 0, 0, dp(ctx, 3));
+            mEdgeTab.addView(mEdgeRate, rLp);
+
             mEdgeArrow = new TextView(ctx);
-            mEdgeArrow.setText("◂");
+            mEdgeArrow.setText(mDockedLeft ? "▸" : "◂");
             mEdgeArrow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
             mEdgeArrow.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
             mEdgeArrow.setTextColor(Color.WHITE);
@@ -2952,45 +3001,105 @@ public final class KbdOsdEntry {
                     | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                     | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
 
+            DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+            int edgeW = dp(ctx, 28);
+            int edgeH = dp(ctx, 64);
+
             mEdgeLp = new WindowManager.LayoutParams(
-                    dp(ctx, 26),
-                    dp(ctx, 60),
+                    edgeW,
+                    edgeH,
                     2020 /* TYPE_VOLUME_OVERLAY */,
                     edgeFlags,
                     PixelFormat.TRANSLUCENT);
-            mEdgeLp.gravity = Gravity.TOP | Gravity.END;
-            mEdgeLp.x = 0;
-            mEdgeLp.y = dp(ctx, 124);
+            // ALWAYS use TOP | START so x can smoothly glide between Left (0) and Right (screenW - edgeW)!
+            mEdgeLp.gravity = Gravity.TOP | Gravity.START;
+            mEdgeLp.x = mDockedLeft ? 0 : Math.max(0, dm.widthPixels - edgeW);
+            mEdgeLp.y = clampEdgeY(Math.round(dm.heightPixels * mEdgeYFrac), dm.heightPixels, edgeH);
             mEdgeLp.setTitle("MuyuAudioEdgeTab");
 
-            // Tap to open sidebar, vertical drag to reposition handle anywhere along right edge!
+            // Full 2D drag across screen (Left/Right edge docking + any vertical height)
+            // + natural Tap OR Quick Inward Swipe to open sidebar right at the handle's exact position!
             mEdgeTab.setOnTouchListener(new View.OnTouchListener() {
-                private float startY;
-                private int startLpY;
-                private boolean moved;
+                private float downRawX, downRawY;
+                private int startLpX, startLpY;
+                private long downTimeMs;
+                private boolean dragging;
+
                 @Override
                 public boolean onTouch(View v, MotionEvent ev) {
+                    DisplayMetrics curDm = mCtx.getResources().getDisplayMetrics();
+                    int scrW = Math.max(320, curDm.widthPixels);
+                    int scrH = Math.max(320, curDm.heightPixels);
+                    int tabW = mEdgeLp.width > 0 ? mEdgeLp.width : dp(mCtx, 28);
+                    int tabH = mEdgeLp.height > 0 ? mEdgeLp.height : dp(mCtx, 64);
+
                     switch (ev.getActionMasked()) {
                         case MotionEvent.ACTION_DOWN:
-                            startY = ev.getRawY();
+                            if (mEdgeSnapAnim != null) { mEdgeSnapAnim.cancel(); mEdgeSnapAnim = null; }
+                            downRawX = ev.getRawX();
+                            downRawY = ev.getRawY();
+                            startLpX = mEdgeLp.x;
                             startLpY = mEdgeLp.y;
-                            moved = false;
+                            downTimeMs = SystemClock.uptimeMillis();
+                            dragging = false;
                             return true;
-                        case MotionEvent.ACTION_MOVE:
-                            float dy = ev.getRawY() - startY;
-                            if (Math.abs(dy) > dp(mCtx, 8)) moved = true;
-                            if (moved && mEdgeAttached && mWm != null) {
-                                int maxH = mCtx.getResources().getDisplayMetrics().heightPixels - dp(mCtx, 120);
-                                mEdgeLp.y = Math.max(dp(mCtx, 56), Math.min(maxH, Math.round(startLpY + dy)));
+
+                        case MotionEvent.ACTION_MOVE: {
+                            float dx = ev.getRawX() - downRawX;
+                            float dy = ev.getRawY() - downRawY;
+                            if (!dragging && Math.hypot(dx, dy) > dp(mCtx, 8)) {
+                                dragging = true;
+                                mIsDraggingEdge = true;
+                                styleEdgeTab(true);
+                                mEdgeTab.animate().scaleX(1.06f).scaleY(1.06f).setDuration(100).start();
+                            }
+                            if (dragging && mEdgeAttached && mWm != null) {
+                                int nx = Math.max(0, Math.min(scrW - tabW, Math.round(startLpX + dx)));
+                                int ny = clampEdgeY(Math.round(startLpY + dy), scrH, tabH);
+                                mEdgeLp.x = nx;
+                                mEdgeLp.y = ny;
                                 try { mWm.updateViewLayout(mEdgeTab, mEdgeLp); } catch (Throwable ignored) {}
                             }
                             return true;
+                        }
+
                         case MotionEvent.ACTION_UP:
-                            if (!moved) {
+                        case MotionEvent.ACTION_CANCEL: {
+                            float dx = ev.getRawX() - downRawX;
+                            float dy = ev.getRawY() - downRawY;
+                            long dt = SystemClock.uptimeMillis() - downTimeMs;
+                            mEdgeTab.animate().scaleX(1f).scaleY(1f).setDuration(120).start();
+
+                            // Quick short inward flick (<92dp, <210ms): opens sidebar without relocating edge tab!
+                            // Any drag further than 92dp or slower than 210ms is a deliberate 2D reposition (Left/Right edge)!
+                            float inwardDx = mDockedLeft ? dx : -dx;
+                            boolean isQuickInwardSwipe = dragging && dt < 210L
+                                    && inwardDx > dp(mCtx, 24)
+                                    && inwardDx < dp(mCtx, 92)
+                                    && Math.abs(dy) < dp(mCtx, 28);
+
+                            if (!dragging || isQuickInwardSwipe) {
+                                mIsDraggingEdge = false;
+                                if (isQuickInwardSwipe) {
+                                    mEdgeLp.x = mDockedLeft ? 0 : Math.max(0, scrW - tabW);
+                                    mEdgeLp.y = startLpY;
+                                    try { if (mEdgeAttached && mWm != null) mWm.updateViewLayout(mEdgeTab, mEdgeLp); } catch (Throwable ignored) {}
+                                }
                                 v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                                 openSidebar();
+                                return true;
                             }
+
+                            // 2D Drag release -> dock magnetically to LEFT or RIGHT edge!
+                            int centerX = mEdgeLp.x + tabW / 2;
+                            boolean snapLeft = centerX < (scrW / 2);
+                            mDockedLeft = snapLeft;
+                            mEdgeYFrac = Math.max(0.06f, Math.min(0.88f, mEdgeLp.y / (float) scrH));
+                            saveDockPrefs();
+                            animateEdgeSnapTo(snapLeft ? 0 : Math.max(0, scrW - tabW));
+                            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                             return true;
+                        }
                     }
                     return false;
                 }
@@ -2999,22 +3108,114 @@ public final class KbdOsdEntry {
             // Build expanded Side Audio Telemetry & Control Sidebar
             mPanelRoot = new LinearLayout(ctx);
             mPanelRoot.setOrientation(LinearLayout.VERTICAL);
+            mPanelRoot.setElevation(dp(ctx, 14));
+
+            // Allow swiping the open panel outward toward its docked edge OR tapping outside to dismiss!
+            mPanelRoot.setOnTouchListener(new View.OnTouchListener() {
+                private float pDownX, pDownY;
+                @Override
+                public boolean onTouch(View v, MotionEvent ev) {
+                    if (ev.getActionMasked() == MotionEvent.ACTION_OUTSIDE) {
+                        closeSidebar();
+                        return true;
+                    }
+                    if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                        pDownX = ev.getRawX();
+                        pDownY = ev.getRawY();
+                    } else if (ev.getActionMasked() == MotionEvent.ACTION_UP) {
+                        float dx = ev.getRawX() - pDownX;
+                        float dy = ev.getRawY() - pDownY;
+                        float outwardDx = mDockedLeft ? -dx : dx;
+                        if (outwardDx > dp(mCtx, 44) && Math.abs(dy) < dp(mCtx, 60)) {
+                            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                            closeSidebar();
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            });
 
             int panelFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                     | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                    | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
                     | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
                     | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
 
             mPanelLp = new WindowManager.LayoutParams(
-                    dp(ctx, 308),
+                    dp(ctx, 316),
                     WindowManager.LayoutParams.WRAP_CONTENT,
                     2020 /* TYPE_VOLUME_OVERLAY */,
                     panelFlags,
                     PixelFormat.TRANSLUCENT);
-            mPanelLp.gravity = Gravity.TOP | Gravity.END;
+            mPanelLp.gravity = Gravity.TOP | (mDockedLeft ? Gravity.START : Gravity.END);
             mPanelLp.x = dp(ctx, 10);
-            mPanelLp.y = dp(ctx, 64);
+            mPanelLp.y = mEdgeLp.y;
             mPanelLp.setTitle("MuyuAudioSidebar");
+        }
+
+        private int clampEdgeY(int y, int scrH, int tabH) {
+            int minY = dp(mCtx, 48);
+            int maxY = Math.max(minY + 1, scrH - tabH - dp(mCtx, 48));
+            return Math.max(minY, Math.min(maxY, y));
+        }
+
+        private void saveDockPrefs() {
+            try {
+                mPrefs.edit()
+                        .putBoolean(KEY_DOCKED_LEFT, mDockedLeft)
+                        .putFloat(KEY_EDGE_Y_FRAC, mEdgeYFrac)
+                        .apply();
+            } catch (Throwable ignored) {}
+        }
+
+        private void syncEdgeBoundsForCurrentScreen() {
+            DisplayMetrics dm = mCtx.getResources().getDisplayMetrics();
+            int scrW = Math.max(320, dm.widthPixels);
+            int scrH = Math.max(320, dm.heightPixels);
+            int tabW = dp(mCtx, 28);
+            int tabH = mLastPlaying ? dp(mCtx, 74) : dp(mCtx, 58);
+            int newX = mDockedLeft ? 0 : Math.max(0, scrW - tabW);
+            int newY = clampEdgeY(Math.round(scrH * mEdgeYFrac), scrH, tabH);
+            boolean changed = (mEdgeLp.width != tabW || mEdgeLp.height != tabH
+                    || (!mIsDraggingEdge && (mEdgeLp.x != newX || mEdgeLp.y != newY)));
+            mEdgeLp.width = tabW;
+            mEdgeLp.height = tabH;
+            if (!mIsDraggingEdge) {
+                mEdgeLp.x = newX;
+                mEdgeLp.y = newY;
+            }
+            if (changed && mEdgeAttached && mWm != null && !mIsDraggingEdge) {
+                try { mWm.updateViewLayout(mEdgeTab, mEdgeLp); } catch (Throwable ignored) {}
+            }
+        }
+
+        private void animateEdgeSnapTo(final int targetX) {
+            if (mEdgeSnapAnim != null) mEdgeSnapAnim.cancel();
+            final int startX = mEdgeLp.x;
+            mEdgeSnapAnim = ValueAnimator.ofInt(startX, targetX);
+            mEdgeSnapAnim.setDuration(210L);
+            mEdgeSnapAnim.setInterpolator(new DecelerateInterpolator(2.2f));
+            mEdgeSnapAnim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                @Override
+                public void onAnimationUpdate(ValueAnimator animation) {
+                    if (!mEdgeAttached || mWm == null) return;
+                    mEdgeLp.x = (Integer) animation.getAnimatedValue();
+                    try { mWm.updateViewLayout(mEdgeTab, mEdgeLp); } catch (Throwable ignored) {}
+                }
+            });
+            mEdgeSnapAnim.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    mIsDraggingEdge = false;
+                    mEdgeLp.x = targetX;
+                    styleEdgeTab(false);
+                    if (mEdgeAttached && mWm != null) {
+                        try { mWm.updateViewLayout(mEdgeTab, mEdgeLp); } catch (Throwable ignored) {}
+                    }
+                }
+            });
+            mEdgeSnapAnim.start();
         }
 
         void start() {
@@ -3044,6 +3245,9 @@ public final class KbdOsdEntry {
                                 tier = tel.optBoolean("requestBtLowLatency", false) ? "ull" : "hq";
                             }
                             sBtBridge.syncDesiredLowLatency(tier);
+                            int musicSr = tel.optInt("desiredBtMusicSr", 0);
+                            int musicBits = tel.optInt("desiredBtMusicBits", 24);
+                            sBtBridge.syncDesiredMusicSampleRate(musicSr, musicBits);
                         }
                     }
                     sMain.post(new Runnable() {
@@ -3059,19 +3263,25 @@ public final class KbdOsdEntry {
         private void applyTelemetry(JSONObject json) {
             boolean interactive = (mPm == null) || mPm.isInteractive();
             boolean locked = (mKm != null) && mKm.isKeyguardLocked();
-            if (!interactive || locked || json == null || !json.optBoolean("ok", false)) {
+            if (!interactive || locked) {
                 detachEdge();
                 return;
             }
+            if (json == null || !json.optBoolean("ok", false)) {
+                mFailStreak++;
+                if (mFailStreak >= 6 && !mIsDraggingEdge) detachEdge();
+                return;
+            }
+            mFailStreak = 0;
             JSONObject tel = json.optJSONObject("telemetry");
             if (tel == null) {
-                detachEdge();
                 return;
             }
             mSidebarEnabled = tel.optBoolean("sidebarEnabled", true);
             mLastPlaying = tel.optBoolean("isPlaying", false);
             mLastBpOn = tel.optBoolean("bitPerfectActive", false);
             mLastGameLl = tel.optBoolean("gameModeEngaged", false);
+            mLastSrHz = tel.optInt("sampleRateHz", 0);
 
             if (!mSidebarEnabled) {
                 detachEdge();
@@ -3082,13 +3292,15 @@ public final class KbdOsdEntry {
             if (mPanelOpen) {
                 detachEdge();
                 rebuildSidebarContent(json);
-            } else {
-                styleEdgeTab();
+                positionPanelAnchoredToEdge();
+            } else if (!mIsDraggingEdge) {
+                syncEdgeBoundsForCurrentScreen();
+                styleEdgeTab(false);
                 attachEdge();
             }
         }
 
-        private void styleEdgeTab() {
+        private void styleEdgeTab(boolean floating) {
             Resources res = mCtx.getResources();
             boolean dark = (res.getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                     == Configuration.UI_MODE_NIGHT_YES;
@@ -3096,25 +3308,83 @@ public final class KbdOsdEntry {
                     dark ? 0xFFA8C7FA : 0xFF1B6EF3);
 
             GradientDrawable bg = new GradientDrawable();
-            bg.setColor(dark ? 0xCC181B22 : 0xDDF4F7FC);
-            float r = dp(mCtx, 15);
-            bg.setCornerRadii(new float[]{r, r, 0f, 0f, 0f, 0f, r, r});
-            bg.setStroke(dp(mCtx, 1f), mLastBpOn ? 0xCC34D399 : (mLastGameLl ? 0xCC38BDF8 : withAlpha(acc, 110)));
+            bg.setColor(dark ? 0xDD151922 : 0xEBEEF4FC);
+            float r = dp(mCtx, 14);
+            if (floating) {
+                bg.setCornerRadius(r);
+            } else if (mDockedLeft) {
+                bg.setCornerRadii(new float[]{0f, 0f, r, r, r, r, 0f, 0f});
+            } else {
+                bg.setCornerRadii(new float[]{r, r, 0f, 0f, 0f, 0f, r, r});
+            }
+            int strokeCol = mLastBpOn ? 0xDD34D399
+                    : (mLastGameLl ? 0xDD38BDF8
+                    : (mLastPlaying ? withAlpha(acc, 165) : withAlpha(acc, 90)));
+            bg.setStroke(dp(mCtx, 1.15f), strokeCol);
             mEdgeTab.setBackground(bg);
 
-            int dotCol = mLastBpOn ? 0xFF34D399 : (mLastGameLl ? 0xFF38BDF8 : (mLastPlaying ? acc : 0xFF8A93A2));
+            int padEdge = dp(mCtx, 4);
+            int padIn = dp(mCtx, 6);
+            mEdgeTab.setPadding(mDockedLeft ? padEdge : padIn, dp(mCtx, 8),
+                    mDockedLeft ? padIn : padEdge, dp(mCtx, 8));
+
+            int dotCol = mLastBpOn ? 0xFF34D399
+                    : (mLastGameLl ? 0xFF38BDF8
+                    : (mLastPlaying ? acc : 0xFF8A93A2));
             GradientDrawable dBg = new GradientDrawable();
             dBg.setShape(GradientDrawable.OVAL);
             dBg.setColor(dotCol);
             mEdgeDot.setBackground(dBg);
 
-            mEdgeArrow.setTextColor(dark ? Color.WHITE : 0xFF1A1D23);
+            if (mLastPlaying && mLastSrHz > 0) {
+                String shortSr = (mLastSrHz == 44100) ? "44.1"
+                        : (mLastSrHz == 88200 ? "88.2"
+                        : (mLastSrHz == 176400 ? "176" : String.valueOf(mLastSrHz / 1000)));
+                mEdgeRate.setText(shortSr);
+                mEdgeRate.setTextColor(mLastBpOn ? 0xFF34D399 : (mLastGameLl ? 0xFF38BDF8 : (dark ? Color.WHITE : 0xFF1A1D23)));
+                mEdgeRate.setVisibility(View.VISIBLE);
+            } else {
+                mEdgeRate.setVisibility(View.GONE);
+            }
+
+            mEdgeArrow.setText(mDockedLeft ? "▸" : "◂");
+            mEdgeArrow.setTextColor(dark ? 0xDDE2E8F0 : 0xDD1A1D23);
+        }
+
+        private void positionPanelAnchoredToEdge() {
+            DisplayMetrics dm = mCtx.getResources().getDisplayMetrics();
+            int scrW = Math.max(320, dm.widthPixels);
+            int scrH = Math.max(320, dm.heightPixels);
+            int panelW = Math.min(dp(mCtx, 316), scrW - dp(mCtx, 24));
+            int maxH = Math.max(dp(mCtx, 260), scrH - dp(mCtx, 92));
+
+            mPanelRoot.measure(
+                    View.MeasureSpec.makeMeasureSpec(panelW, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST));
+            int measuredH = Math.min(maxH, Math.max(dp(mCtx, 200), mPanelRoot.getMeasuredHeight()));
+
+            int edgeH = mEdgeLp.height > 0 ? mEdgeLp.height : dp(mCtx, 64);
+            int edgeCenterY = mEdgeLp.y + (edgeH / 2);
+            int desiredY = edgeCenterY - (measuredH / 2);
+            int minY = dp(mCtx, 40);
+            int maxY = Math.max(minY, scrH - measuredH - dp(mCtx, 40));
+
+            mPanelLp.width = panelW;
+            mPanelLp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+            mPanelLp.gravity = Gravity.TOP | (mDockedLeft ? Gravity.START : Gravity.END);
+            mPanelLp.x = dp(mCtx, 10);
+            mPanelLp.y = Math.max(minY, Math.min(maxY, desiredY));
+
+            if (mPanelAttached && mWm != null) {
+                try { mWm.updateViewLayout(mPanelRoot, mPanelLp); } catch (Throwable ignored) {}
+            }
         }
 
         void openSidebar() {
             mPanelOpen = true;
             detachEdge();
             rebuildSidebarContent(sLastMixerJson);
+            positionPanelAnchoredToEdge();
             if (!mPanelAttached && mWm != null) {
                 try {
                     mWm.addView(mPanelRoot, mPanelLp);
@@ -3124,13 +3394,19 @@ public final class KbdOsdEntry {
                     return;
                 }
             }
+            float startTx = mDockedLeft ? -dp(mCtx, 34) : dp(mCtx, 34);
             mPanelRoot.animate().cancel();
+            mPanelRoot.setPivotX(mDockedLeft ? 0f : mPanelLp.width);
             mPanelRoot.setAlpha(0f);
-            mPanelRoot.setTranslationX(dp(mCtx, 42));
+            mPanelRoot.setScaleX(0.95f);
+            mPanelRoot.setScaleY(0.96f);
+            mPanelRoot.setTranslationX(startTx);
             mPanelRoot.animate()
                     .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
                     .translationX(0f)
-                    .setDuration(240)
+                    .setDuration(230)
                     .setInterpolator(new PathInterpolator(0.2f, 0f, 0f, 1f))
                     .setListener(null)
                     .start();
@@ -3140,25 +3416,48 @@ public final class KbdOsdEntry {
         void closeSidebar() {
             mPanelOpen = false;
             if (!mPanelAttached) {
-                if (mSidebarEnabled) { styleEdgeTab(); attachEdge(); }
+                if (mSidebarEnabled) {
+                    syncEdgeBoundsForCurrentScreen();
+                    styleEdgeTab(false);
+                    attachEdge();
+                }
                 return;
             }
+            float endTx = mDockedLeft ? -dp(mCtx, 32) : dp(mCtx, 32);
             mPanelRoot.animate().cancel();
             mPanelRoot.animate()
                     .alpha(0f)
-                    .translationX(dp(mCtx, 36))
-                    .setDuration(190)
+                    .scaleX(0.95f)
+                    .scaleY(0.96f)
+                    .translationX(endTx)
+                    .setDuration(180)
                     .setInterpolator(new PathInterpolator(0.3f, 0f, 0.8f, 0.15f))
                     .setListener(new AnimatorListenerAdapter() {
                         @Override
                         public void onAnimationEnd(Animator animation) {
                             if (!mPanelOpen) {
                                 detachPanel();
-                                if (mSidebarEnabled) { styleEdgeTab(); attachEdge(); }
+                                if (mSidebarEnabled) {
+                                    syncEdgeBoundsForCurrentScreen();
+                                    styleEdgeTab(false);
+                                    attachEdge();
+                                }
                             }
                         }
                     })
                     .start();
+        }
+
+        private void flipDockSide() {
+            mDockedLeft = !mDockedLeft;
+            saveDockPrefs();
+            syncEdgeBoundsForCurrentScreen();
+            if (mPanelOpen) {
+                rebuildSidebarContent(sLastMixerJson);
+                positionPanelAnchoredToEdge();
+            } else {
+                styleEdgeTab(false);
+            }
         }
 
         private void rebuildSidebarContent(JSONObject json) {
@@ -3172,38 +3471,85 @@ public final class KbdOsdEntry {
             int accent600 = sysColor(res, "system_accent1_600", 0xFF1B6EF3);
             int accent900 = sysColor(res, "system_accent1_900", 0xFF062E6F);
             int neutral50 = sysColor(res, "system_neutral1_50", 0xFFF8F9FA);
-            int neutral800 = sysColor(res, "system_neutral1_800", 0xFF23262E);
-            int neutral900 = sysColor(res, "system_neutral1_900", 0xFF15181E);
-            int n2_200 = sysColor(res, "system_neutral2_200", 0xFFC0C6D0);
+            int neutral800 = sysColor(res, "system_neutral1_800", 0xFF1E222B);
+            int neutral900 = sysColor(res, "system_neutral1_900", 0xFF11141B);
+            int n2_200 = sysColor(res, "system_neutral2_200", 0xFFB8C0CE);
             int n2_600 = sysColor(res, "system_neutral2_600", 0xFF5A6370);
 
-            int cSurf = dark ? withAlpha(neutral900, 246) : withAlpha(neutral50, 248);
-            int cCard = dark ? withAlpha(neutral800, 232) : 0xFFEFF3FA;
+            int cSurf = dark ? withAlpha(neutral900, 246) : withAlpha(neutral50, 250);
+            int cCard = dark ? withAlpha(neutral800, 236) : 0xFFEFF4FB;
+            int cCardSub = dark ? 0xFF252A36 : 0xFFE4ECF7;
             int cAcc = dark ? accent200 : accent600;
             int cOnAcc = dark ? accent900 : Color.WHITE;
             int cTxt = dark ? neutral50 : neutral900;
             int cSub = dark ? n2_200 : n2_600;
+            int cEmerald = dark ? 0xFF34D399 : 0xFF0F8A5F;
+            int cEmeraldBg = dark ? 0xFF113528 : 0xFFD5F5E8;
+            int cSky = dark ? 0xFF38BDF8 : 0xFF0284C7;
+            int cSkyBg = dark ? 0xFF0F2D40 : 0xFFD9F0FF;
+
+            JSONObject tel = json != null ? json.optJSONObject("telemetry") : null;
+            boolean isPlaying = tel != null && tel.optBoolean("isPlaying", false);
+            int sr = tel != null ? tel.optInt("sampleRateHz", 48000) : 48000;
+            int trackSr = tel != null ? tel.optInt("trackSampleRateHz", 0) : 0;
+            int trackBits = tel != null ? tel.optInt("trackBitDepth", 16) : 16;
+            String srcLabel = tel != null ? tel.optString("sourceAppLabel", "") : "";
+            int bits = tel != null ? tel.optInt("bitDepth", 24) : 24;
+            String codec = tel != null ? tel.optString("codecName", "PCM") : "PCM";
+            String devName = tel != null ? tel.optString("activeDeviceName", "Built-in Speaker") : "Built-in Speaker";
+            String pipe = tel != null ? tel.optString("pipelineMode", "Idle") : "Idle";
+            final boolean autoBp = tel == null || tel.optBoolean("autoBitPerfect", true);
+            boolean bpAct = tel != null && tel.optBoolean("bitPerfectActive", false);
+            String bpStat = tel != null ? tel.optString("bitPerfectStatus", bpAct ? "ON" : "OFF") : "OFF";
+            String bpReason = tel != null ? tel.optString("bitPerfectReason", "Connecting...") : "Connecting...";
+            int latMs = tel != null ? tel.optInt("latencyMs", 0) : 0;
+            final String llMode = tel != null ? tel.optString("lowLatencyMode", "auto_game") : "auto_game";
+            boolean gameLl = tel != null && tel.optBoolean("gameModeEngaged", false);
+            String activeGame = tel != null ? tel.optString("activeGamePkg", "") : "";
+            final boolean mafOn = json != null && json.optBoolean("multiAudioFocus", false);
 
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(cSurf);
             bg.setCornerRadius(dp(mCtx, 24));
-            bg.setStroke(dp(mCtx, 1.25f), withAlpha(cAcc, 100));
+            bg.setStroke(dp(mCtx, 1.2f), bpAct ? withAlpha(cEmerald, 140) : (gameLl ? withAlpha(cSky, 140) : withAlpha(cAcc, 95)));
             mPanelRoot.setBackground(bg);
             mPanelRoot.setPadding(dp(mCtx, 14), dp(mCtx, 12), dp(mCtx, 14), dp(mCtx, 14));
 
-            // Header: Title + Hide Handle + Collapse ▸
+            // Header: Status dot + Title + Flip Side (⇄) + Hide + Directional Collapse
             LinearLayout hdr = new LinearLayout(mCtx);
             hdr.setOrientation(LinearLayout.HORIZONTAL);
             hdr.setGravity(Gravity.CENTER_VERTICAL);
 
+            View hdrDot = new View(mCtx);
+            GradientDrawable hdBg = new GradientDrawable();
+            hdBg.setShape(GradientDrawable.OVAL);
+            hdBg.setColor(bpAct ? cEmerald : (gameLl ? cSky : (isPlaying ? cAcc : cSub)));
+            hdrDot.setBackground(hdBg);
+            LinearLayout.LayoutParams hdLp = new LinearLayout.LayoutParams(dp(mCtx, 8), dp(mCtx, 8));
+            hdLp.rightMargin = dp(mCtx, 7);
+            hdr.addView(hdrDot, hdLp);
+
             TextView tvTitle = new TextView(mCtx);
-            tvTitle.setText("Audio Sidebar");
+            tvTitle.setText("Audio Router");
             tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
             tvTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
             tvTitle.setTextColor(cTxt);
             hdr.addView(tvTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            TextView btnHide = makeSmallPill("Hide Tab", cCard, cSub);
+            TextView btnFlip = makeSmallPill(mDockedLeft ? "Right ▸" : "◂ Left", cCard, cSub);
+            btnFlip.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    flipDockSide();
+                }
+            });
+            hdr.addView(btnFlip);
+
+            TextView btnHide = makeSmallPill("Hide", cCard, cSub);
+            LinearLayout.LayoutParams hideLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            hideLp.leftMargin = dp(mCtx, 5);
+            btnHide.setLayoutParams(hideLp);
             btnHide.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
@@ -3222,10 +3568,10 @@ public final class KbdOsdEntry {
             });
             hdr.addView(btnHide);
 
-            TextView btnCollapse = makeSmallPill("▸", cAcc, cOnAcc);
+            TextView btnCollapse = makeSmallPill(mDockedLeft ? "◂" : "▸", cAcc, cOnAcc);
             LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            colLp.leftMargin = dp(mCtx, 6);
+            colLp.leftMargin = dp(mCtx, 5);
             btnCollapse.setLayoutParams(colLp);
             btnCollapse.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
@@ -3236,81 +3582,118 @@ public final class KbdOsdEntry {
             hdr.addView(btnCollapse);
             mPanelRoot.addView(hdr);
 
-            JSONObject tel = json != null ? json.optJSONObject("telemetry") : null;
-            boolean isPlaying = tel != null && tel.optBoolean("isPlaying", false);
-            int sr = tel != null ? tel.optInt("sampleRateHz", 48000) : 48000;
-            int bits = tel != null ? tel.optInt("bitDepth", 24) : 24;
-            String codec = tel != null ? tel.optString("codecName", "PCM") : "PCM";
-            String devName = tel != null ? tel.optString("activeDeviceName", "Built-in Speaker") : "Built-in Speaker";
-            String pipe = tel != null ? tel.optString("pipelineMode", "Idle") : "Idle";
-            boolean bpAct = tel != null && tel.optBoolean("bitPerfectActive", false);
-            String bpStat = tel != null ? tel.optString("bitPerfectStatus", bpAct ? "ON" : "OFF") : "OFF";
-            String bpReason = tel != null ? tel.optString("bitPerfectReason", "Standard Mixer") : "Connecting...";
-            int latMs = tel != null ? tel.optInt("latencyMs", 0) : 0;
-            final String llMode = tel != null ? tel.optString("lowLatencyMode", "auto_game") : "auto_game";
-            boolean gameLl = tel != null && tel.optBoolean("gameModeEngaged", false);
-            String activeGame = tel != null ? tel.optString("activeGamePkg", "") : "";
-            final boolean mafOn = json != null && json.optBoolean("multiAudioFocus", false);
+            String srStr = formatKhzLabel(sr);
 
-            String srStr = (sr % 1000 == 0) ? (sr / 1000) + " kHz"
-                    : String.format(java.util.Locale.US, "%.1f kHz", sr / 1000.0);
-
-            // Card 1: Active Device, Codec, Sample Rate & Bit-Perfect ON/OFF
+            // Card 1: Hero Signal Chain (Active Device + Adaptive Bit-Perfect Rate Chain)
             LinearLayout infoCard = makeSidebarCard(cCard);
             LinearLayout topLine = new LinearLayout(mCtx);
             topLine.setOrientation(LinearLayout.HORIZONTAL);
             topLine.setGravity(Gravity.CENTER_VERTICAL);
 
             TextView tvDev = new TextView(mCtx);
-            tvDev.setText((isPlaying ? "● " : "○ ") + devName);
+            tvDev.setText(devName);
             tvDev.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
             tvDev.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
             tvDev.setTextColor(cTxt);
             tvDev.setSingleLine(true);
+            tvDev.setEllipsize(TextUtils.TruncateAt.END);
             topLine.addView(tvDev, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            TextView bpBadge = makeSmallPill("BP: " + bpStat,
-                    bpAct ? 0xFF14532D : (dark ? 0xFF2D323C : 0xFFE2E8F0),
-                    bpAct ? 0xFF4ADE80 : cSub);
+            TextView bpBadge = makeSmallPill(
+                    gameLl ? "GAME ULL" : ("BP: " + bpStat),
+                    bpAct ? cEmeraldBg : (gameLl ? cSkyBg : cCardSub),
+                    bpAct ? cEmerald : (gameLl ? cSky : cSub));
             topLine.addView(bpBadge);
             infoCard.addView(topLine);
 
             TextView tvFormat = new TextView(mCtx);
-            tvFormat.setText(srStr + " • " + bits + "-bit • " + codec);
-            tvFormat.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            tvFormat.setText(srStr + "  •  " + bits + "-bit  •  " + codec);
+            tvFormat.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
             tvFormat.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-            tvFormat.setTextColor(cAcc);
-            tvFormat.setPadding(0, dp(mCtx, 5), 0, dp(mCtx, 2));
+            tvFormat.setTextColor(bpAct ? cEmerald : (gameLl ? cSky : cAcc));
+            tvFormat.setPadding(0, dp(mCtx, 5), 0, dp(mCtx, 3));
             infoCard.addView(tvFormat);
+
+            // Adaptive Source -> Output Chain pill when playing!
+            if (isPlaying && trackSr > 0) {
+                boolean rateMatched = (trackSr == sr);
+                TextView tvChain = new TextView(mCtx);
+                String srcName = srcLabel.isEmpty() ? "Source" : srcLabel;
+                tvChain.setText("♫ " + srcName + " (" + formatKhzLabel(trackSr) + "/" + trackBits + "b)  →  "
+                        + srStr + "/" + bits + "b" + (rateMatched ? "  1:1 ✓" : ""));
+                tvChain.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+                tvChain.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                tvChain.setTextColor(rateMatched ? cEmerald : cSub);
+                tvChain.setSingleLine(true);
+                tvChain.setEllipsize(TextUtils.TruncateAt.END);
+                tvChain.setPadding(dp(mCtx, 8), dp(mCtx, 4), dp(mCtx, 8), dp(mCtx, 4));
+                GradientDrawable chBg = new GradientDrawable();
+                chBg.setColor(rateMatched ? cEmeraldBg : cCardSub);
+                chBg.setCornerRadius(dp(mCtx, 9));
+                tvChain.setBackground(chBg);
+                LinearLayout.LayoutParams chLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                chLp.bottomMargin = dp(mCtx, 4);
+                infoCard.addView(tvChain, chLp);
+            }
 
             TextView tvPipe = new TextView(mCtx);
             String latText = latMs > 0 ? (" • ~" + latMs + " ms") : "";
-            tvPipe.setText("Pipeline: " + pipe + latText + "\n" + bpReason);
-            tvPipe.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            tvPipe.setText(pipe + latText + "\n" + bpReason);
+            tvPipe.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f);
             tvPipe.setTextColor(cSub);
             infoCard.addView(tvPipe);
             mPanelRoot.addView(infoCard);
 
-            // Card 2: Low-Latency BT Game Sync & Multi-Audio Quick Controls
+            // Card 2: Quick Adaptive Controls (Auto Bit-Perfect + Game ULL + Multi-Audio)
             LinearLayout ctrlCard = makeSidebarCard(cCard);
-            TextView tvLlHdr = new TextView(mCtx);
-            String llLabel = "always".equals(llMode) ? "Always Low-Latency (48k/24b LL)"
-                    : ("auto_game".equals(llMode) ? "Auto Game Sync" : "Off (Stock Buffer)");
-            tvLlHdr.setText("BT Game Sync: " + (gameLl ? "ACTIVE" : llLabel)
-                    + (gameLl && !activeGame.isEmpty() ? (" (" + shortPkgName(activeGame) + ")") : ""));
-            tvLlHdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            tvLlHdr.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-            tvLlHdr.setTextColor(gameLl ? 0xFF38BDF8 : cTxt);
-            ctrlCard.addView(tvLlHdr);
+            TextView tvCtrlHdr = new TextView(mCtx);
+            String gameSub = gameLl && !activeGame.isEmpty() ? (" • Game: " + shortPkgName(activeGame)) : "";
+            tvCtrlHdr.setText("Quick Engine Controls" + gameSub);
+            tvCtrlHdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            tvCtrlHdr.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            tvCtrlHdr.setTextColor(gameLl ? cSky : cSub);
+            ctrlCard.addView(tvCtrlHdr);
 
-            LinearLayout chips = new LinearLayout(mCtx);
-            chips.setOrientation(LinearLayout.HORIZONTAL);
-            chips.setPadding(0, dp(mCtx, 7), 0, 0);
+            LinearLayout chips1 = new LinearLayout(mCtx);
+            chips1.setOrientation(LinearLayout.HORIZONTAL);
+            chips1.setPadding(0, dp(mCtx, 7), 0, 0);
+
+            TextView btnAutoBp = makeSmallPill(
+                    autoBp ? "Auto Bit-Perfect: ON" : "Auto Bit-Perfect: OFF",
+                    autoBp ? cEmeraldBg : cCardSub,
+                    autoBp ? cEmerald : cSub);
+            btnAutoBp.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            btnAutoBp.setGravity(Gravity.CENTER);
+            btnAutoBp.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    sMixerIo.execute(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                JSONObject req = new JSONObject();
+                                req.put("enabled", !autoBp);
+                                routerHttpRequest("POST", "/set_auto_bit_perfect", req.toString());
+                                pollOnceNow();
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+                }
+            });
+            chips1.addView(btnAutoBp);
+            ctrlCard.addView(chips1);
+
+            LinearLayout chips2 = new LinearLayout(mCtx);
+            chips2.setOrientation(LinearLayout.HORIZONTAL);
+            chips2.setPadding(0, dp(mCtx, 6), 0, 0);
 
             boolean forceLl = "always".equals(llMode) || "always_ull".equals(llMode);
-            TextView btnLl = makeSmallPill(forceLl ? "Game ULL: FORCED" : (gameLl ? "Game ULL: AUTO ON" : "Boost BT ULL"),
-                    (forceLl || gameLl) ? 0xFF0EA5E9 : (dark ? 0xFF2D323C : 0xFFE2E8F0),
-                    (forceLl || gameLl) ? Color.WHITE : cTxt);
+            TextView btnLl = makeSmallPill(
+                    forceLl ? "Game ULL: FORCED" : (gameLl ? "Game ULL: AUTO" : "Game ULL: Boost"),
+                    (forceLl || gameLl) ? cSkyBg : cCardSub,
+                    (forceLl || gameLl) ? cSky : cTxt);
+            btnLl.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            btnLl.setGravity(Gravity.CENTER);
             btnLl.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
@@ -3331,15 +3714,16 @@ public final class KbdOsdEntry {
                     });
                 }
             });
-            chips.addView(btnLl);
+            chips2.addView(btnLl);
 
-            TextView btnMaf = makeSmallPill(mafOn ? "Multi-Audio: ON" : "Multi-Audio: OFF",
-                    mafOn ? cAcc : (dark ? 0xFF2D323C : 0xFFE2E8F0),
+            TextView btnMaf = makeSmallPill(
+                    mafOn ? "Multi-Audio: ON" : "Multi-Audio: OFF",
+                    mafOn ? cAcc : cCardSub,
                     mafOn ? cOnAcc : cSub);
-            LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             mLp.leftMargin = dp(mCtx, 6);
             btnMaf.setLayoutParams(mLp);
+            btnMaf.setGravity(Gravity.CENTER);
             btnMaf.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
@@ -3355,17 +3739,17 @@ public final class KbdOsdEntry {
                     });
                 }
             });
-            chips.addView(btnMaf);
-            ctrlCard.addView(chips);
+            chips2.addView(btnMaf);
+            ctrlCard.addView(chips2);
             mPanelRoot.addView(ctrlCard);
 
-            // Card 3: Active Playing Apps + Open Audio Router button
+            // Card 3: Active Playing Apps (with live per-app sample rate / bit depth!)
             JSONArray apps = json != null ? json.optJSONArray("apps") : null;
             if (apps != null && apps.length() > 0) {
                 LinearLayout appCard = makeSidebarCard(cCard);
                 TextView ah = new TextView(mCtx);
                 ah.setText("Now Playing (" + apps.length() + ")");
-                ah.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                ah.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
                 ah.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
                 ah.setTextColor(cSub);
                 appCard.addView(ah);
@@ -3374,12 +3758,16 @@ public final class KbdOsdEntry {
                     if (a == null) continue;
                     TextView row = new TextView(mCtx);
                     String rDev = a.optString("routedDeviceName", "");
+                    int aSr = a.optInt("sampleRate", 0);
+                    int aBits = a.optInt("bitDepth", 16);
+                    String fmtPart = aSr > 0 ? (" [" + formatKhzLabel(aSr) + "/" + aBits + "b]") : "";
                     row.setText("• " + a.optString("label", a.optString("pkg", ""))
-                            + " (" + a.optInt("volumePct", 100) + "%)"
+                            + fmtPart + " • " + a.optInt("volumePct", 100) + "%"
                             + (rDev.isEmpty() ? "" : " → " + rDev));
-                    row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                    row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
                     row.setTextColor(cTxt);
                     row.setSingleLine(true);
+                    row.setEllipsize(TextUtils.TruncateAt.END);
                     row.setPadding(0, dp(mCtx, 3), 0, 0);
                     appCard.addView(row);
                 }
@@ -3389,7 +3777,7 @@ public final class KbdOsdEntry {
             TextView btnOpen = makeSmallPill("Open Audio Router Control Center", cAcc, cOnAcc);
             LinearLayout.LayoutParams oLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            oLp.topMargin = dp(mCtx, 8);
+            oLp.topMargin = dp(mCtx, 9);
             btnOpen.setLayoutParams(oLp);
             btnOpen.setGravity(Gravity.CENTER);
             btnOpen.setPadding(dp(mCtx, 12), dp(mCtx, 9), dp(mCtx, 12), dp(mCtx, 9));
@@ -3406,6 +3794,12 @@ public final class KbdOsdEntry {
                 }
             });
             mPanelRoot.addView(btnOpen);
+        }
+
+        private static String formatKhzLabel(int sr) {
+            if (sr <= 0) return "? kHz";
+            return (sr % 1000 == 0) ? (sr / 1000) + " kHz"
+                    : String.format(java.util.Locale.US, "%.1f kHz", sr / 1000.0);
         }
 
         private LinearLayout makeSidebarCard(int bgCol) {
@@ -3473,7 +3867,10 @@ public final class KbdOsdEntry {
     // =========================================================================
 
     private static final class BtLowLatencyBridge {
+        private static final int CODEC_APTX = 2;
+        private static final int CODEC_APTX_HD = 3;
         private static final int CODEC_LDAC = 4;
+        private static final int CODEC_LHDCV5 = 7;
         private static final int CODEC_APTX_ADAPTIVE = 8;
         // Verified from a2dp_constants.h: VendorCodecId(0x00D7, 0x00AD) = 0x00ad00d7ffL
         private static final long CODEC_ID_APTX_ADAPTIVE = 0x00ad00d7ffL;
@@ -3486,6 +3883,8 @@ public final class KbdOsdEntry {
         private volatile String mLastAppliedTier = null; // "hq", "ll", "ull"
         private volatile boolean mSavedWasLossless = true;
         private volatile int mSavedLdacSrMask = 0;
+        private volatile int mLastAppliedMusicSr = 0;
+        private volatile long mLastMusicSwitchMs = 0L;
 
         BtLowLatencyBridge(Context ctx) {
             mCtx = ctx;
@@ -3521,7 +3920,151 @@ public final class KbdOsdEntry {
             String norm = ("ull".equals(tier) || "ll".equals(tier)) ? tier : "hq";
             if (norm.equals(mLastAppliedTier)) return;
             mLastAppliedTier = norm;
+            if (!"hq".equals(norm)) {
+                mLastAppliedMusicSr = 0;
+            }
             applyOnWorker(norm);
+        }
+
+        void syncDesiredMusicSampleRate(final int srHz, final int bits) {
+            if ("ull".equals(mLastAppliedTier) || "ll".equals(mLastAppliedTier)) return;
+            if (srHz <= 0) {
+                mLastAppliedMusicSr = 0;
+                return;
+            }
+            long now = SystemClock.uptimeMillis();
+            if (srHz == mLastAppliedMusicSr && (now - mLastMusicSwitchMs) < 5000L) return;
+            if ((now - mLastMusicSwitchMs) < 900L) return;
+            mLastAppliedMusicSr = srHz;
+            mLastMusicSwitchMs = now;
+            applyMusicSampleRateOnWorker(srHz, bits);
+        }
+
+        private void applyMusicSampleRateOnWorker(final int targetSrHz, final int targetBits) {
+            sMixerIo.execute(new Runnable() {
+                @Override
+                public void run() {
+                    BluetoothProfile a2dp = mA2dpProxy;
+                    if (a2dp == null) return;
+                    if ("ull".equals(mLastAppliedTier) || "ll".equals(mLastAppliedTier)) return;
+                    try {
+                        List<BluetoothDevice> devs = a2dp.getConnectedDevices();
+                        if (devs == null || devs.isEmpty()) return;
+                        int wantSrMask = srHzToA2dpMask(targetSrHz);
+                        if (wantSrMask == 0) return;
+
+                        for (BluetoothDevice dev : devs) {
+                            Object st = a2dp.getClass().getMethod("getCodecStatus", BluetoothDevice.class).invoke(a2dp, dev);
+                            Object cfg = st != null ? st.getClass().getMethod("getCodecConfig").invoke(st) : null;
+                            if (cfg == null) continue;
+                            int ct = (Integer) cfg.getClass().getMethod("getCodecType").invoke(cfg);
+                            int curSrMask = (Integer) cfg.getClass().getMethod("getSampleRate").invoke(cfg);
+                            long curSpec3 = (Long) cfg.getClass().getMethod("getCodecSpecific3").invoke(cfg);
+
+                            // Check selectable capability mask so we only pick rates supported by connected earbuds!
+                            int selectableSrMask = findSelectableSrMask(st, ct);
+                            int resolvedSrMask = wantSrMask;
+                            if (selectableSrMask > 0 && (selectableSrMask & resolvedSrMask) == 0) {
+                                // Fallback gracefully to closest supported rate in same family
+                                if (targetSrHz == 88200 && (selectableSrMask & 8) != 0) resolvedSrMask = 8;
+                                else if (targetSrHz == 96000 && (selectableSrMask & 2) != 0) resolvedSrMask = 2;
+                                else if (targetSrHz == 192000 && (selectableSrMask & 8) != 0) resolvedSrMask = 8;
+                                else if ((selectableSrMask & 2) != 0) resolvedSrMask = 2;
+                                else if ((selectableSrMask & 1) != 0) resolvedSrMask = 1;
+                                else continue;
+                            }
+
+                            // Already matching? Skip!
+                            if (curSrMask == resolvedSrMask) {
+                                if (ct != CODEC_APTX_ADAPTIVE || resolvedSrMask != 1 || (curSpec3 & 0x3000L) == 0x2000L) {
+                                    continue;
+                                }
+                            }
+
+                            Class<?> typeClass = Class.forName("android.bluetooth.BluetoothCodecType");
+                            Class<?> cfgClass = Class.forName("android.bluetooth.BluetoothCodecConfig");
+                            Object typeObj = resolveExistingCodecTypeObj(st, cfg, ct);
+                            if (typeObj == null) continue;
+
+                            Constructor<?> cfgCtor = cfgClass.getDeclaredConstructor(
+                                    typeClass, int.class, int.class, int.class, int.class,
+                                    long.class, long.class, long.class, long.class);
+                            cfgCtor.setAccessible(true);
+
+                            int bpsMask = (ct == CODEC_APTX) ? 1 : (targetBits >= 24 ? 2 : 2);
+                            long spec1 = 0L;
+                            long spec3 = 0L;
+                            if (ct == CODEC_APTX_ADAPTIVE) {
+                                spec1 = APTX_MODE_HIGH_QUALITY;
+                                spec3 = (resolvedSrMask == 1) ? 0x2000L : 0L; // R2.2 Lossless for 44.1kHz!
+                                bpsMask = 2;
+                            } else if (ct == CODEC_LDAC) {
+                                spec1 = 1003L; // ABR / best quality
+                                bpsMask = 2;
+                            } else if (ct == CODEC_LHDCV5 || ct == CODEC_APTX_HD) {
+                                bpsMask = 2;
+                            }
+
+                            Object newCfg = cfgCtor.newInstance(typeObj, 1_000_000, resolvedSrMask, bpsMask, 2,
+                                    spec1, 0L, spec3, 0L);
+                            a2dp.getClass().getMethod("setCodecConfigPreference", BluetoothDevice.class, cfgClass)
+                                    .invoke(a2dp, dev, newCfg);
+                            Log.i(TAG, "BtLowLatencyBridge Adaptive Music Rate -> ct=" + ct
+                                    + " srMask=0x" + Integer.toHexString(resolvedSrMask)
+                                    + " (target=" + targetSrHz + "Hz)");
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "applyMusicSampleRateOnWorker warning", t);
+                    }
+                }
+            });
+        }
+
+        private static int srHzToA2dpMask(int srHz) {
+            switch (srHz) {
+                case 44100: return 1;
+                case 48000: return 2;
+                case 88200: return 4;
+                case 96000: return 8;
+                case 176400: return 16;
+                case 192000: return 32;
+                default: return 0;
+            }
+        }
+
+        private static int findSelectableSrMask(Object codecStatus, int codecType) {
+            try {
+                if (codecStatus == null) return 0;
+                Object capsObj = codecStatus.getClass().getMethod("getCodecsSelectableCapabilities").invoke(codecStatus);
+                if (capsObj instanceof List) {
+                    for (Object cap : (List<?>) capsObj) {
+                        int capCt = (Integer) cap.getClass().getMethod("getCodecType").invoke(cap);
+                        if (capCt == codecType) {
+                            return (Integer) cap.getClass().getMethod("getSampleRate").invoke(cap);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+            return 0;
+        }
+
+        private Object resolveExistingCodecTypeObj(Object codecStatus, Object curCfg, int ct) {
+            try {
+                Object ext = curCfg != null ? curCfg.getClass().getMethod("getExtendedCodecType").invoke(curCfg) : null;
+                if (ext != null) return ext;
+            } catch (Throwable ignored) {}
+            try {
+                if (ct == CODEC_APTX_ADAPTIVE) {
+                    return resolveCodecTypeObj(codecStatus, CODEC_APTX_ADAPTIVE, CODEC_ID_APTX_ADAPTIVE, "aptX Adaptive");
+                }
+                if (ct == CODEC_LDAC) {
+                    return resolveCodecTypeObj(codecStatus, CODEC_LDAC, 0x00aa012dffL, "LDAC");
+                }
+                Class<?> typeClass = Class.forName("android.bluetooth.BluetoothCodecType");
+                Method cf = typeClass.getDeclaredMethod("createFromType", int.class);
+                cf.setAccessible(true);
+                return cf.invoke(null, ct);
+            } catch (Throwable ignored) { return null; }
         }
 
         private void applyOnWorker(final String tier) {

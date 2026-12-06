@@ -1,5 +1,7 @@
-# Zero-quality-loss low-latency audio routing for PixelOS 17 muyu (SM8635)
+# Zero-quality-loss low-latency + True Bit-Perfect USB DAC audio routing for PixelOS 17 muyu (SM8635)
 # Keeps identical 48 kHz / 24-bit packed PCM quality while routing media & games
 # through FastMixer (4 ms HAL period / 20 ms normal) instead of 80-160 ms deep_buffer.
 audio.deep_buffer.media=false
 af.fast_track_multiplier=2
+# Unlock full Hi-Res USB-C DAC sample rates up to 384 kHz (stock vendor caps at 96 kHz)
+ro.vendor.audio.usb.max_sample_rate=384000

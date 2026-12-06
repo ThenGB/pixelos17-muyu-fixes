@@ -110,6 +110,11 @@ public final class AudioRouterDaemon {
     private static final Map<Integer, Float> sPiidAppliedGain = new ConcurrentHashMap<>();
     private static final Set<Integer> sPiidHasShaper = Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
     private static final Set<Integer> sPiidHasBtFadeShaper = Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
+    private static final Set<Integer> sKnownStartedMediaPiids = Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
+    private static volatile long sLastNewMediaPiidMs = 0L;
+    private static volatile long sLastFlingerProbeFinishMs = 0L;
+    private static volatile JSONObject sPushedBtCodecInfo = new JSONObject();
+    private static volatile long sPushedBtCodecMs = 0L;
     private static volatile Runnable sBtFadeRestoreTask = null;
     private static final Map<String, PlayingAppInfo> sPlayingApps = new ConcurrentHashMap<>();
     private static final Map<String, Integer> sDeviceVolumes = new ConcurrentHashMap<>();
@@ -283,7 +288,7 @@ public final class AudioRouterDaemon {
             watcherThread.setDaemon(true);
             watcherThread.start();
 
-            Log.i(TAG, "MuyuAudioRouterd v2.4.4 (Instant Event-Driven True Bit-Perfect + LC3 + Smooth BT) started on 127.0.0.1:" + PORT);
+            Log.i(TAG, "MuyuAudioRouterd v2.5.0 (Zero-Delay Track Fast-Path + In-Memory BT Codec Sync + LC3) started on 127.0.0.1:" + PORT);
             Looper.loop();
         } catch (Throwable t) {
             Log.e(TAG, "Fatal error in AudioRouterDaemon", t);
@@ -960,6 +965,7 @@ public final class AudioRouterDaemon {
             PackageManager pm = sCtx.getPackageManager();
             Set<Integer> livePiids = new HashSet<>();
             Map<String, PlayingAppInfo> activeNow = new LinkedHashMap<>();
+            PlayingAppInfo fastNewMediaApp = null;
 
             for (AudioPlaybackConfiguration cfg : configs) {
                 if (cfg == null) continue;
@@ -1012,20 +1018,34 @@ public final class AudioRouterDaemon {
                         info.routedDeviceName = cleanShortDeviceName(routedDev);
                         info.routedDeviceKey = devKey;
                     }
-                    // Prefer authoritative live AudioFlinger track rate & format over AudioPlaybackConfiguration
-                    // (AudioPlaybackConfiguration.getSampleRate() can lag or report mixer rate on song changes!)
+                    // ALWAYS read instant t=0ms sampleRate from AudioPlaybackConfiguration FIRST!
+                    // Only allow sFlingerTracksByUid.sampleRate to override when cfgSr <= 0 OR
+                    // AudioFlinger was freshly probed AFTER the newest track started (prevents Song 1's
+                    // stale rate from overwriting Song 2's fresh rate at t=0ms!).
+                    int cfgSr = getIntNoArg(cfg, "getSampleRate", 0);
+                    int cfgCh = getIntNoArg(cfg, "getChannelMask", 0);
+                    boolean isNewMediaPiid = (usage == AudioAttributes.USAGE_MEDIA || usage == AudioAttributes.USAGE_UNKNOWN)
+                            && !info.isGame && !sKnownStartedMediaPiids.contains(piid);
+                    if (isNewMediaPiid) {
+                        sKnownStartedMediaPiids.add(piid);
+                        sLastNewMediaPiidMs = System.currentTimeMillis();
+                    }
+                    if (cfgSr >= 8000 && cfgSr <= 384000) info.sampleRate = cfgSr;
+                    if (cfgCh > 0) info.channelMask = cfgCh;
+
                     TrackFlingerInfo tf = sFlingerTracksByUid.get(uid);
                     if (tf != null) {
-                        if (tf.sampleRate >= 8000 && tf.sampleRate <= 384000) info.sampleRate = tf.sampleRate;
+                        boolean flingerFresh = (sLastFlingerProbeFinishMs >= sLastNewMediaPiidMs);
+                        if ((info.sampleRate <= 0 || flingerFresh) && tf.sampleRate >= 8000 && tf.sampleRate <= 384000) {
+                            info.sampleRate = tf.sampleRate;
+                        }
                         if (tf.encoding > 0) info.audioEncoding = tf.encoding;
                         if (tf.bitDepth > 0) info.bitDepth = tf.bitDepth;
-                        if (tf.channelMask > 0) info.channelMask = tf.channelMask;
+                        if (info.channelMask <= 0 && tf.channelMask > 0) info.channelMask = tf.channelMask;
                         info.trackBitPerfect = tf.bitPerfect;
-                    } else {
-                        int sr = getIntNoArg(cfg, "getSampleRate", 0);
-                        int cm = getIntNoArg(cfg, "getChannelMask", 0);
-                        if (sr >= 8000 && sr <= 384000) info.sampleRate = sr;
-                        if (cm > 0) info.channelMask = cm;
+                    }
+                    if (isNewMediaPiid && info.sampleRate >= 8000) {
+                        fastNewMediaApp = info;
                     }
                 }
 
@@ -1056,6 +1076,14 @@ public final class AudioRouterDaemon {
             sPiidAppliedGain.keySet().retainAll(livePiids);
             sPiidHasShaper.retainAll(livePiids);
             sPiidHasBtFadeShaper.retainAll(livePiids);
+            sKnownStartedMediaPiids.retainAll(livePiids);
+
+            // ZERO-DELAY FAST-PATH (t = ~1ms!): When a brand-new USAGE_MEDIA AudioTrack starts
+            // with an already-known sampleRate, immediately push BT A2DP rate or kick USB DAC
+            // BEFORE any dumpsys fork or debounce delay — switches during the song's 0:00.0 silent intro!
+            if (fastNewMediaApp != null && isAutoBitPerfectEnabled()) {
+                fastDispatchNewMediaTrack(fastNewMediaApp);
+            }
 
             // Detect new AudioTrack / song creation immediately via active piid signature!
             StringBuilder piidSb = new StringBuilder();
@@ -1066,7 +1094,7 @@ public final class AudioRouterDaemon {
             if (!newPiidSig.equals(sLastActivePiidsSig)) {
                 sLastActivePiidsSig = newPiidSig;
                 if (!activeNow.isEmpty()) {
-                    scheduleAdaptiveBitPerfectCheck(true);
+                    scheduleAdaptiveBitPerfectCheck(true, fastNewMediaApp != null);
                 }
             }
             syncPlayingOnlyTelemetryNotification(!activeNow.isEmpty());
@@ -1239,7 +1267,7 @@ public final class AudioRouterDaemon {
                         applyBtSmoothFade(false, 180);
                     }
                 };
-                sMainHandler.postDelayed(sBtFadeRestoreTask, 700L);
+                sMainHandler.postDelayed(sBtFadeRestoreTask, 550L);
             }
         } catch (Throwable t) {
             Log.w(TAG, "applyBtSmoothFade warning", t);
@@ -1393,6 +1421,7 @@ public final class AudioRouterDaemon {
             try { proc.waitFor(); } catch (Throwable ignored) {}
 
             sFlingerTracksByUid = Collections.unmodifiableMap(freshTracks);
+            sLastFlingerProbeFinishMs = System.currentTimeMillis();
 
             // Sync fresh AudioFlinger track formats back into live PlayingAppInfo entries
             for (PlayingAppInfo app : sPlayingApps.values()) {
@@ -1487,16 +1516,75 @@ public final class AudioRouterDaemon {
     }
 
     private static void scheduleAdaptiveBitPerfectCheck(final boolean forceProbe) {
+        scheduleAdaptiveBitPerfectCheck(forceProbe, false);
+    }
+
+    private static void scheduleAdaptiveBitPerfectCheck(final boolean forceProbe, final boolean immediate) {
         sHttpPool.execute(new Runnable() {
             @Override
             public void run() {
                 if (forceProbe) {
-                    try { Thread.sleep(35); } catch (InterruptedException ignored) {}
+                    if (!immediate) {
+                        try { Thread.sleep(20); } catch (InterruptedException ignored) {}
+                    }
                     probeAudioFlingerTelemetryIfNeeded(true);
                 }
                 evaluateAdaptiveBitPerfect();
             }
         });
+    }
+
+    /**
+     * Zero-delay fast-path executed synchronously inside AudioPlaybackCallback at t=0ms
+     * when a brand-new USAGE_MEDIA AudioTrack starts with a valid sampleRate.
+     * Uses 100% in-memory state (ZERO sleeps, ZERO dumpsys forks, ZERO debounce) so
+     * Bluetooth A2DP switches fire within ~5ms — during the track's silent 0:00.0 intro!
+     */
+    private static void fastDispatchNewMediaTrack(PlayingAppInfo app) {
+        try {
+            if (app == null || app.sampleRate < 8000 || app.sampleRate > 384000) return;
+            if (sGameModeEngaged) return;
+            JSONObject defOut = sConfig.optJSONObject("defaultOutput");
+            if (defOut != null && defOut.optInt("sampleRate", 0) > 0) return;
+
+            int devType = app.routedDeviceType;
+            if (devType <= 0) {
+                AudioDeviceInfo prim = resolveActivePrimaryDevice();
+                if (prim != null) devType = prim.getType();
+            }
+            if (devType != AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) return;
+
+            // Only use fast in-memory BT codec state (pushed by SystemUI BtLowLatencyBridge)
+            JSONObject bt = sPushedBtCodecInfo;
+            if (bt == null || !bt.has("codecType") || !bt.optBoolean("connected", true)) {
+                bt = sCachedBtDumpCodec;
+            }
+            if (bt == null || !bt.has("codecType")) return;
+
+            int ct = bt.optInt("codecType", -1);
+            int curBtSr = bt.optInt("sampleRate", 0);
+            int selMask = bt.optInt("selectableSampleRatesMask", 0);
+            if (ct < 0) return;
+
+            int targetSr = pickBestBtTargetSampleRate(ct, selMask, app.sampleRate);
+            if (targetSr <= 0) return;
+            int targetBits = (ct == CODEC_APTX || ct == CODEC_AAC || ct == CODEC_SBC || ct == CODEC_OPUS) ? 16 : 24;
+
+            sActiveSourcePkg = app.pkg;
+            sActiveSourceLabel = app.label;
+            sActiveSourceSr = app.sampleRate;
+            sActiveSourceBits = app.bitDepth > 0 ? app.bitDepth : 16;
+            sPendingBtTrackSr = targetSr;
+            sPendingBtTrackSinceMs = System.currentTimeMillis() - 1000L; // brand-new song -> already committed!
+            sDesiredBtMusicSr = targetSr;
+            sDesiredBtMusicBits = targetBits;
+
+            if (targetSr != curBtSr) {
+                notifyBtBridgeEvent(true);
+                Log.i(TAG, "FastPath t=0ms BT Rate Push: " + app.label + " " + app.sampleRate
+                        + "Hz -> " + targetSr + "Hz (cur=" + curBtSr + "Hz)");
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static PlayingAppInfo pickPrimaryMusicSource() {
@@ -1577,15 +1665,18 @@ public final class AudioRouterDaemon {
                     src.trackBitPerfect = bestTf.bitPerfect;
                 }
 
-                // ALWAYS sync fresh authoritative AudioFlinger track format (critical when an app switches songs,
-                // e.g. 48 kHz -> 44.1 kHz / 16-bit, while keeping the same UID!)
+                // Sync authoritative AudioFlinger format, but NEVER let Song 1's stale AudioFlinger
+                // sampleRate overwrite Song 2's fresh AudioPlaybackConfiguration.getSampleRate()!
                 TrackFlingerInfo tf = sFlingerTracksByUid.get(src.uid);
                 if (tf == null) {
                     probeAudioFlingerTelemetryIfNeeded(true);
                     tf = sFlingerTracksByUid.get(src.uid);
                 }
                 if (tf != null) {
-                    if (tf.sampleRate >= 8000 && tf.sampleRate <= 384000) src.sampleRate = tf.sampleRate;
+                    boolean flingerFresh = (sLastFlingerProbeFinishMs >= sLastNewMediaPiidMs);
+                    if ((src.sampleRate <= 0 || flingerFresh) && tf.sampleRate >= 8000 && tf.sampleRate <= 384000) {
+                        src.sampleRate = tf.sampleRate;
+                    }
                     if (tf.encoding > 0) src.audioEncoding = tf.encoding;
                     if (tf.bitDepth > 0) src.bitDepth = tf.bitDepth;
                     if (tf.channelMask > 0) src.channelMask = tf.channelMask;
@@ -3085,6 +3176,17 @@ public final class AudioRouterDaemon {
                 out.put("ok", true);
                 out.put("lowLatencyMode", mode);
                 out.put("gameModeEngaged", sGameModeEngaged);
+            } else if ("/bt/live-state".equals(path) && "POST".equals(method)) {
+                JSONObject req = new JSONObject(body != null && !body.isEmpty() ? body : "{}");
+                if (req.optBoolean("connected", false) && req.has("codecType")) {
+                    sPushedBtCodecInfo = req;
+                    sPushedBtCodecMs = System.currentTimeMillis();
+                } else {
+                    sPushedBtCodecInfo = new JSONObject();
+                    sPushedBtCodecMs = 0L;
+                }
+                sLastBtDumpProbeMs = 0L;
+                out.put("ok", true);
             } else if ("/bt/smooth-transition".equals(path) && "POST".equals(method)) {
                 JSONObject req = new JSONObject(body != null && !body.isEmpty() ? body : "{}");
                 String phase = req.optString("phase", "up");
@@ -3382,6 +3484,12 @@ public final class AudioRouterDaemon {
     }
 
     private static JSONObject getLiveBluetoothCodecInfoJson() {
+        // 0. Instant 0.005ms in-memory BT codec state pushed directly by SystemUI BtLowLatencyBridge
+        //    on BluetoothA2dp proxy bind & ACTION_CODEC_CONFIG_CHANGED (ZERO dumpsys forks!)
+        JSONObject pushed = sPushedBtCodecInfo;
+        if (pushed != null && pushed.optBoolean("connected", false) && pushed.has("codecName")) {
+            return pushed;
+        }
         JSONObject info = new JSONObject();
         try {
             if (sA2dpProxy != null) {

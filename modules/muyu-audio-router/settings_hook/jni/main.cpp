@@ -481,9 +481,9 @@ static void *btLowLatencyWorker(void *) {
     __atomic_store_n(slot_ptr, hookedBtmVendorSpecificCommand, __ATOMIC_RELEASE);
     BTLOGI("Hooked BTM_VendorSpecificCommand successfully! Dynamic QTI aptX LL/ULL engine ACTIVE.");
 
-    // Live zero-glitch dynamic mode switcher loop (200ms shared-memory property poll)
+    // Live zero-glitch dynamic mode switcher loop (80ms shared-memory property poll)
     while (true) {
-        usleep(200 * 1000);
+        usleep(80 * 1000);
         if (!__atomic_load_n(&g_qti_stream_active, __ATOMIC_ACQUIRE)) continue;
 
         uint16_t desired = readDesiredAptxMode();

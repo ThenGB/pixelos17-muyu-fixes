@@ -1,6 +1,6 @@
 id=muyu_kbd_osd
 name=Adaptive Keyboard OSD + Side Volume Mixer & Audio Sidebar (Zygisk)
-version=v2.5.3
-versionCode=253
+version=v2.6.0
+versionCode=260
 author=ThenGB
 description=Pure Zygisk SystemUI module for Xiaomi Pad 7 Pro (muyu): Adaptive Monet 144Hz Spring Keyboard OSD, non-interruptive expandable Side Volume Mixer synced directly with the system volume dialog, refined 2D-draggable Left/Right dockable Audio Sidebar anchored to handle position with live Bit-Perfect signal-chain monitor, and privileged Bluetooth A2DP adaptive sample-rate & Game ULL bridge.

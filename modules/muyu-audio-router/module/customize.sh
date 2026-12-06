@@ -1,7 +1,7 @@
 #!/system/bin/sh
 ui_print "============================================================"
-ui_print " Audio Router, True Bit-Perfect & BT Game ULL Sync v2.4.4"
-ui_print " Instant Event-Driven BT/USB Rate • LE Audio LC3 • Game ULL"
+ui_print " Audio Router, True Bit-Perfect & BT Game ULL Sync v2.5.0"
+ui_print " Zero-Delay Track Fast-Path • In-Memory BT Sync • LE Audio LC3"
 ui_print "============================================================"
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
@@ -11,7 +11,7 @@ set_perm "$MODPATH/uninstall.sh" 0 0 0755
 [ -f "$MODPATH/zygisk/arm64-v8a.so" ] && set_perm "$MODPATH/zygisk/arm64-v8a.so" 0 0 0755
 
 if [ -f "$MODPATH/MuyuAudioRouter.apk" ]; then
-  ui_print "- Installing Audio Router Control Center v2.4.4..."
+  ui_print "- Installing Audio Router Control Center v2.5.0..."
   cp "$MODPATH/MuyuAudioRouter.apk" /data/local/tmp/MuyuAudioRouter.apk 2>/dev/null || true
   pm install -r -g /data/local/tmp/MuyuAudioRouter.apk >/dev/null 2>&1 \
     || pm install -r -g "$MODPATH/MuyuAudioRouter.apk" >/dev/null 2>&1 || true

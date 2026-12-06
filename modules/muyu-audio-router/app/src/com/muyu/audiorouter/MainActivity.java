@@ -82,6 +82,45 @@ public final class MainActivity extends Activity {
     private static final int REQ_RECORD_AUDIO = 101;
 
     private final Handler mMain = new Handler(Looper.getMainLooper());
+    private final java.util.concurrent.ExecutorService mVolExec = java.util.concurrent.Executors.newSingleThreadExecutor();
+    private boolean mResumed = false;
+    private String mLastLiveTelSig = "";
+    private final Runnable mLiveTelPoll = new Runnable() {
+        @Override
+        public void run() {
+            if (!mResumed) return;
+            mVolExec.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        final JSONObject res = httpJson("GET", "/telemetry", null);
+                        if (res != null && res.optBoolean("ok", false)) {
+                            final JSONObject tel = res.optJSONObject("telemetry");
+                            if (tel != null) {
+                                final String sig = tel.optBoolean("isPlaying", false) + "|"
+                                        + tel.optInt("sampleRateHz", 0) + "|"
+                                        + tel.optInt("trackSampleRateHz", 0) + "|"
+                                        + tel.optString("codecName", "") + "|"
+                                        + tel.optString("bitPerfectStatus", "") + "|"
+                                        + tel.optString("activeDeviceName", "");
+                                if (!sig.equals(mLastLiveTelSig)) {
+                                    mLastLiveTelSig = sig;
+                                    mMain.post(new Runnable() {
+                                        @Override public void run() {
+                                            if (!mResumed) return;
+                                            mTelemetry = tel;
+                                            if (mTabIndex == 0) renderActiveTab();
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+            mMain.postDelayed(this, 1500L);
+        }
+    };
     private AudioManager mAudio;
 
     // Adaptive Monet colors
@@ -174,12 +213,17 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        mResumed = true;
         fetchDaemonStatus();
+        mMain.removeCallbacks(mLiveTelPoll);
+        mMain.postDelayed(mLiveTelPoll, 1500L);
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        mResumed = false;
+        mMain.removeCallbacks(mLiveTelPoll);
         stopMicEngine();
     }
 
@@ -496,7 +540,7 @@ public final class MainActivity extends Activity {
             }
         });
         telCard.addView(makeSwitchRow("Auto True Bit-Perfect (Per-Song Rate)",
-                "Detects active track in Apple Music, YouTube Music, etc. and adapts USB DAC (Bypass up to 384 kHz) & BT A2DP (44.1 Lossless / 48 / 96 kHz)",
+                "Detects active tracks instantly across Apple Music, YouTube Music, etc. and adapts USB DAC (384 kHz Bypass), BT A2DP (aptX Lossless/Adaptive/LDAC/LHDCv5), LE Audio (LC3), Wired & Speaker",
                 swAutoBp));
 
         // Status Bar Sample Rate Notification switch
@@ -774,7 +818,7 @@ public final class MainActivity extends Activity {
                     int max = Math.max(1, mAudio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
                     mAudio.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(progress * max / 100f), 0);
                 } else {
-                    new Thread(new Runnable() {
+                    mVolExec.execute(new Runnable() {
                         @Override public void run() {
                             try {
                                 JSONObject req = new JSONObject();
@@ -784,7 +828,7 @@ public final class MainActivity extends Activity {
                                 httpJson("POST", "/set_device_volume", req);
                             } catch (Throwable ignored) {}
                         }
-                    }).start();
+                    });
                 }
             }
             @Override public void onStartTrackingTouch(SeekBar seekBar) {}
@@ -938,7 +982,7 @@ public final class MainActivity extends Activity {
     }
 
     private void sendAppVolumeSilent(final String pkg, final int pct, final boolean muted) {
-        new Thread(new Runnable() {
+        mVolExec.execute(new Runnable() {
             @Override public void run() {
                 try {
                     JSONObject req = new JSONObject();
@@ -948,7 +992,7 @@ public final class MainActivity extends Activity {
                     httpJson("POST", "/set_app_volume", req);
                 } catch (Throwable ignored) {}
             }
-        }).start();
+        });
     }
 
     private void updateDefaultOutput(int type, String addr, String name, JSONObject existing) {

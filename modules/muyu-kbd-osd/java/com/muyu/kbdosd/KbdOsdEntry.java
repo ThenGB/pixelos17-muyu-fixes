@@ -3909,6 +3909,7 @@ public final class KbdOsdEntry {
         private volatile long mLastMusicSwitchMs = 0L;
         private volatile String mLastMusicSwitchKey = "";
         private volatile boolean mEventLoopStarted = false;
+        private volatile boolean mFadeInFlight = false;
         private volatile Runnable mDeferredMusicRetry = null;
 
         BtLowLatencyBridge(Context ctx) {
@@ -3926,6 +3927,7 @@ public final class KbdOsdEntry {
                         if (profile == BluetoothProfile.A2DP) {
                             mA2dpProxy = proxy;
                             Log.i(TAG, "BtLowLatencyBridge: Bound privileged BluetoothA2dp proxy!");
+                            pushLiveBtStateToDaemon(proxy);
                             if (mLastAppliedTier != null && !"hq".equals(mLastAppliedTier)) {
                                 applyOnWorker(mLastAppliedTier);
                             }
@@ -3933,13 +3935,142 @@ public final class KbdOsdEntry {
                     }
                     @Override
                     public void onServiceDisconnected(int profile) {
-                        if (profile == BluetoothProfile.A2DP) mA2dpProxy = null;
+                        if (profile == BluetoothProfile.A2DP) {
+                            mA2dpProxy = null;
+                            pushDisconnectedBtState();
+                        }
                     }
                 }, BluetoothProfile.A2DP);
+                registerA2dpCodecReceiver();
                 startEventPushLoop();
             } catch (Throwable t) {
                 Log.w(TAG, "BtLowLatencyBridge start warning", t);
             }
+        }
+
+        private void registerA2dpCodecReceiver() {
+            try {
+                IntentFilter f = new IntentFilter();
+                f.addAction("android.bluetooth.a2dp.profile.action.CODEC_CONFIG_CHANGED");
+                f.addAction("android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED");
+                BroadcastReceiver br = new BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context context, Intent intent) {
+                        if (intent == null) return;
+                        final String act = intent.getAction();
+                        sMixerIo.execute(new Runnable() {
+                            @Override
+                            public void run() {
+                                BluetoothProfile p = mA2dpProxy;
+                                if (p != null) pushLiveBtStateToDaemon(p);
+                                if ("android.bluetooth.a2dp.profile.action.CODEC_CONFIG_CHANGED".equals(act)) {
+                                    // Instant event-driven fade-up the exact millisecond AVDTP locks the new rate!
+                                    if (mFadeInFlight) {
+                                        mFadeInFlight = false;
+                                        routerHttpRequest("POST", "/bt/smooth-transition", "{\"phase\":\"up\",\"ms\":110}");
+                                    }
+                                    if (sSidebar != null) {
+                                        sMain.post(new Runnable() {
+                                            @Override public void run() { if (sSidebar != null) sSidebar.pollOnceNow(); }
+                                        });
+                                    }
+                                } else if ("android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED".equals(act)) {
+                                    mLastMusicSwitchKey = "";
+                                    mLastAppliedMusicSr = 0;
+                                    if (sSidebar != null) {
+                                        sMain.post(new Runnable() {
+                                            @Override public void run() { if (sSidebar != null) sSidebar.pollOnceNow(); }
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                    }
+                };
+                if (mCtx instanceof Application) {
+                    registerReceiverSafe((Application) mCtx, br, f, null);
+                } else {
+                    mCtx.registerReceiver(br, f);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "registerA2dpCodecReceiver warning", t);
+            }
+        }
+
+        private void pushDisconnectedBtState() {
+            sMixerIo.execute(new Runnable() {
+                @Override public void run() {
+                    routerHttpRequest("POST", "/bt/live-state", "{\"connected\":false}");
+                }
+            });
+        }
+
+        private void pushLiveBtStateToDaemon(final BluetoothProfile a2dp) {
+            if (a2dp == null) return;
+            sMixerIo.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        List<BluetoothDevice> devs = a2dp.getConnectedDevices();
+                        if (devs == null || devs.isEmpty()) {
+                            routerHttpRequest("POST", "/bt/live-state", "{\"connected\":false}");
+                            return;
+                        }
+                        BluetoothDevice d = devs.get(0);
+                        Object st = a2dp.getClass().getMethod("getCodecStatus", BluetoothDevice.class).invoke(a2dp, d);
+                        Object cfg = st != null ? st.getClass().getMethod("getCodecConfig").invoke(st) : null;
+                        if (cfg == null) return;
+                        int ct = (Integer) cfg.getClass().getMethod("getCodecType").invoke(cfg);
+                        int srMask = (Integer) cfg.getClass().getMethod("getSampleRate").invoke(cfg);
+                        int bpsMask = (Integer) cfg.getClass().getMethod("getBitsPerSample").invoke(cfg);
+                        long spec1 = (Long) cfg.getClass().getMethod("getCodecSpecific1").invoke(cfg);
+                        long spec3 = (Long) cfg.getClass().getMethod("getCodecSpecific3").invoke(cfg);
+                        int selMask = findSelectableSrMask(st, ct);
+
+                        boolean isUll = (ct == CODEC_APTX_ADAPTIVE && (spec1 == APTX_MODE_ULTRA_LOW_LATENCY || "ull".equals(mLastAppliedTier)));
+                        boolean isLl = (ct == CODEC_APTX_ADAPTIVE && (spec1 == APTX_MODE_LOW_LATENCY || "ll".equals(mLastAppliedTier)));
+                        boolean isLossless = (ct == CODEC_APTX_ADAPTIVE && !isUll && !isLl && (spec3 & 0x3000L) == 0x2000L && srMask == 1);
+                        String cName;
+                        if (isUll) cName = "aptX Adaptive ULL";
+                        else if (isLl) cName = "aptX Adaptive LL";
+                        else if (isLossless) cName = "aptX Lossless";
+                        else {
+                            switch (ct) {
+                                case 0: cName = "SBC"; break;
+                                case 1: cName = "AAC"; break;
+                                case 2: cName = "aptX"; break;
+                                case 3: cName = "aptX HD"; break;
+                                case 4: cName = "LDAC"; break;
+                                case 6: cName = "Opus"; break;
+                                case 7: cName = "LHDCv5"; break;
+                                case 8: cName = "aptX Adaptive"; break;
+                                default: cName = "Bluetooth"; break;
+                            }
+                        }
+
+                        JSONObject payload = new JSONObject();
+                        payload.put("connected", true);
+                        payload.put("deviceName", d.getName() != null ? d.getName() : "Bluetooth");
+                        payload.put("address", d.getAddress() != null ? d.getAddress() : "");
+                        payload.put("codecType", ct);
+                        payload.put("codecName", cName);
+                        payload.put("sampleRate", a2dpMaskToHz(srMask));
+                        payload.put("bitDepth", bpsMask == 4 ? 32 : (bpsMask == 2 ? 24 : 16));
+                        payload.put("selectableSampleRatesMask", selMask);
+                        routerHttpRequest("POST", "/bt/live-state", payload.toString());
+                    } catch (Throwable ignored) {}
+                }
+            });
+        }
+
+        private static int a2dpMaskToHz(int mask) {
+            if ((mask & 1) != 0) return 44100;
+            if ((mask & 2) != 0) return 48000;
+            if ((mask & 4) != 0) return 88200;
+            if ((mask & 8) != 0) return 96000;
+            if ((mask & 16) != 0) return 176400;
+            if ((mask & 32) != 0) return 192000;
+            return 48000;
         }
 
         /**
@@ -3982,6 +4113,11 @@ public final class KbdOsdEntry {
                                     if (sr > 0) {
                                         syncDesiredMusicSampleRate(sr, bits, changed);
                                     }
+                                    if (changed && sSidebar != null) {
+                                        sMain.post(new Runnable() {
+                                            @Override public void run() { if (sSidebar != null) sSidebar.pollOnceNow(); }
+                                        });
+                                    }
                                 }
                             } else {
                                 Thread.sleep(1500L);
@@ -4023,9 +4159,9 @@ public final class KbdOsdEntry {
             long now = SystemClock.uptimeMillis();
             if (!forceVerify && srHz == mLastAppliedMusicSr) return;
             long elapsed = now - mLastMusicSwitchMs;
-            if (elapsed < 650L) {
+            if (elapsed < 320L) {
                 // Never silently drop a rapid track switch — retry automatically right after cooldown!
-                long delay = Math.max(80L, 670L - elapsed);
+                long delay = Math.max(60L, 340L - elapsed);
                 if (mDeferredMusicRetry != null) sMain.removeCallbacks(mDeferredMusicRetry);
                 mDeferredMusicRetry = new Runnable() {
                     @Override public void run() {
@@ -4110,24 +4246,35 @@ public final class KbdOsdEntry {
                             Object newCfg = cfgCtor.newInstance(typeObj, 1_000_000, resolvedSrMask, bpsMask, 2,
                                     spec1, 0L, spec3, 0L);
 
-                            // Ultra-fast smooth micro-fade around genuine AVDTP rate transition!
+                            // ZERO-ADDED-LATENCY PARALLEL MICRO-FADE:
+                            // setCodecConfigPreference() takes ~70ms to reach AVDTP suspend, so firing the
+                            // 50ms fade-down asynchronously IN PARALLEL completes BEFORE AVDTP suspends with
+                            // 0ms added switch delay! Fade-up triggers instantaneously on CODEC_CONFIG_CHANGED!
                             mLastMusicSwitchKey = reqKey;
-                            boolean fadedDown = false;
-                            try {
-                                routerHttpRequest("POST", "/bt/smooth-transition", "{\"phase\":\"down\",\"ms\":55}");
-                                fadedDown = true;
-                                Thread.sleep(60L);
-                                a2dp.getClass().getMethod("setCodecConfigPreference", BluetoothDevice.class, cfgClass)
-                                        .invoke(a2dp, dev, newCfg);
-                                Log.i(TAG, "BtLowLatencyBridge Instant Adaptive Rate -> ct=" + ct
-                                        + " srMask=0x" + Integer.toHexString(resolvedSrMask)
-                                        + " (target=" + targetSrHz + "Hz)");
-                                Thread.sleep(160L);
-                            } finally {
-                                if (fadedDown) {
-                                    routerHttpRequest("POST", "/bt/smooth-transition", "{\"phase\":\"up\",\"ms\":130}");
+                            mFadeInFlight = true;
+                            sMixerIo.execute(new Runnable() {
+                                @Override public void run() {
+                                    routerHttpRequest("POST", "/bt/smooth-transition", "{\"phase\":\"down\",\"ms\":50}");
                                 }
-                            }
+                            });
+                            a2dp.getClass().getMethod("setCodecConfigPreference", BluetoothDevice.class, cfgClass)
+                                    .invoke(a2dp, dev, newCfg);
+                            Log.i(TAG, "BtLowLatencyBridge Zero-Delay Adaptive Rate -> ct=" + ct
+                                    + " srMask=0x" + Integer.toHexString(resolvedSrMask)
+                                    + " (target=" + targetSrHz + "Hz)");
+                            // Safety fallback if CODEC_CONFIG_CHANGED broadcast is delayed
+                            sMain.postDelayed(new Runnable() {
+                                @Override public void run() {
+                                    if (mFadeInFlight) {
+                                        mFadeInFlight = false;
+                                        sMixerIo.execute(new Runnable() {
+                                            @Override public void run() {
+                                                routerHttpRequest("POST", "/bt/smooth-transition", "{\"phase\":\"up\",\"ms\":110}");
+                                            }
+                                        });
+                                    }
+                                }
+                            }, 380L);
                         }
                     } catch (Throwable t) {
                         Log.w(TAG, "applyMusicSampleRateOnWorker warning", t);

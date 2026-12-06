@@ -2,6 +2,7 @@ package com.muyu.wfdsink;
 
 import android.os.Process;
 import android.util.Log;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 
@@ -259,6 +260,16 @@ public final class MiracastSession {
     public void dispatchTouch(MotionEvent ev, int viewW, int viewH) {
         UibcClient u = mUibc;
         if (u != null && mEnableUibc) u.sendTouchEvent(ev, viewW, viewH);
+    }
+
+    public boolean dispatchKeyEvent(KeyEvent ev) {
+        UibcClient u = mUibc;
+        return u != null && mEnableUibc && u.sendKeyEvent(ev);
+    }
+
+    public boolean dispatchGenericMotion(MotionEvent ev) {
+        UibcClient u = mUibc;
+        return u != null && mEnableUibc && u.sendScrollEvent(ev);
     }
 
     public long getRxPackets() { return mRxPackets.get(); }

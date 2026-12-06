@@ -339,6 +339,7 @@ public final class KbdOsdEntry {
             AudioDeviceInfo pick = usb != null ? usb : (bt != null ? bt : (wired != null ? wired : spk));
             if (pick != null) {
                 if (pick.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) return "Built-in Speaker";
+                if (pick.getType() == 25) return "Wireless Display";
                 CharSequence pn = pick.getProductName();
                 if (pn != null && pn.length() > 0) return pn.toString().trim();
                 if (pick.getType() == AudioDeviceInfo.TYPE_USB_DEVICE || pick.getType() == AudioDeviceInfo.TYPE_USB_HEADSET) return "USB DAC";
@@ -3263,6 +3264,7 @@ public final class KbdOsdEntry {
         private boolean mPlaying = false;
         private boolean mBpOn = false;
         private boolean mGameLl = false;
+        private boolean mCastOn = false;
         private int mSrHz = 0;
 
         private final Paint mBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -3289,12 +3291,13 @@ public final class KbdOsdEntry {
             mUnitPaint.setTextAlign(Paint.Align.CENTER);
         }
 
-        void updateState(boolean dockedLeft, boolean floating, boolean playing, boolean bpOn, boolean gameLl, int srHz) {
+        void updateState(boolean dockedLeft, boolean floating, boolean playing, boolean bpOn, boolean gameLl, boolean castOn, int srHz) {
             mDockedLeft = dockedLeft;
             mFloating = floating;
             mPlaying = playing;
             mBpOn = bpOn;
             mGameLl = gameLl;
+            mCastOn = castOn;
             mSrHz = srHz;
             invalidate();
         }
@@ -3311,9 +3314,10 @@ public final class KbdOsdEntry {
             int monetAcc = sysColor(res, dark ? "system_accent1_200" : "system_accent1_600",
                     dark ? 0xFFA8C7FA : 0xFF1B6EF3);
 
-            int accentCol = mBpOn ? (dark ? 0xFF34D399 : 0xFF0F8A5F)
+            int accentCol = mCastOn ? (dark ? 0xFF38BDF8 : 0xFF0284C7)
+                    : (mBpOn ? (dark ? 0xFF34D399 : 0xFF0F8A5F)
                     : (mGameLl ? (dark ? 0xFF38BDF8 : 0xFF0284C7)
-                    : monetAcc);
+                    : monetAcc));
 
             // 1. Organic flush-edge frosted glass capsule (zero clunky boxy rectangle or ugly arrow!)
             float rOut = Math.min(w * 0.72f, 15f * mDensity);
@@ -3400,8 +3404,8 @@ public final class KbdOsdEntry {
                 canvas.drawText(shortSr, cx, h * 0.65f, mTextPaint);
 
                 mUnitPaint.setTextSize(6.6f * mDensity);
-                mUnitPaint.setColor(withAlpha(mBpOn ? accentCol : (dark ? 0xFFA5B0C4 : 0xFF5A6374), 220));
-                canvas.drawText(mBpOn ? "BP" : "kHz", cx, h * 0.83f, mUnitPaint);
+                mUnitPaint.setColor(withAlpha((mBpOn || mCastOn) ? accentCol : (dark ? 0xFFA5B0C4 : 0xFF5A6374), 220));
+                canvas.drawText(mCastOn ? "CAST" : (mBpOn ? "BP" : "kHz"), cx, h * 0.83f, mUnitPaint);
             }
         }
     }
@@ -3446,6 +3450,7 @@ public final class KbdOsdEntry {
         private boolean mLastPlaying = false;
         private boolean mLastBpOn = false;
         private boolean mLastGameLl = false;
+        private boolean mLastCastOn = false;
         private int mLastSrHz = 0;
         private int mFailStreak = 0;
         private String mLastSidebarSig = "";
@@ -3776,6 +3781,7 @@ public final class KbdOsdEntry {
             mLastPlaying = tel.optBoolean("isPlaying", false);
             mLastBpOn = tel.optBoolean("bitPerfectActive", false);
             mLastGameLl = tel.optBoolean("gameModeEngaged", false);
+            mLastCastOn = (tel.optInt("activeDeviceType", 0) == 25);
             mLastSrHz = tel.optInt("sampleRateHz", 0);
 
             if (!mSidebarEnabled) {
@@ -3805,7 +3811,7 @@ public final class KbdOsdEntry {
         }
 
         private void styleEdgeTab(boolean floating) {
-            mEdgeTab.updateState(mDockedLeft, floating, mLastPlaying, mLastBpOn, mLastGameLl, mLastSrHz);
+            mEdgeTab.updateState(mDockedLeft, floating, mLastPlaying, mLastBpOn, mLastGameLl, mLastCastOn, mLastSrHz);
         }
 
         private void positionPanelAnchoredToEdge() {
@@ -4242,37 +4248,76 @@ public final class KbdOsdEntry {
             ctrlRow.addView(btnMaf, mLp);
             mPanelRoot.addView(ctrlRow);
 
-            // 4. Interactive Per-App Volume Mixer directly inside Audio Sidebar!
+            // 4. Quick Launch Action Bar: Dolby Atmos + Wireless Display Receiver (1-tap!)
             String activeEffect = tel != null ? tel.optString("activeEffect", "") : "";
             boolean hasDolbyPkg = false;
             try {
                 mCtx.getPackageManager().getPackageInfo("co.aospa.dolby", 0);
                 hasDolbyPkg = true;
             } catch (Throwable ignored) {}
-            if (!activeEffect.isEmpty() || hasDolbyPkg) {
-                boolean fxOn = !activeEffect.isEmpty();
-                TextView fxPill = makeSmallPill(
-                        fxOn ? ("✦ " + activeEffect + " Active ↗") : "Dolby Atmos (OFF) ↗",
-                        fxOn ? cSkyBg : cPillOff,
-                        fxOn ? cSky : cSub);
-                fxPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-                LinearLayout.LayoutParams fxLp = new LinearLayout.LayoutParams(
+            boolean hasCastSinkPkg = false;
+            try {
+                mCtx.getPackageManager().getPackageInfo("com.muyu.wfdsink", 0);
+                hasCastSinkPkg = true;
+            } catch (Throwable ignored) {}
+            boolean showDolby = !activeEffect.isEmpty() || hasDolbyPkg;
+            if (showDolby || hasCastSinkPkg) {
+                LinearLayout qaRow = new LinearLayout(mCtx);
+                qaRow.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams qaLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                fxLp.topMargin = dp(mCtx, 7);
-                fxPill.setGravity(Gravity.CENTER);
-                fxPill.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) {
-                        v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                        closeSidebar();
-                        try {
-                            Intent di = new Intent();
-                            di.setClassName("co.aospa.dolby", "co.aospa.dolby.DolbyActivity");
-                            di.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                            mCtx.startActivity(di);
-                        } catch (Throwable ignored) {}
-                    }
-                });
-                mPanelRoot.addView(fxPill, fxLp);
+                qaLp.topMargin = dp(mCtx, 7);
+                if (showDolby) {
+                    boolean fxOn = !activeEffect.isEmpty();
+                    String fxTxt = hasCastSinkPkg
+                            ? (fxOn ? ("✦ " + ("Dolby Atmos".equals(activeEffect) ? "Dolby" : activeEffect) + " ↗") : "Dolby OFF ↗")
+                            : (fxOn ? ("✦ " + activeEffect + " Active ↗") : "Dolby Atmos (OFF) ↗");
+                    TextView fxPill = makeSmallPill(
+                            fxTxt,
+                            fxOn ? cSkyBg : cPillOff,
+                            fxOn ? cSky : cSub);
+                    fxPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+                    fxPill.setGravity(Gravity.CENTER);
+                    fxPill.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                            closeSidebar();
+                            try {
+                                Intent di = new Intent();
+                                di.setClassName("co.aospa.dolby", "co.aospa.dolby.DolbyActivity");
+                                di.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                mCtx.startActivity(di);
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+                    qaRow.addView(fxPill, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f));
+                }
+                if (hasCastSinkPkg) {
+                    boolean castActive = (tel != null && tel.optInt("activeDeviceType", 0) == 25);
+                    TextView castPill = makeSmallPill(
+                            castActive ? "✦ Cast Active ↗" : "Cast Rx ↗",
+                            castActive ? cEmeraldBg : cPillOff,
+                            castActive ? cEmerald : cTxt);
+                    castPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+                    castPill.setGravity(Gravity.CENTER);
+                    castPill.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                            closeSidebar();
+                            try {
+                                Intent ci = new Intent();
+                                ci.setClassName("com.muyu.wfdsink", "com.muyu.wfdsink.MainActivity");
+                                ci.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                mCtx.startActivity(ci);
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+                    LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f);
+                    if (showDolby) cLp.leftMargin = dp(mCtx, 6);
+                    qaRow.addView(castPill, cLp);
+                }
+                mPanelRoot.addView(qaRow, qaLp);
             }
 
             // Quick Volume Control Card (Master Output Volume + Per-App Live Volume Sliders)

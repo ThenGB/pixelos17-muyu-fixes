@@ -1,6 +1,6 @@
 id=muyu_wfd_sink
 name=Muyu Wireless Display / Miracast Sink Receiver
-version=v1.0.0
-versionCode=100
+version=v1.1.0
+versionCode=110
 author=muyu
-description=Turns Xiaomi Pad 7 Pro into a native hardware-accelerated 1080p60 Miracast / Magic Cast / Wireless Display Receiver (Primary Sink) with ON/OFF toggle, auto-discoverable when opened, Quick Settings tile, wildcard auto-accept, zero-copy QTI low-latency H.264/H.265 decode, low-latency AAC/LPCM audio, and UIBC touch control back-channel.
+description=Turns Xiaomi Pad 7 Pro into a native hardware-accelerated 1080p60 Miracast / Magic Cast / Wireless Display Receiver (Primary Sink) with ON/OFF toggle, auto-discoverable when opened, Quick Settings tile, in-process WFD Source arbitration, WFD Primary Sink auto-guard, zero-copy QTI low-latency H.264/H.265 decode, low-latency AAC/LPCM audio, UIBC touch/keyboard/trackpad back-channel, and 1-tap Orientation Lock HUD.

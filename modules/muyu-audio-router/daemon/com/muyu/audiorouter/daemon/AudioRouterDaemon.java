@@ -289,7 +289,7 @@ public final class AudioRouterDaemon {
             watcherThread.setDaemon(true);
             watcherThread.start();
 
-            Log.i(TAG, "MuyuAudioRouterd v2.9.0 (Zero-Fork Idle + True Multi-Rate BT/USB + Dolby FX + LC3) started on 127.0.0.1:" + PORT);
+            Log.i(TAG, "MuyuAudioRouterd v2.10.0 (Zero-Fork Idle + True Multi-Rate USB/BT/LC3/Cast + Dolby FX) started on 127.0.0.1:" + PORT);
             Looper.loop();
         } catch (Throwable t) {
             Log.e(TAG, "Fatal error in AudioRouterDaemon", t);
@@ -1825,6 +1825,13 @@ public final class AudioRouterDaemon {
                     sDesiredBtMusicBits = 0;
                     sPendingBtTrackSr = 0;
                     sActiveBpPathLabel = "LC3";
+                } else if (devType == 25) {
+                    // Wireless Display / Miracast Cast-OUT (TYPE_REMOTE_SUBMIX): native 48 kHz transport
+                    clearAdaptiveUsbBitPerfect();
+                    sDesiredBtMusicSr = 0;
+                    sDesiredBtMusicBits = 0;
+                    sPendingBtTrackSr = 0;
+                    sActiveBpPathLabel = "Cast";
                 } else {
                     sDesiredBtMusicSr = 0;
                     sDesiredBtMusicBits = 0;
@@ -2297,6 +2304,7 @@ public final class AudioRouterDaemon {
             boolean isBt = (devType == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP);
             boolean isBle = isLeAudioDeviceType(devType);
             boolean isUsb = (devType == AudioDeviceInfo.TYPE_USB_DEVICE || devType == AudioDeviceInfo.TYPE_USB_HEADSET);
+            boolean isCast = (devType == 25); // AudioDeviceInfo.TYPE_REMOTE_SUBMIX (Miracast / Wireless Display)
             if (isBt && btInfo.has("codecName")) {
                 codecName = btInfo.optString("codecName", "Bluetooth");
                 int btSr = btInfo.optInt("sampleRate", 0);
@@ -2308,6 +2316,10 @@ public final class AudioRouterDaemon {
                 if (sCachedHalSampleRate > 0) liveSr = sCachedHalSampleRate;
                 else liveSr = 48000;
                 if (liveBits <= 0) liveBits = 24;
+            } else if (isCast) {
+                codecName = "Miracast 48k";
+                liveSr = sCachedHalSampleRate > 0 ? sCachedHalSampleRate : 48000;
+                if (liveBits <= 0) liveBits = 16;
             }
 
             // 2. Source music app & exact track sample rate / bit depth
@@ -2322,7 +2334,7 @@ public final class AudioRouterDaemon {
             if (liveSr <= 0) {
                 liveSr = sCachedHalSampleRate > 0 ? sCachedHalSampleRate : (trackSr > 0 ? trackSr : 48000);
             }
-            if (!isBt && !isBle) {
+            if (!isBt && !isBle && !isCast) {
                 codecName = "PCM " + liveBits + "-bit";
             }
 
@@ -2347,13 +2359,16 @@ public final class AudioRouterDaemon {
                     && btMaxSr > 0 && trackSr > btMaxSr && liveSr == btMaxSr;
             boolean bleNativeExact = isPlaying && isBle && autoBp && exactRateMatch;
             boolean bleMaxCapMatch = isPlaying && isBle && autoBp && trackSr > liveSr && liveSr >= 48000;
-            boolean spkNativeExact = isPlaying && !isUsb && !isBt && !isBle && autoBp && exactRateMatch;
-            boolean spkMaxCapMatch = isPlaying && !isUsb && !isBt && !isBle && autoBp
+            boolean castNativeExact = isPlaying && isCast && autoBp && exactRateMatch;
+            boolean castMaxCapMatch = isPlaying && isCast && autoBp && trackSr > 48000 && liveSr == 48000;
+            boolean spkNativeExact = isPlaying && !isUsb && !isBt && !isBle && !isCast && autoBp && exactRateMatch;
+            boolean spkMaxCapMatch = isPlaying && !isUsb && !isBt && !isBle && !isCast && autoBp
                     && trackSr > 48000 && liveSr == 48000;
 
             boolean bpActive = usbTrueBypass || directExact || (autoBp && usbNativeZeroResample)
                     || btLosslessExact || btNativeExact || btMaxCapMatch
                     || bleNativeExact || bleMaxCapMatch
+                    || castNativeExact || castMaxCapMatch
                     || spkNativeExact || spkMaxCapMatch;
 
             String activeFx = sActiveAudioEffectName != null ? sActiveAudioEffectName : "";
@@ -2379,6 +2394,8 @@ public final class AudioRouterDaemon {
                     bpReason = "Ready • Adaptive BT (" + codecName + ")" + fxSuffix + " — smooth per-song sync";
                 } else if (isBle) {
                     bpReason = "Ready • LE Audio (LC3 " + formatKhz(liveSr) + ")" + fxSuffix;
+                } else if (isCast) {
+                    bpReason = "Ready • Wireless Display Miracast (48 kHz)" + fxSuffix;
                 } else {
                     bpReason = "Ready • Adaptive Auto BP (Speaker max 48 kHz / 24-bit)" + fxSuffix;
                 }
@@ -2421,6 +2438,16 @@ public final class AudioRouterDaemon {
                 bpStatus = hasFx ? ("LC3 · " + fxShort) : "MAX LC3";
                 bpReason = "LE Audio LC3 Max Rate" + fxSuffix + " • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
                         + " " + formatKhz(trackSr) + " → LC3 " + formatKhz(liveSr) + "/" + liveBits + "b";
+            } else if (castNativeExact) {
+                bpMode = "NATIVE_CAST";
+                bpStatus = hasFx ? ("CAST · " + fxShort) : "CAST 1:1";
+                bpReason = "Wireless Display Miracast 1:1" + fxSuffix + " • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
+                        + " " + formatKhz(trackSr) + " → Cast " + formatKhz(liveSr) + "/" + liveBits + "b";
+            } else if (castMaxCapMatch) {
+                bpMode = "MAX_CAST";
+                bpStatus = hasFx ? ("CAST · " + fxShort) : "CAST 48k";
+                bpReason = "Wireless Display Miracast Max Rate" + fxSuffix + " • " + (srcLabel.isEmpty() ? "Audio" : srcLabel)
+                        + " " + formatKhz(trackSr) + " → Cast " + formatKhz(liveSr) + "/" + liveBits + "b";
             } else if (spkNativeExact) {
                 bpMode = "NATIVE_SPK";
                 bpStatus = hasFx ? ("1:1 · " + fxShort) : "1:1 NATIVE";
@@ -2453,6 +2480,11 @@ public final class AudioRouterDaemon {
                 bpStatus = "LC3 DSP";
                 bpReason = "LE Audio LC3 " + formatKhz(liveSr)
                         + (trackSr > 0 ? (" • Source: " + (srcLabel.isEmpty() ? "" : srcLabel + " ") + formatKhz(trackSr) + "/" + trackBits + "b") : "");
+            } else if (isCast) {
+                bpMode = "MIXER";
+                bpStatus = "CAST 48k";
+                bpReason = "Wireless Display Miracast 48 kHz"
+                        + (trackSr > 0 ? (" • Source: " + (srcLabel.isEmpty() ? "" : srcLabel + " ") + formatKhz(trackSr) + "/" + trackBits + "b") : "");
             } else {
                 bpMode = "MIXER";
                 bpStatus = "48k DSP";
@@ -2465,6 +2497,8 @@ public final class AudioRouterDaemon {
                 pipeline = codecName + " • " + pipeline;
             } else if (isPlaying && isBle) {
                 pipeline = "LC3 HW Offload • " + pipeline;
+            } else if (isPlaying && isCast) {
+                pipeline = "Wireless Display (Miracast) • " + pipeline;
             } else if (isPlaying && usbTrueBypass) {
                 pipeline = "USB Bit-Perfect Bypass";
             } else if (isPlaying && autoBp && usbNativeZeroResample) {
@@ -2495,7 +2529,7 @@ public final class AudioRouterDaemon {
             } else if (isBt && btInfo.optInt("sinkDelayMs", 0) > 0) {
                 outLatMs = btInfo.optInt("sinkDelayMs", 0);
             } else if (outLatMs <= 0 && isPlaying) {
-                outLatMs = isUsb ? 25 : (isBle ? 45 : (isBt ? 220 : 20));
+                outLatMs = isUsb ? 25 : (isBle ? 45 : (isCast ? 45 : (isBt ? 220 : 20)));
             }
 
             t.put("activeEffect", activeFx);
@@ -2518,6 +2552,14 @@ public final class AudioRouterDaemon {
         // Prefer the device currently playing audio that belongs to the global default / primary stream!
         AudioDeviceInfo sysPrimary = resolvePrimarySystemOutputDevice();
         if (!sPlayingApps.isEmpty()) {
+            // If any playing app is actively casting via Wireless Display (Miracast), prioritize it!
+            for (PlayingAppInfo app : sPlayingApps.values()) {
+                if (app.routedDeviceType == 25) {
+                    AudioDeviceInfo castDev = findDevice(AudioManager.GET_DEVICES_OUTPUTS,
+                            app.routedDeviceType, app.routedDeviceAddr);
+                    if (castDev != null) return castDev;
+                }
+            }
             // If any playing app is on sysPrimary, return sysPrimary first
             String sysKey = sysPrimary != null ? deviceKeyOf(sysPrimary.getType(), sysPrimary.getAddress()) : "";
             for (PlayingAppInfo app : sPlayingApps.values()) {
@@ -3952,6 +3994,7 @@ public final class AudioRouterDaemon {
             case AudioDeviceInfo.TYPE_WIRED_HEADPHONES:
                 return base.isEmpty() ? "Wired Headphones" : base;
             case AudioDeviceInfo.TYPE_HDMI: return "HDMI Audio";
+            case 25: return "Wireless Display";
             default: return base.isEmpty() ? deviceTypeLabel(d.getType()) : base;
         }
     }
@@ -3984,6 +4027,7 @@ public final class AudioRouterDaemon {
             case AudioDeviceInfo.TYPE_WIRED_HEADPHONES:
                 return base.isEmpty() ? "Wired Audio" : base;
             case AudioDeviceInfo.TYPE_HDMI: return "HDMI / DisplayPort Audio";
+            case 25: return "Wireless Display (Miracast)";
             default: return base.isEmpty() ? deviceTypeLabel(d.getType()) : base;
         }
     }
@@ -4002,6 +4046,7 @@ public final class AudioRouterDaemon {
             case AudioDeviceInfo.TYPE_WIRED_HEADSET:
             case AudioDeviceInfo.TYPE_WIRED_HEADPHONES: return "Wired";
             case AudioDeviceInfo.TYPE_HDMI: return "HDMI";
+            case 25: return "Wireless Display";
             default: return "Type " + type;
         }
     }

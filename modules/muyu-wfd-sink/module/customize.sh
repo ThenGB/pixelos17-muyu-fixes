@@ -1,6 +1,6 @@
 #!/system/bin/sh
 ui_print "================================================="
-ui_print "  Muyu Wireless Display Receiver (Sink) v1.0.0"
+ui_print "  Muyu Wireless Display Receiver (Sink) v1.1.0"
 ui_print "================================================="
 ui_print "- Staging WFD Sink UID-1000 P2P daemon (sinkd.jar)"
 ui_print "- Staging Wireless Display Receiver app (MuyuWfdSink.apk)"

@@ -4,11 +4,13 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.*;
@@ -72,8 +74,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private LinearLayout mHudBar;
     private TextView mHudTitle;
     private TextView mHudStats;
+    private TextView mHudOrientBtn;
     private TextView mHudScaleBtn;
     private TextView mHudMuteBtn;
+    private int mOrientMode = 0; // 0=Auto, 1=Landscape, 2=Portrait
     private boolean mHudVisible = true;
     private final Runnable mHideHudRunnable = () -> setHudVisible(false);
 
@@ -88,6 +92,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private volatile int mPendingDirectPort = 7236;
     private volatile int mVideoW = 1920;
     private volatile int mVideoH = 1080;
+    private volatile int mSavedWifiDisplayOn = -1;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -149,6 +154,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if (!SinkPrefs.isKeepInBackground(this)) {
             // Restore tablet back to normal Miracast Source mode cleanly when app closes!
             mIo.submit(DaemonClient::stop);
+            setWifiDisplayArbitration(false);
             WfdSinkService.update(this, false, null);
         }
         mIo.shutdown();
@@ -383,8 +389,8 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             });
         cfgCard.addView(makeDivider());
 
-        mSwUibc = addSwitchRow(cfgCard, "Touch Control Back-Channel (UIBC)",
-            "Touch the tablet screen to control supported phones",
+        mSwUibc = addSwitchRow(cfgCard, "Input Control Back-Channel (UIBC)",
+            "Touch, keyboard & trackpad control on supported phones",
             SinkPrefs.isUibcEnabled(this),
             v -> SinkPrefs.setUibcEnabled(this, v));
         cfgCard.addView(makeDivider());
@@ -468,6 +474,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         hudTextCol.addView(mHudStats);
         mHudBar.addView(hudTextCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        mHudOrientBtn = makePillButton("Auto", 0xFF232C3F, COL_TEXT_PRI);
+        mHudOrientBtn.setOnClickListener(v -> {
+            mOrientMode = (mOrientMode + 1) % 3;
+            applyStageOrientation();
+            scheduleHudAutoHide();
+        });
+
         mHudScaleBtn = makePillButton(SinkPrefs.getScaleMode(this) == SinkPrefs.SCALE_FILL ? "Fill" : "Fit",
             0xFF232C3F, COL_TEXT_PRI);
         mHudScaleBtn.setOnClickListener(v -> {
@@ -495,12 +508,13 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         spLp.leftMargin = dp(8);
+        mHudBar.addView(mHudOrientBtn, spLp);
         mHudBar.addView(mHudScaleBtn, spLp);
         mHudBar.addView(mHudMuteBtn, spLp);
         mHudBar.addView(hudDiscBtn, spLp);
 
         FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(
-            Math.min(screenW - dp(32), dp(700)), ViewGroup.LayoutParams.WRAP_CONTENT);
+            Math.min(screenW - dp(32), dp(780)), ViewGroup.LayoutParams.WRAP_CONTENT);
         hudLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
         hudLp.topMargin = dp(24);
         mStageContainer.addView(mHudBar, hudLp);
@@ -529,6 +543,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         mSuppressToggleCb = false;
 
         if (enable) {
+            setWifiDisplayArbitration(true);
             mRadarView.setMode(RadarPulseView.MODE_DISCOVERABLE);
             mStatusBadge.setText("STARTING");
             mStatusHeadline.setText("Enabling Miracast Receiver...");
@@ -553,9 +568,25 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             mStatusSub.setText("Turn ON the Receiver toggle above to make this tablet discoverable for Miracast / Magic Cast.");
             mIo.submit(() -> {
                 DaemonClient.Status st = DaemonClient.stop();
+                setWifiDisplayArbitration(false);
                 mMain.post(() -> applyDaemonStatus(st));
             });
         }
+    }
+
+    private void setWifiDisplayArbitration(boolean sinkOn) {
+        try {
+            if (sinkOn) {
+                if (mSavedWifiDisplayOn < 0) {
+                    mSavedWifiDisplayOn = Settings.Global.getInt(getContentResolver(), "wifi_display_on", 1);
+                }
+                Settings.Global.putInt(getContentResolver(), "wifi_display_on", 0);
+            } else if (mSavedWifiDisplayOn >= 0) {
+                int restore = mSavedWifiDisplayOn;
+                mSavedWifiDisplayOn = -1;
+                Settings.Global.putInt(getContentResolver(), "wifi_display_on", restore);
+            }
+        } catch (Throwable ignored) {}
     }
 
     private final Runnable mPollRunnable = () -> {
@@ -678,6 +709,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private void exitCastStage() {
         mPendingDirectHost = null;
         mActiveSessionKey = "";
+        mOrientMode = 0;
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        if (mHudOrientBtn != null) {
+            mHudOrientBtn.setText("Auto");
+            mHudOrientBtn.setTextColor(COL_TEXT_PRI);
+        }
         mStageContainer.setVisibility(View.GONE);
         mLobbyContainer.setVisibility(View.VISIBLE);
         setImmersiveMode(false);
@@ -686,6 +723,50 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         } else if (mReceiverOn) {
             WfdSinkService.update(this, true, "Discoverable as " + SinkPrefs.getDeviceName(this));
         }
+    }
+
+    private void applyStageOrientation() {
+        if (mOrientMode == 1) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            mHudOrientBtn.setText("Land");
+            mHudOrientBtn.setTextColor(COL_ACCENT);
+        } else if (mOrientMode == 2) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
+            mHudOrientBtn.setText("Port");
+            mHudOrientBtn.setTextColor(COL_ACCENT);
+        } else {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+            mHudOrientBtn.setText("Auto");
+            mHudOrientBtn.setTextColor(COL_TEXT_PRI);
+        }
+        mMain.postDelayed(this::applyVideoAspectLayout, 180);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (mStageContainer != null && mStageContainer.getVisibility() == View.VISIBLE) {
+            int kc = event.getKeyCode();
+            // Never intercept hardware volume/power/mute keys
+            if (kc != KeyEvent.KEYCODE_VOLUME_UP && kc != KeyEvent.KEYCODE_VOLUME_DOWN
+                    && kc != KeyEvent.KEYCODE_VOLUME_MUTE && kc != KeyEvent.KEYCODE_POWER) {
+                MiracastSession sess = mActiveSession;
+                if (sess != null && SinkPrefs.isUibcEnabled(this) && sess.dispatchKeyEvent(event)) {
+                    return true;
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent ev) {
+        if (mStageContainer != null && mStageContainer.getVisibility() == View.VISIBLE) {
+            MiracastSession sess = mActiveSession;
+            if (sess != null && SinkPrefs.isUibcEnabled(this) && sess.dispatchGenericMotion(ev)) {
+                return true;
+            }
+        }
+        return super.dispatchGenericMotionEvent(ev);
     }
 
     @SuppressWarnings("deprecation")

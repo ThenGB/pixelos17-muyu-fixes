@@ -5,7 +5,7 @@ LOG="/data/local/tmp/muyu_wfd_sinkd.log"
 APK="$MODDIR/app/MuyuWfdSink.apk"
 DAEMON_JAR="$MODDIR/daemon/sinkd.jar"
 PKG="com.muyu.wfdsink"
-TARGET_VER="100"
+TARGET_VER="110"
 
 # Wait for boot completion
 TRIES=0
@@ -26,6 +26,7 @@ if [ -f "$APK" ] && ( ! pm path "$PKG" >/dev/null 2>&1 || [ "$NEW_SHA" != "$OLD_
   fi
 fi
 pm grant "$PKG" android.permission.POST_NOTIFICATIONS 2>/dev/null || true
+pm grant "$PKG" android.permission.WRITE_SECURE_SETTINGS 2>/dev/null || true
 
 # 2. Launch UID-1000 WFD Sink P2P Controller Daemon (0% idle CPU, blocks on ServerSocket.accept)
 if [ -f "$DAEMON_JAR" ]; then

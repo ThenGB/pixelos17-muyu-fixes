@@ -264,6 +264,15 @@ public final class MiracastRtspClient {
               .append(ceaMask).append(' ').append(vesaMask).append(' ').append(hhMask)
               .append(" 00 0000 0000 00 none none\r\n");
         }
+        if (lower.contains("wfd2_video_formats")) {
+            // Wi-Fi Display R2: advertise H.264 (01) + H.265/HEVC Main (02) up to 1080p60
+            sb.append("wfd2_video_formats: 00 00 01 ")
+              .append(profileMask).append(' ').append(levelMask).append(' ')
+              .append(ceaMask).append(' ').append(vesaMask).append(' ').append(hhMask)
+              .append(" 00 0000 0000 00 none none, 02 01 04 ")
+              .append(ceaMask).append(' ').append(vesaMask).append(' ').append(hhMask)
+              .append(" 00 0000 0000 00 none none\r\n");
+        }
         if (lower.contains("wfd_audio_codecs")) {
             sb.append("wfd_audio_codecs: LPCM 00000003 00, AAC 00000001 00\r\n");
         }
@@ -318,12 +327,14 @@ public final class MiracastRtspClient {
             } else if (low.startsWith("wfd_audio_codecs:")) {
                 isLpcm = low.contains("lpcm");
                 sawFormats = true;
-            } else if (low.startsWith("wfd_video_formats:")) {
+            } else if (low.startsWith("wfd_video_formats:") || low.startsWith("wfd2_video_formats:")) {
                 sawFormats = true;
-                String[] parts = line.substring(18).trim().split("\\s+");
-                if (parts.length >= 7) {
-                    long cea = parseHex(parts[4]);
-                    long vesa = parseHex(parts[5]);
+                int colon = line.indexOf(':');
+                String[] parts = line.substring(colon + 1).trim().split("\\s+");
+                int ceaIdx = low.startsWith("wfd2_") ? 5 : 4;
+                if (parts.length > ceaIdx + 1) {
+                    long cea = parseHex(parts[ceaIdx]);
+                    long vesa = parseHex(parts[ceaIdx + 1]);
                     if ((cea & 0x0100L) != 0) { width = 1920; height = 1080; fps = 60; }
                     else if ((cea & 0x0080L) != 0) { width = 1920; height = 1080; fps = 30; }
                     else if ((cea & 0x0040L) != 0) { width = 1280; height = 720; fps = 60; }

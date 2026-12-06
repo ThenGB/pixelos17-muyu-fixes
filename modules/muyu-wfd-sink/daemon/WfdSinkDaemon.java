@@ -62,7 +62,9 @@ public class WfdSinkDaemon {
     private static volatile String sPendingPeerName = "";
     private static volatile String sPendingPeerMac = "";
     private static volatile String sLastError = "";
-    private static volatile String sSavedWifiDisplayOn = null;
+    private static volatile boolean sSinkArmed = false;
+    private static volatile boolean sApproverPending = false;
+    private static volatile long sLastGuardMs = 0L;
     private static volatile long sStateSeq = 1;
 
     private static final ExecutorService sIpResolverExec = Executors.newSingleThreadExecutor();
@@ -130,9 +132,12 @@ public class WfdSinkDaemon {
                 String name = m.getName();
                 if ("onAttached".equals(name)) {
                     sApproverAttached = true;
+                    sApproverPending = false;
                     log("ExternalApprover attached: " + (a != null && a.length > 0 ? a[0] : ""));
                 } else if ("onDetached".equals(name)) {
-                    sApproverAttached = false;
+                    sApproverPending = false;
+                    int reason = (a != null && a.length >= 2 && a[1] instanceof Integer) ? (Integer) a[1] : -1;
+                    if (reason != 2) sApproverAttached = false;
                     log("ExternalApprover detached: " + Arrays.toString(a));
                 } else if ("onConnectionRequested".equals(name) && a != null && a.length >= 3) {
                     handleConnectionRequested((Integer) a[0], a[1], a[2]);
@@ -332,6 +337,21 @@ public class WfdSinkDaemon {
                 if (st == 2 && sEnabled && !sGroupFormed) {
                     postMainDelayed(WfdSinkDaemon::applySinkAdvertising, 250);
                 }
+            } else if ("onDeviceConfigurationChanged".equals(method) && args != null && args.length > 0 && args[0] != null) {
+                // Auto-Guard: only once initial PRIMARY_SINK is armed, if anything drifts WFD IE away, re-assert (debounced)!
+                if (sEnabled && sSinkArmed && !sGroupFormed) {
+                    try {
+                        Object wfd = args[0].getClass().getMethod("getWfdInfo").invoke(args[0]);
+                        int devType = (wfd != null) ? (Integer) wfd.getClass().getMethod("getDeviceType").invoke(wfd) : -1;
+                        boolean wfdEn = (wfd != null) && (Boolean) wfd.getClass().getMethod("isEnabled").invoke(wfd);
+                        long now = System.currentTimeMillis();
+                        if ((!wfdEn || devType != WFD_DEVICE_TYPE_PRIMARY_SINK) && (now - sLastGuardMs) > 1500L) {
+                            sLastGuardMs = now;
+                            log("WFD IE drift detected (enabled=" + wfdEn + " type=" + devType + ") -> re-asserting PRIMARY_SINK");
+                            postMainDelayed(WfdSinkDaemon::applySinkAdvertising, 250);
+                        }
+                    } catch (Throwable ignored) {}
+                }
             }
         } catch (Throwable t) {
             log("handleP2pListenerEvent err: " + t);
@@ -525,16 +545,11 @@ public class WfdSinkDaemon {
             if (name != null && !name.trim().isEmpty()) sDeviceName = name.trim();
             sAutoAccept = autoAccept;
             sEnabled = true;
+            sSinkArmed = false;
             sLastError = "";
             sP2pState = "STARTING";
             sStateSeq++;
         }
-        // Save global wifi_display_on once and temporarily set 0 so WifiDisplayController doesn't fight WFD IE
-        if (sSavedWifiDisplayOn == null) {
-            String cur = readSetting("global", "wifi_display_on");
-            sSavedWifiDisplayOn = (cur != null && !cur.isEmpty() && !"null".equals(cur)) ? cur : "1";
-        }
-        writeSetting("global", "wifi_display_on", "0");
 
         postMain(() -> {
             try {
@@ -574,15 +589,19 @@ public class WfdSinkDaemon {
             sWfdInfoCls.getMethod("setControlPort", int.class).invoke(wfd, 7236);
             sWfdInfoCls.getMethod("setMaxThroughput", int.class).invoke(wfd, 300);
             sMgrCls.getMethod("setWfdInfo", sChanCls, sWfdInfoCls, sActLstCls)
-                .invoke(sP2pMgr, sChannel, wfd, makeActionListener("setWfdInfo(PRIMARY_SINK)", null));
+                .invoke(sP2pMgr, sChannel, wfd, makeActionListener("setWfdInfo(PRIMARY_SINK)", () -> {
+                    sSinkArmed = true;
+                }));
 
             // 4. Attach wildcard ExternalApprover for seamless incoming P2P connection handling
-            if (!sApproverAttached) {
+            if (!sApproverAttached && !sApproverPending) {
                 try {
+                    sApproverPending = true;
                     Object bcast = sMacCls.getField("BROADCAST_ADDRESS").get(null);
                     sMgrCls.getMethod("addExternalApprover", sChanCls, sMacCls, sExtAppCls)
                         .invoke(sP2pMgr, sChannel, bcast, sApproverProxy);
                 } catch (Throwable t) {
+                    sApproverPending = false;
                     log("addExternalApprover warn: " + t);
                 }
             }
@@ -621,7 +640,9 @@ public class WfdSinkDaemon {
     }
 
     private static void stopSink() {
+        final boolean hadGroup;
         synchronized (LOCK) {
+            hadGroup = sGroupFormed;
             sEnabled = false;
             sDiscoverable = false;
             sGroupFormed = false;
@@ -638,20 +659,24 @@ public class WfdSinkDaemon {
         if (sIpResolveTask != null) sIpResolveTask.cancel(true);
 
         postMain(() -> {
+            sSinkArmed = false;
             try {
                 ensureChannel();
-                if (sApproverAttached) {
+                if (sApproverAttached || sApproverPending) {
                     try {
                         Object bcast = sMacCls.getField("BROADCAST_ADDRESS").get(null);
                         sMgrCls.getMethod("removeExternalApprover", sChanCls, sMacCls, sActLstCls)
                             .invoke(sP2pMgr, sChannel, bcast, makeActionListener("removeApprover", null));
                     } catch (Throwable ignored) {}
                     sApproverAttached = false;
+                    sApproverPending = false;
                 }
                 sMgrCls.getMethod("stopListening", sChanCls, sActLstCls)
                     .invoke(sP2pMgr, sChannel, makeActionListener("stopListening", null));
-                sMgrCls.getMethod("removeGroup", sChanCls, sActLstCls)
-                    .invoke(sP2pMgr, sChannel, makeActionListener("removeGroup", null));
+                if (hadGroup) {
+                    sMgrCls.getMethod("removeGroup", sChanCls, sActLstCls)
+                        .invoke(sP2pMgr, sChannel, makeActionListener("removeGroup", null));
+                }
                 try {
                     sMgrCls.getMethod("setMiracastMode", int.class).invoke(sP2pMgr, MIRACAST_DISABLED);
                 } catch (Throwable ignored) {}
@@ -667,10 +692,6 @@ public class WfdSinkDaemon {
                     .invoke(sP2pMgr, sChannel, wfd, makeActionListener("restoreSourceWfdInfo", null));
             } catch (Throwable t) {
                 log("stopSink err: " + t);
-            }
-            if (sSavedWifiDisplayOn != null) {
-                writeSetting("global", "wifi_display_on", sSavedWifiDisplayOn);
-                sSavedWifiDisplayOn = null;
             }
         });
     }
@@ -693,22 +714,27 @@ public class WfdSinkDaemon {
 
     private static String readSetting(String ns, String key) {
         try {
-            Process p = Runtime.getRuntime().exec(new String[]{"settings", "get", ns, key});
-            BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            String line = br.readLine();
-            br.close();
-            p.waitFor();
-            return line != null ? line.trim() : null;
+            Object cr = sCtx.getClass().getMethod("getContentResolver").invoke(sCtx);
+            Class<?> globalCls = Class.forName("android.provider.Settings$Global");
+            Class<?> crCls = Class.forName("android.content.ContentResolver");
+            String val = (String) globalCls.getMethod("getString", crCls, String.class).invoke(null, cr, key);
+            return val != null ? val.trim() : null;
         } catch (Throwable t) {
+            log("readSetting(" + key + ") err: " + t);
             return null;
         }
     }
 
     private static void writeSetting(String ns, String key, String val) {
         try {
-            Process p = Runtime.getRuntime().exec(new String[]{"settings", "put", ns, key, val});
-            p.waitFor();
-        } catch (Throwable ignored) {}
+            Object cr = sCtx.getClass().getMethod("getContentResolver").invoke(sCtx);
+            Class<?> globalCls = Class.forName("android.provider.Settings$Global");
+            Class<?> crCls = Class.forName("android.content.ContentResolver");
+            boolean ok = (Boolean) globalCls.getMethod("putString", crCls, String.class, String.class).invoke(null, cr, key, val);
+            log("Settings.Global.putString(" + key + "=" + val + ") -> " + ok);
+        } catch (Throwable t) {
+            log("writeSetting(" + key + "=" + val + ") err: " + t);
+        }
     }
 
     // ==================== Lightweight Loopback HTTP/JSON Control Server ====================

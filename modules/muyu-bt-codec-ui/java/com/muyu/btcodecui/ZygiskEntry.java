@@ -73,6 +73,8 @@ public final class ZygiskEntry {
 
     private static final long R2_2_MASK = 0x00003000L;
     private static final long R2_2_AVAILABLE = 0x00002000L;
+    private static final long APTX_MODE_LOW_LATENCY = 1002L;
+    private static final long APTX_MODE_ULTRA_LOW_LATENCY = 1003L;
 
     private static final String PREF_KEY_CODEC_SWITCHER = "muyu_bt_codec_switcher";
     private static final String PREF_KEY_HD_AUDIO = "A2dpProfileHighQualityAudio";
@@ -83,6 +85,8 @@ public final class ZygiskEntry {
     private static final Set<Activity> sResumedActivities =
             Collections.newSetFromMap(new WeakHashMap<Activity, Boolean>());
 
+    private static volatile boolean sLastHadBtFragment = false;
+
     private static final Runnable sPollRunnable = new Runnable() {
         @Override
         public void run() {
@@ -92,7 +96,7 @@ public final class ZygiskEntry {
                 Log.w(TAG, "poll refresh error", t);
             }
             if (!sResumedActivities.isEmpty()) {
-                sMain.postDelayed(this, 800);
+                sMain.postDelayed(this, sLastHadBtFragment ? 900L : 2500L);
             }
         }
     };
@@ -214,19 +218,22 @@ public final class ZygiskEntry {
     }
 
     private static void refreshAllResumedActivities() {
+        boolean foundBt = false;
         List<Activity> copy = new ArrayList<Activity>(sResumedActivities);
         for (Activity activity : copy) {
             if (activity == null || activity.isFinishing() || activity.isDestroyed()) continue;
-            processActivity(activity);
+            if (processActivity(activity)) foundBt = true;
         }
+        sLastHadBtFragment = foundBt;
     }
 
-    private static void processActivity(Activity activity) {
+    private static boolean processActivity(Activity activity) {
+        boolean foundBt = false;
         try {
             Method getSfm = findMethod(activity.getClass(), "getSupportFragmentManager");
-            if (getSfm == null) return;
+            if (getSfm == null) return false;
             Object fm = getSfm.invoke(activity);
-            if (fm == null) return;
+            if (fm == null) return false;
             List<Object> fragments = new ArrayList<Object>();
             collectFragmentsRecursive(fm, fragments);
             for (Object frag : fragments) {
@@ -237,15 +244,18 @@ public final class ZygiskEntry {
                 String clsName = frag.getClass().getName();
                 if (clsName.contains("BluetoothDeviceDetailsFragment")) {
                     enhanceDeviceDetailsFragment(activity, frag);
+                    foundBt = true;
                 } else if (clsName.contains("ConnectedDevice")
                         || clsName.contains("BluetoothDashboard")
                         || clsName.contains("PreviouslyConnected")) {
                     enhanceDeviceListFragment(frag);
+                    foundBt = true;
                 }
             }
         } catch (Throwable t) {
             Log.w(TAG, "processActivity error", t);
         }
+        return foundBt;
     }
 
     private static void collectFragmentsRecursive(Object fm, List<Object> out) {
@@ -538,10 +548,18 @@ public final class ZygiskEntry {
         final int sampleRate;
         final int bitsPerSample;
         final int channelMode;
+        final long codecSpecific1;
         final boolean active;
 
         CodecOption(String label, boolean isLeAudio, int codecType, long codecId, String codecName,
                     Object nativeCodecTypeObj, int sampleRate, int bitsPerSample, int channelMode, boolean active) {
+            this(label, isLeAudio, codecType, codecId, codecName, nativeCodecTypeObj,
+                    sampleRate, bitsPerSample, channelMode, 0L, active);
+        }
+
+        CodecOption(String label, boolean isLeAudio, int codecType, long codecId, String codecName,
+                    Object nativeCodecTypeObj, int sampleRate, int bitsPerSample, int channelMode,
+                    long codecSpecific1, boolean active) {
             this.label = label;
             this.isLeAudio = isLeAudio;
             this.codecType = codecType;
@@ -551,6 +569,7 @@ public final class ZygiskEntry {
             this.sampleRate = sampleRate;
             this.bitsPerSample = bitsPerSample;
             this.channelMode = channelMode;
+            this.codecSpecific1 = codecSpecific1;
             this.active = active;
         }
     }
@@ -626,23 +645,30 @@ public final class ZygiskEntry {
                 boolean has96 = (capSr & SAMPLE_RATE_96000) != 0;
                 boolean has48 = (capSr & SAMPLE_RATE_48000) != 0;
 
+                long curSpec1 = (!leConnected && currentConfig != null) ? getLongNoArg(currentConfig, "getCodecSpecific1") : 0L;
+                boolean curIsUll = curAptxAdaptive && curSpec1 == APTX_MODE_ULTRA_LOW_LATENCY;
+                boolean curIsLl = curAptxAdaptive && curSpec1 == APTX_MODE_LOW_LATENCY;
+
                 if (has44) {
-                    boolean act = curAptxAdaptive && curSr == SAMPLE_RATE_44100;
+                    boolean act = curAptxAdaptive && !curIsUll && !curIsLl && curSr == SAMPLE_RATE_44100;
                     out.add(new CodecOption("aptX Lossless (44.1 kHz / 24-bit)", false,
                             capType, CODEC_ID_APTX_ADAPTIVE, "aptX Adaptive", extType,
-                            SAMPLE_RATE_44100, BITS_24, CHANNEL_STEREO, act));
+                            SAMPLE_RATE_44100, BITS_24, CHANNEL_STEREO, 0L, act));
                 }
                 if (has96) {
-                    boolean act = curAptxAdaptive && curSr == SAMPLE_RATE_96000;
+                    boolean act = curAptxAdaptive && !curIsUll && !curIsLl && curSr == SAMPLE_RATE_96000;
                     out.add(new CodecOption("aptX Adaptive (96 kHz / 24-bit)", false,
                             capType, CODEC_ID_APTX_ADAPTIVE, "aptX Adaptive", extType,
-                            SAMPLE_RATE_96000, BITS_24, CHANNEL_STEREO, act));
+                            SAMPLE_RATE_96000, BITS_24, CHANNEL_STEREO, 0L, act));
                 }
                 if (has48) {
-                    boolean act = curAptxAdaptive && curSr == SAMPLE_RATE_48000;
+                    boolean act = curAptxAdaptive && !curIsUll && !curIsLl && curSr == SAMPLE_RATE_48000;
                     out.add(new CodecOption("aptX Adaptive (48 kHz / 24-bit)", false,
                             capType, CODEC_ID_APTX_ADAPTIVE, "aptX Adaptive", extType,
-                            SAMPLE_RATE_48000, BITS_24, CHANNEL_STEREO, act));
+                            SAMPLE_RATE_48000, BITS_24, CHANNEL_STEREO, 0L, act));
+                    out.add(new CodecOption("aptX Adaptive ULL (48 kHz / Low Latency)", false,
+                            capType, CODEC_ID_APTX_ADAPTIVE, "aptX Adaptive", extType,
+                            SAMPLE_RATE_48000, BITS_24, CHANNEL_STEREO, APTX_MODE_ULTRA_LOW_LATENCY, curIsUll));
                 }
             }
 
@@ -781,7 +807,7 @@ public final class ZygiskEntry {
                 opt.sampleRate,
                 opt.bitsPerSample,
                 opt.channelMode,
-                0L, 0L, 0L, 0L
+                opt.codecSpecific1, 0L, 0L, 0L
         );
 
         Method setPref = findMethod(a2dpService.getClass(), "setCodecConfigPreference", BluetoothDevice.class, cfgClass);
@@ -877,6 +903,13 @@ public final class ZygiskEntry {
     private static String formatShortCodecName(Object cfg) {
         if (isAptxAdaptive(cfg)) {
             int sr = getIntNoArg(cfg, "getSampleRate");
+            long spec1 = getLongNoArg(cfg, "getCodecSpecific1");
+            if (spec1 == APTX_MODE_ULTRA_LOW_LATENCY) {
+                return "aptX Adaptive ULL";
+            }
+            if (spec1 == APTX_MODE_LOW_LATENCY) {
+                return "aptX Adaptive LL";
+            }
             if (isR22Lossless(cfg) && sr == SAMPLE_RATE_44100) {
                 return "aptX Lossless";
             }

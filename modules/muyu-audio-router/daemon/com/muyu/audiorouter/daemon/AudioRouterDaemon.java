@@ -1316,10 +1316,11 @@ public final class AudioRouterDaemon {
 
             Pattern pLat = Pattern.compile("latency=([0-9]+(?:\\.[0-9]+)?)\\s*ms");
             Pattern pSr = Pattern.compile("Sample rate:\\s*(\\d+)\\s*Hz");
+            Pattern pWriteLat = Pattern.compile("Threadloop write latency stats:\\s*ave=([0-9]+(?:\\.[0-9]+)?)");
             // Verified against Android 17 (PixelOS 17 muyu) dumpsys media.audio_flinger:
-            //  Id  Active  pid/uid  Session  PortId  State  Flags  Format(8hex)  ChMask(8hex)  SRate  ST  Usg  ...  BitPerfect  InternalMute
+            //  Id  Active  pid/uid  Session  PortId  State  Flags  Format(8hex)  ChMask(8hex)  SRate  ST  Usg  ...  BitPerfect  InternalMute  Latency
             Pattern pTrackRow = Pattern.compile(
-                    "\\s+(\\d+)\\s+(yes|no)\\s+\\d+/\\s*(\\d+)\\s+\\d+\\s+\\d+\\s+\\S+\\s+0x[0-9a-fA-F]+\\s+([0-9a-fA-F]{8})\\s+([0-9a-fA-F]{8})\\s+(\\d{4,6})\\s+(\\d+)\\s+(\\d+)\\s+.*?\\s+(true|false)\\s+(true|false)\\s+");
+                    "\\s+(\\d+)\\s+(yes|no)\\s+\\d+/\\s*(\\d+)\\s+\\d+\\s+\\d+\\s+\\S+\\s+0x[0-9a-fA-F]+\\s+([0-9a-fA-F]{8})\\s+([0-9a-fA-F]{8})\\s+(\\d{4,6})\\s+(\\d+)\\s+(\\d+)\\s+.*?\\s+(true|false)\\s+(true|false)\\s+([0-9]+(?:\\.[0-9]+)?)?");
 
             while ((line = br.readLine()) != null) {
                 // STOP immediately at historical closed threads ("- Output thread ..." / "Previous threads")
@@ -1411,6 +1412,14 @@ public final class AudioRouterDaemon {
                     } else if (t.contains("latency=")) {
                         Matcher m = pLat.matcher(t);
                         if (m.find()) curLat = Math.round(Float.parseFloat(m.group(1)));
+                    } else if (t.startsWith("Threadloop write latency stats:")) {
+                        if (curLat <= 0) {
+                            Matcher mw = pWriteLat.matcher(t);
+                            if (mw.find()) {
+                                int wl = Math.round(Float.parseFloat(mw.group(1)));
+                                if (wl > 0 && wl < 2000) curLat = wl;
+                            }
+                        }
                     } else if (line.contains("/") && line.contains(" yes ")) {
                         Matcher mt = pTrackRow.matcher(line);
                         if (mt.find()) {
@@ -1422,6 +1431,13 @@ public final class AudioRouterDaemon {
                             int tSr = Integer.parseInt(mt.group(6));
                             int tUsg = Integer.parseInt(mt.group(8));
                             boolean tBp = "true".equals(mt.group(9));
+                            String tLatStr = mt.group(11);
+                            if (curLat <= 0 && tLatStr != null && !tLatStr.isEmpty()) {
+                                try {
+                                    int tl = Math.round(Float.parseFloat(tLatStr));
+                                    if (tl > 0 && tl < 2000) curLat = tl;
+                                } catch (Throwable ignored) {}
+                            }
                             int tEnc = nativeFormatHexToJavaEncoding(fmtHex);
                             int tBits = nativeFormatHexToBits(fmtHex);
                             int tCh = nativeChMaskHexToJava(chHex);
@@ -2222,9 +2238,8 @@ public final class AudioRouterDaemon {
         JSONObject t = new JSONObject();
         try {
             boolean isPlaying = !sPlayingApps.isEmpty() || !sFlingerTracksByUid.isEmpty();
-            if (isPlaying) {
-                probeAudioFlingerTelemetryIfNeeded(false);
-            } else if ((System.currentTimeMillis() - sLastTelemetryProbeMs) >= 2500L) {
+            long staleMs = isPlaying ? 1600L : 3500L;
+            if ((System.currentTimeMillis() - sLastTelemetryProbeMs) >= staleMs) {
                 sHttpPool.execute(new Runnable() {
                     @Override public void run() { probeAudioFlingerTelemetryIfNeeded(false); }
                 });
@@ -2436,8 +2451,18 @@ public final class AudioRouterDaemon {
             t.put("bitPerfectMode", bpMode);
             t.put("bitPerfectStatus", bpStatus);
             t.put("bitPerfectReason", bpReason);
+            int outLatMs = sCachedLatencyMs;
+            if (sGameModeEngaged && isBt) {
+                outLatMs = "ull".equals(sActiveLlTier) ? 45 : 80;
+            } else if (isBt && btInfo.optInt("sinkDelayMs", 0) > 0) {
+                outLatMs = btInfo.optInt("sinkDelayMs", 0);
+            } else if (outLatMs <= 0 && isPlaying) {
+                outLatMs = isUsb ? 25 : (isBle ? 45 : (isBt ? 220 : 20));
+            }
+
             t.put("activeEffect", activeFx);
-            t.put("latencyMs", sCachedLatencyMs);
+            t.put("selectableSampleRatesMask", isBt ? btInfo.optInt("selectableSampleRatesMask", 0) : 0);
+            t.put("latencyMs", outLatMs);
             t.put("lowLatencyMode", getLowLatencyMode());
             t.put("gameModeEngaged", sGameModeEngaged);
             t.put("requestBtLowLatency", sGameModeEngaged);
@@ -2945,8 +2970,8 @@ public final class AudioRouterDaemon {
             try {
                 Thread.sleep(550);
                 enforceAllPerAppVolumes(null);
-                if (!sPlayingApps.isEmpty()
-                        || (System.currentTimeMillis() - sLastTelemetryProbeMs) >= 2500L) {
+                long probeInterval = !sPlayingApps.isEmpty() ? 1600L : 3500L;
+                if ((System.currentTimeMillis() - sLastTelemetryProbeMs) >= probeInterval) {
                     probeAudioFlingerTelemetryIfNeeded(false);
                 }
                 evaluateLowLatencyGameSync(pm);
@@ -3242,8 +3267,29 @@ public final class AudioRouterDaemon {
             } else if ("/bt/live-state".equals(path) && "POST".equals(method)) {
                 JSONObject req = new JSONObject(body != null && !body.isEmpty() ? body : "{}");
                 if (req.optBoolean("connected", false) && req.has("codecType")) {
+                    // Preserve richer selectableSampleRatesMask if early Connecting push sent only 0x1
+                    int inMask = req.optInt("selectableSampleRatesMask", 0);
+                    int inCt = req.optInt("codecType", -1);
+                    String inAddr = req.optString("address", "");
+                    int prevMask = sPushedBtCodecInfo.optInt("selectableSampleRatesMask", 0);
+                    if (prevMask == 0 && sCachedBtDumpCodec.optInt("codecType", -1) == inCt) {
+                        prevMask = sCachedBtDumpCodec.optInt("selectableSampleRatesMask", 0);
+                    }
+                    if (Integer.bitCount(inMask) <= 1 && Integer.bitCount(prevMask) > 1
+                            && inCt == sPushedBtCodecInfo.optInt("codecType", inCt)
+                            && (inAddr.isEmpty() || inAddr.equals(sPushedBtCodecInfo.optString("address", inAddr)))) {
+                        req.put("selectableSampleRatesMask", prevMask);
+                    }
+                    // Carry forward sinkDelayMs from dumpsys if push doesn't include it
+                    if (req.optInt("sinkDelayMs", 0) <= 0 && sCachedBtDumpCodec.optInt("sinkDelayMs", 0) > 0) {
+                        req.put("sinkDelayMs", sCachedBtDumpCodec.optInt("sinkDelayMs", 0));
+                    }
                     sPushedBtCodecInfo = req;
                     sPushedBtCodecMs = System.currentTimeMillis();
+                    // Re-evaluate adaptive bit-perfect immediately when a richer rate mask arrives!
+                    if (Integer.bitCount(req.optInt("selectableSampleRatesMask", 0)) > 1 && !sPlayingApps.isEmpty()) {
+                        scheduleAdaptiveBitPerfectCheck(false);
+                    }
                 } else {
                     sPushedBtCodecInfo = new JSONObject();
                     sPushedBtCodecMs = 0L;
@@ -3623,10 +3669,32 @@ public final class AudioRouterDaemon {
             String line;
             String lastCodecLine = null;
             String lastSelectableLine = null;
+            boolean inMultiLineSelectable = false;
+            Map<Integer, Integer> liveSelectableByCodec = new HashMap<>();
             int delayTenthMs = 0;
             Pattern pDelay = Pattern.compile("Delay Reporting:\\s*(\\d+)");
             while ((line = br.readLine()) != null) {
                 String t = line.trim();
+                if (t.equals("mCodecsSelectableCapabilities:")) {
+                    inMultiLineSelectable = true;
+                    liveSelectableByCodec.clear();
+                    continue;
+                }
+                if (inMultiLineSelectable) {
+                    if (t.startsWith("{codecName:") && t.contains("mCodecType:")) {
+                        int capCt = extractIntRegex(t, "mCodecType:(\\d+)", -1);
+                        Matcher ms = Pattern.compile("mSampleRate:0x([0-9a-fA-F]+)").matcher(t);
+                        if (capCt >= 0 && ms.find()) {
+                            try {
+                                int mVal = Integer.parseInt(ms.group(1), 16);
+                                liveSelectableByCodec.put(capCt, mVal);
+                            } catch (Throwable ignored) {}
+                        }
+                        continue;
+                    } else {
+                        inMultiLineSelectable = false;
+                    }
+                }
                 if (t.startsWith("mCodecConfig: {") && !t.contains("mCodecType:1000000")) {
                     lastCodecLine = t;
                 } else if (t.contains("mCodecsSelectableCapabilities:[") && t.contains("mCodecType:")) {
@@ -3651,7 +3719,10 @@ public final class AudioRouterDaemon {
                 long spec4 = extractLongRegex(lastCodecLine, "mCodecSpecific4:(\\d+)", 0L);
                 String rawName = extractStrRegex(lastCodecLine, "codecName:([^,}]+)", codecTypeName(ct));
                 int selMask = 0;
-                if (lastSelectableLine != null && ct >= 0) {
+                Integer liveSel = liveSelectableByCodec.get(ct);
+                if (liveSel != null && liveSel > 0) {
+                    selMask = liveSel;
+                } else if (lastSelectableLine != null && ct >= 0) {
                     int sIdx = lastSelectableLine.indexOf("mCodecsSelectableCapabilities:[");
                     if (sIdx >= 0) {
                         String seg = lastSelectableLine.substring(sIdx);

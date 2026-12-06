@@ -471,6 +471,7 @@ public final class KbdOsdEntry {
                 if (intent == null || sHud == null) return;
                 long now = SystemClock.uptimeMillis();
                 sLastVolumeBroadcastMs = now;
+                if (sSidebar != null) sSidebar.syncMasterVolumeLive();
 
                 // Only update HUD if triggered by keyboard recently OR our Volume HUD is already open!
                 boolean kbdRecent = (now - sLastKbdVolumeMs) < SUPPRESS_WINDOW_MS;
@@ -3379,6 +3380,16 @@ public final class KbdOsdEntry {
                 mRect.set(cx - topBarW / 2f, barCy - topBarH / 2f, cx + topBarW / 2f, barCy + topBarH / 2f);
                 canvas.drawRoundRect(mRect, topBarW / 2f, topBarW / 2f, mBarPaint);
 
+                // Luminous live active micro-dot above accent bar when Bit-Perfect / Lossless is locked
+                if (mBpOn) {
+                    float dotR = 2.0f * mDensity;
+                    float dotY = Math.max(dotR + 3.5f * mDensity, barCy - topBarH / 2f - 4.5f * mDensity);
+                    mGlowPaint.setColor(withAlpha(accentCol, dark ? 110 : 80));
+                    canvas.drawCircle(cx, dotY, dotR * 1.8f, mGlowPaint);
+                    mBarPaint.setColor(0xFFFFFFFF);
+                    canvas.drawCircle(cx, dotY, dotR * 0.72f, mBarPaint);
+                }
+
                 String shortSr = (mSrHz == 44100) ? "44.1"
                         : (mSrHz == 88200 ? "88.2"
                         : (mSrHz == 176400 ? "176" : String.valueOf(mSrHz / 1000)));
@@ -3424,6 +3435,8 @@ public final class KbdOsdEntry {
         private final WindowManager.LayoutParams mPanelLp;
         private boolean mPanelAttached = false;
         private boolean mPanelOpen = false;
+        private ThickPillSliderView mMasterSliderRef = null;
+        private TextView mMasterPctRef = null;
 
         private boolean mStarted = false;
         private boolean mSidebarEnabled = true;
@@ -4163,13 +4176,34 @@ public final class KbdOsdEntry {
 
             // 4. Interactive Per-App Volume Mixer directly inside Audio Sidebar!
             String activeEffect = tel != null ? tel.optString("activeEffect", "") : "";
-            if (!activeEffect.isEmpty()) {
-                TextView fxPill = makeSmallPill("✦ " + activeEffect + " Active", cSkyBg, cSky);
+            boolean hasDolbyPkg = false;
+            try {
+                mCtx.getPackageManager().getPackageInfo("co.aospa.dolby", 0);
+                hasDolbyPkg = true;
+            } catch (Throwable ignored) {}
+            if (!activeEffect.isEmpty() || hasDolbyPkg) {
+                boolean fxOn = !activeEffect.isEmpty();
+                TextView fxPill = makeSmallPill(
+                        fxOn ? ("✦ " + activeEffect + " Active ↗") : "Dolby Atmos (OFF) ↗",
+                        fxOn ? cSkyBg : cPillOff,
+                        fxOn ? cSky : cSub);
                 fxPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
                 LinearLayout.LayoutParams fxLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 fxLp.topMargin = dp(mCtx, 7);
                 fxPill.setGravity(Gravity.CENTER);
+                fxPill.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                        closeSidebar();
+                        try {
+                            Intent di = new Intent();
+                            di.setClassName("co.aospa.dolby", "co.aospa.dolby.DolbyActivity");
+                            di.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            mCtx.startActivity(di);
+                        } catch (Throwable ignored) {}
+                    }
+                });
                 mPanelRoot.addView(fxPill, fxLp);
             }
 
@@ -4202,6 +4236,8 @@ public final class KbdOsdEntry {
                 final ThickPillSliderView masterSlider = new ThickPillSliderView(mCtx, 16.5f);
                 masterSlider.setMax(100);
                 masterSlider.setProgress(curMasterPct, false);
+                mMasterSliderRef = masterSlider;
+                mMasterPctRef = tvMasterPct;
                 masterSlider.setListener(new ThickPillSliderView.Listener() {
                     @Override
                     public void onProgressChanged(int progress, boolean fromUser) {
@@ -4397,6 +4433,19 @@ public final class KbdOsdEntry {
                     : String.format(java.util.Locale.US, "%.1f kHz", sr / 1000.0);
         }
 
+        void syncMasterVolumeLive() {
+            if (!mPanelOpen || mDraggingSlider || mMasterSliderRef == null) return;
+            try {
+                AudioManager am = (AudioManager) mCtx.getSystemService(Context.AUDIO_SERVICE);
+                if (am == null) return;
+                int max = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+                int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                int pct = Math.round(cur * 100f / max);
+                mMasterSliderRef.setProgress(pct, true);
+                if (mMasterPctRef != null) mMasterPctRef.setText(pct + "%");
+            } catch (Throwable ignored) {}
+        }
+
         private LinearLayout makeSidebarCard(int bgCol) {
             LinearLayout ll = new LinearLayout(mCtx);
             ll.setOrientation(LinearLayout.VERTICAL);
@@ -4501,6 +4550,8 @@ public final class KbdOsdEntry {
                             mA2dpProxy = proxy;
                             Log.i(TAG, "BtLowLatencyBridge: Bound privileged BluetoothA2dp proxy!");
                             pushLiveBtStateToDaemon(proxy);
+                            scheduleDelayedBtStatePush(proxy, 750L);
+                            scheduleDelayedBtStatePush(proxy, 2200L);
                             if (mLastAppliedTier != null && !"hq".equals(mLastAppliedTier)) {
                                 applyOnWorker(mLastAppliedTier);
                             }
@@ -4550,6 +4601,11 @@ public final class KbdOsdEntry {
                                 } else if ("android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED".equals(act)) {
                                     mLastMusicSwitchKey = "";
                                     mLastAppliedMusicSr = 0;
+                                    // Follow-up syncs after AVDTP capabilities settle (Connecting 0x1 -> Connected 0xb)
+                                    if (p != null) {
+                                        scheduleDelayedBtStatePush(p, 650L);
+                                        scheduleDelayedBtStatePush(p, 1800L);
+                                    }
                                     if (sSidebar != null) {
                                         sMain.post(new Runnable() {
                                             @Override public void run() { if (sSidebar != null) sSidebar.pollOnceNow(); }
@@ -4568,6 +4624,16 @@ public final class KbdOsdEntry {
             } catch (Throwable t) {
                 Log.w(TAG, "registerA2dpCodecReceiver warning", t);
             }
+        }
+
+        private void scheduleDelayedBtStatePush(final BluetoothProfile a2dp, long delayMs) {
+            if (a2dp == null) return;
+            sMain.postDelayed(new Runnable() {
+                @Override public void run() {
+                    BluetoothProfile p = mA2dpProxy != null ? mA2dpProxy : a2dp;
+                    if (p != null) pushLiveBtStateToDaemon(p);
+                }
+            }, delayMs);
         }
 
         private void pushDisconnectedBtState() {

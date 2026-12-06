@@ -509,14 +509,30 @@ public final class MainActivity extends Activity {
         telTop.addView(makeChip(bpBadgeText, bpBadgeBg, bpBadgeFg));
         telBanner.addView(telTop);
 
-        if (!activeFx.isEmpty()) {
+        if (!activeFx.isEmpty() || isPackageInstalled("co.aospa.dolby")) {
             LinearLayout fxRow = new LinearLayout(this);
             fxRow.setOrientation(LinearLayout.HORIZONTAL);
             fxRow.setGravity(Gravity.CENTER_VERTICAL);
             fxRow.setPadding(0, dp(6), 0, dp(1));
-            TextView fxChip = makeChip("✦ " + activeFx + " Active", cAccentSoft, cAccent);
+            boolean fxOn = !activeFx.isEmpty();
+            TextView fxChip = makeChip(
+                    fxOn ? ("✦ " + activeFx + " Active ↗") : "Dolby Atmos (OFF) ↗",
+                    fxOn ? cAccentSoft : cCard,
+                    fxOn ? cAccent : cTextSub);
+            fxChip.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    try {
+                        Intent di = new Intent();
+                        di.setClassName("co.aospa.dolby", "co.aospa.dolby.DolbyActivity");
+                        di.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(di);
+                    } catch (Throwable ignored) {}
+                }
+            });
             fxRow.addView(fxChip);
-            TextView fxNote = makeText("  FX preserved in audio pipeline", 11f, false, cTextSub);
+            TextView fxNote = makeText(
+                    fxOn ? "  FX preserved in audio pipeline" : "  Tap to configure Dolby Atmos",
+                    11f, false, cTextSub);
             fxRow.addView(fxNote);
             telBanner.addView(fxRow);
         }
@@ -530,7 +546,10 @@ public final class MainActivity extends Activity {
             telBanner.addView(tvChain);
         }
 
+        int selBtMask = mTelemetry.optInt("selectableSampleRatesMask", 0);
+        String btRatesStr = formatBtRateMaskSummary(selBtMask);
         String detailStr = "Output: " + actDevName + "  •  " + pipeMode
+                + (!btRatesStr.isEmpty() ? ("  •  [" + btRatesStr + "]") : "")
                 + (latMs > 0 ? ("  •  ~" + latMs + " ms") : "")
                 + (mGameModeEngaged ? "  •  Game LL ✓" : "");
         TextView tvPipe = makeText(detailStr, 12f, false, cText);
@@ -2366,6 +2385,30 @@ public final class MainActivity extends Activity {
 
     private static int withAlpha(int c, int a) {
         return (c & 0x00FFFFFF) | ((a & 0xFF) << 24);
+    }
+
+    private boolean isPackageInstalled(String pkg) {
+        try {
+            getPackageManager().getPackageInfo(pkg, 0);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static String formatBtRateMaskSummary(int mask) {
+        if (mask <= 0) return "";
+        StringBuilder sb = new StringBuilder();
+        int[] bits = new int[]{1, 2, 4, 8, 16, 32};
+        String[] lbls = new String[]{"44.1", "48", "88.2", "96", "176.4", "192"};
+        for (int i = 0; i < bits.length; i++) {
+            if ((mask & bits[i]) != 0) {
+                if (sb.length() > 0) sb.append("/");
+                sb.append(lbls[i]);
+            }
+        }
+        if (sb.length() > 0) sb.append(" kHz");
+        return sb.toString();
     }
 
     private static int blend(int a, int b, float ratio) {

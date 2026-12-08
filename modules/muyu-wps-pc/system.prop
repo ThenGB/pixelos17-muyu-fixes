@@ -1,0 +1,3 @@
+ro.vendor.mslg.rootfs.version=rootfs-26.04.02.tgz
+ro.config.miui_desktop_mode_enabled=true
+vendor.audio.wps.resume=false

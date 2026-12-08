@@ -1,0 +1,20 @@
+type mslg_file
+typeattribute mslg_file mlstrustedobject
+allow mslg_file tmpfs filesystem associate
+allow mslg_file labeledfs filesystem associate
+allow mslg_file device filesystem associate
+allow mslg_file rootfs filesystem associate
+allow kernel mslg_file file { read open getattr }
+allow kernel vendor_data_file file { read open getattr }
+allow appdomain vendor_data_file dir search
+allow appdomain mslg_file dir { search read write open getattr setattr add_name remove_name rmdir }
+allow appdomain mslg_file file { read write open getattr setattr create unlink append map execute rename ioctl lock }
+allow appdomain mslg_file sock_file { read write open getattr setattr create unlink append }
+allow appdomain su unix_stream_socket { connectto read write getattr getopt setopt shutdown }
+allow appdomain ksu unix_stream_socket { connectto read write getattr getopt setopt shutdown }
+allow appdomain su fd use
+allow appdomain ksu fd use
+allow appdomain tmpfs dir { search read write open getattr add_name remove_name }
+allow appdomain tmpfs file { read write open getattr create unlink map append }
+allow system_server mslg_file dir { search read open getattr }
+allow system_server mslg_file file { read open getattr }

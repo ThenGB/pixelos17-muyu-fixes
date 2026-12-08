@@ -3440,11 +3440,12 @@ public final class KbdOsdEntry {
             }
         }
 
-        private boolean mPenCompact = false;
+        // 0 = horizontal (landscape top/bottom), 1 = vertical right-edge (-90deg), 2 = vertical left-edge (+90deg)
+        private int mPenOrientation = 0;
 
-        void setPenCompact(boolean compact) {
-            if (mPenCompact != compact) {
-                mPenCompact = compact;
+        void setPenOrientation(int orient) {
+            if (mPenOrientation != orient) {
+                mPenOrientation = orient;
                 requestLayout();
                 invalidate();
             }
@@ -3452,16 +3453,36 @@ public final class KbdOsdEntry {
 
         @Override
         protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            if (mMode == MODE_PEN && mPenOrientation != 0) {
+                setMeasuredDimension(Math.round(76 * mDensity), Math.round(344 * mDensity));
+                return;
+            }
             int wDp = (mMode == MODE_CAPS) ? 226
-                    : (mMode == MODE_VOLUME ? 376 : (mMode == MODE_PEN ? (mPenCompact ? 276 : 348) : 334));
-            int hDp = (mMode == MODE_CAPS) ? 60 : (mMode == MODE_PEN && mPenCompact ? 68 : 76);
+                    : (mMode == MODE_VOLUME ? 376 : (mMode == MODE_PEN ? 348 : 334));
+            int hDp = (mMode == MODE_CAPS) ? 60 : 76;
             setMeasuredDimension(Math.round(wDp * mDensity), Math.round(hDp * mDensity));
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
+            boolean verticalPen = (mMode == MODE_PEN && mPenOrientation != 0);
+            int rotSave = canvas.save();
             float w = getWidth();
             float h = getHeight();
+            if (verticalPen) {
+                if (mPenOrientation == 1) {
+                    // Right magnetic edge (Portrait normal): text faces inward (left), bar hugs right edge, fills bottom->top
+                    canvas.translate(0f, h);
+                    canvas.rotate(-90f);
+                } else {
+                    // Left magnetic edge (Reverse Portrait): text faces inward (right), bar hugs left edge, fills top->bottom
+                    canvas.translate(w, 0f);
+                    canvas.rotate(90f);
+                }
+                float tmp = w;
+                w = h;
+                h = tmp;
+            }
             float radius = h / 2f;
 
             // 1. GPU-accelerated frosted pill surface + subtle top sheen
@@ -3559,6 +3580,7 @@ public final class KbdOsdEntry {
                 mTrackRightX = w - 25f * mDensity;
                 drawSliderContent(canvas, mTrackLeftX, mTrackRightX, h);
             }
+            canvas.restoreToCount(rotSave);
         }
 
         private void drawInlineMixerButton(Canvas c, float cx, float cy, float r) {
@@ -6236,27 +6258,29 @@ public final class KbdOsdEntry {
 
         private void applyEdgeForRotation(int rot, boolean updateLive) {
             mLastRotation = rot;
-            boolean sideEdge = (rot == android.view.Surface.ROTATION_0 || rot == android.view.Surface.ROTATION_180);
-            mPill.setPenCompact(sideEdge);
             if (rot == android.view.Surface.ROTATION_90) {
-                // Normal Landscape -> Pen magnetic strip is at TOP
+                // Normal Landscape -> Pen magnetic strip is at TOP (horizontal)
+                mPill.setPenOrientation(0);
                 mLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
                 mLp.x = 0;
                 mLp.y = dp(mCtx, 28);
             } else if (rot == android.view.Surface.ROTATION_270) {
-                // Reverse Landscape -> Pen magnetic strip is at BOTTOM
+                // Reverse Landscape -> Pen magnetic strip is at BOTTOM (horizontal)
+                mPill.setPenOrientation(0);
                 mLp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
                 mLp.x = 0;
                 mLp.y = dp(mCtx, 34);
             } else if (rot == android.view.Surface.ROTATION_0) {
-                // Natural Portrait -> Pen magnetic strip is at RIGHT
+                // Natural Portrait -> Pen magnetic strip is at RIGHT (vertical pill, -90deg inward)
+                mPill.setPenOrientation(1);
                 mLp.gravity = Gravity.RIGHT | Gravity.CENTER_VERTICAL;
-                mLp.x = dp(mCtx, 16);
+                mLp.x = dp(mCtx, 14);
                 mLp.y = 0;
             } else {
-                // Reverse Portrait (ROTATION_180) -> Pen magnetic strip is at LEFT
+                // Reverse Portrait (ROTATION_180) -> Pen magnetic strip is at LEFT (vertical pill, +90deg inward)
+                mPill.setPenOrientation(2);
                 mLp.gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
-                mLp.x = dp(mCtx, 16);
+                mLp.x = dp(mCtx, 14);
                 mLp.y = 0;
             }
             if (updateLive && mAttached) {

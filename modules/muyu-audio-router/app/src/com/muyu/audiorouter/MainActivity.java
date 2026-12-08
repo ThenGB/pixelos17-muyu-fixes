@@ -22,6 +22,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
@@ -124,6 +125,42 @@ public final class MainActivity extends Activity {
         }
     };
     private AudioManager mAudio;
+    private final Runnable mDeviceRefreshTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!mResumed) return;
+            fetchDaemonStatus();
+        }
+    };
+    private final AudioDeviceCallback mDeviceCallback = new AudioDeviceCallback() {
+        @Override
+        public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+            if (!mResumed) return;
+            mMain.removeCallbacks(mDeviceRefreshTask);
+            mMain.postDelayed(mDeviceRefreshTask, 350L);
+        }
+
+        @Override
+        public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+            if (!mResumed) return;
+            if (mMicRunning && removedDevices != null) {
+                JSONObject defIn = mConfig.optJSONObject("defaultInput");
+                int selType = defIn != null ? defIn.optInt("type", 0) : 0;
+                String selAddr = defIn != null ? defIn.optString("address", "") : "";
+                if (selType > 0) {
+                    for (AudioDeviceInfo d : removedDevices) {
+                        if (d != null && d.isSource() && d.getType() == selType
+                                && (selAddr.isEmpty() || selAddr.equalsIgnoreCase(d.getAddress() != null ? d.getAddress() : ""))) {
+                            stopMicEngine();
+                            break;
+                        }
+                    }
+                }
+            }
+            mMain.removeCallbacks(mDeviceRefreshTask);
+            mMain.postDelayed(mDeviceRefreshTask, 350L);
+        }
+    };
 
     // Adaptive Monet colors
     private boolean mDark;
@@ -216,6 +253,9 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         mResumed = true;
+        if (mAudio != null) {
+            try { mAudio.registerAudioDeviceCallback(mDeviceCallback, mMain); } catch (Throwable ignored) {}
+        }
         fetchDaemonStatus();
         mMain.removeCallbacks(mLiveTelPoll);
         mMain.postDelayed(mLiveTelPoll, 1500L);
@@ -225,6 +265,10 @@ public final class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         mResumed = false;
+        if (mAudio != null) {
+            try { mAudio.unregisterAudioDeviceCallback(mDeviceCallback); } catch (Throwable ignored) {}
+        }
+        mMain.removeCallbacks(mDeviceRefreshTask);
         mMain.removeCallbacks(mLiveTelPoll);
         stopMicEngine();
     }
@@ -2083,11 +2127,14 @@ public final class MainActivity extends Activity {
 
     private AudioDeviceInfo findLocalDevice(int flags, int type, String addr) {
         if (mAudio == null) return null;
+        boolean hasAddr = addr != null && !addr.isEmpty();
         AudioDeviceInfo fb = null;
         for (AudioDeviceInfo d : mAudio.getDevices(flags)) {
             if (d.getType() == type) {
-                if (addr != null && !addr.isEmpty() && addr.equalsIgnoreCase(d.getAddress())) return d;
-                if (fb == null) fb = d;
+                String dAddr = d.getAddress() != null ? d.getAddress() : "";
+                if (hasAddr && addr.equalsIgnoreCase(dAddr)) return d;
+                if (!hasAddr && fb == null) fb = d;
+                else if (flags != AudioManager.GET_DEVICES_INPUTS && fb == null) fb = d;
             }
         }
         return fb;

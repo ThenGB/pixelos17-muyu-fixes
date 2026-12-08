@@ -289,7 +289,7 @@ public final class AudioRouterDaemon {
             watcherThread.setDaemon(true);
             watcherThread.start();
 
-            Log.i(TAG, "MuyuAudioRouterd v2.10.0 (Zero-Fork Idle + True Multi-Rate USB/BT/LC3/Cast + Dolby FX) started on 127.0.0.1:" + PORT);
+            Log.i(TAG, "MuyuAudioRouterd v2.11.0 (Zero-Fork Idle + True Multi-Rate USB/BT/LC3/Cast + Auto Mic Disconnect Fallback) started on 127.0.0.1:" + PORT);
             Looper.loop();
         } catch (Throwable t) {
             Log.e(TAG, "Fatal error in AudioRouterDaemon", t);
@@ -357,6 +357,8 @@ public final class AudioRouterDaemon {
                             rebuildDynamicPerAppPolicy(true);
                             JSONObject defOut = sConfig.optJSONObject("defaultOutput");
                             if (defOut != null) applyOutputProfile(defOut);
+                            JSONObject defIn = sConfig.optJSONObject("defaultInput");
+                            if (defIn != null && defIn.optInt("type", 0) > 0) applyInputProfile(defIn);
                             if ("always".equals(getLowLatencyMode()) || "always_ull".equals(getLowLatencyMode()) || sGameModeEngaged) {
                                 applyLowLatencyState(true, sActiveLlTier);
                             }
@@ -378,18 +380,37 @@ public final class AudioRouterDaemon {
                 @Override
                 public void onAudioDevicesRemoved(final AudioDeviceInfo[] removedDevices) {
                     boolean btRemoved = false;
+                    boolean inputRemoved = false;
                     if (removedDevices != null) {
                         for (AudioDeviceInfo d : removedDevices) {
-                            if (d != null && d.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) {
+                            if (d == null) continue;
+                            if (d.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) {
                                 btRemoved = true;
-                                break;
+                            }
+                            if (d.isSource()
+                                    || d.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                                    || d.getType() == AudioDeviceInfo.TYPE_USB_DEVICE
+                                    || d.getType() == AudioDeviceInfo.TYPE_USB_HEADSET
+                                    || d.getType() == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                                    || d.getType() == 26) {
+                                inputRemoved = true;
                             }
                         }
                     }
+                    // Immediately revert selected microphone to System Default (Auto) if it disconnected
+                    verifyDefaultInputConnected(removedDevices);
                     final boolean fBtRemoved = btRemoved;
+                    final boolean fInputRemoved = inputRemoved;
                     sMainHandler.postDelayed(new Runnable() {
                         @Override
                         public void run() {
+                            boolean revertedIn = verifyDefaultInputConnected(removedDevices);
+                            if (fInputRemoved || revertedIn) {
+                                if (!sLastAppliedAppIn.isEmpty()) {
+                                    sLastAppliedAppIn = "";
+                                    applyInputProfile(sConfig.optJSONObject("defaultInput"));
+                                }
+                            }
                             rebuildDynamicPerAppPolicy(true);
                             sLastUsbBpPortId = -1;
                             sLastUsbBpUid = -1;
@@ -2860,6 +2881,102 @@ public final class AudioRouterDaemon {
         }
     }
 
+    private static void clearPreferredCapturePresets() {
+        if (sAudio == null) return;
+        for (int preset : CAPTURE_PRESETS) {
+            callMethod(sAudio, "clearPreferredDevicesForCapturePreset",
+                    new Class<?>[]{int.class}, new Object[]{preset});
+        }
+    }
+
+    private static AudioDeviceInfo findInputDeviceExact(int type, String addr) {
+        if (sAudio == null || type <= 0) return null;
+        AudioDeviceInfo[] devs = sAudio.getDevices(AudioManager.GET_DEVICES_INPUTS);
+        if (devs == null) return null;
+        boolean hasAddr = addr != null && !addr.isEmpty();
+        for (AudioDeviceInfo d : devs) {
+            if (d == null || d.getType() != type) continue;
+            String dAddr = d.getAddress() != null ? d.getAddress() : "";
+            if (hasAddr) {
+                if (addr.equalsIgnoreCase(dAddr)) return d;
+            } else {
+                return d;
+            }
+        }
+        return null;
+    }
+
+    private static boolean verifyDefaultInputConnected(AudioDeviceInfo[] removedDevices) {
+        if (sAudio == null) return false;
+        boolean reverted = false;
+        String oldName = "";
+        int oldType = 0;
+        String oldAddr = "";
+        synchronized (AudioRouterDaemon.class) {
+            JSONObject defIn = sConfig.optJSONObject("defaultInput");
+            if (defIn == null) return false;
+            int wantedType = defIn.optInt("type", 0);
+            if (wantedType <= 0) return false;
+            String wantedAddr = defIn.optString("address", "");
+
+            boolean explicitlyRemoved = false;
+            if (removedDevices != null) {
+                boolean hasAddr = !wantedAddr.isEmpty();
+                for (AudioDeviceInfo rd : removedDevices) {
+                    if (rd == null || rd.getType() != wantedType) continue;
+                    String rdAddr = rd.getAddress() != null ? rd.getAddress() : "";
+                    if (!hasAddr || wantedAddr.equalsIgnoreCase(rdAddr)) {
+                        explicitlyRemoved = true;
+                        break;
+                    }
+                }
+            }
+
+            AudioDeviceInfo stillConnected = findInputDeviceExact(wantedType, wantedAddr);
+            if (stillConnected == null || explicitlyRemoved) {
+                // Double-check if explicitlyRemoved was fired for a non-source twin while source still exists
+                if (stillConnected != null && explicitlyRemoved) {
+                    // Only treat as disconnected if a source device was actually removed
+                    boolean sourceRemoved = false;
+                    for (AudioDeviceInfo rd : removedDevices) {
+                        if (rd != null && rd.isSource() && rd.getType() == wantedType) {
+                            String rdAddr = rd.getAddress() != null ? rd.getAddress() : "";
+                            if (wantedAddr.isEmpty() || wantedAddr.equalsIgnoreCase(rdAddr)) {
+                                sourceRemoved = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!sourceRemoved) return false;
+                }
+                oldName = defIn.optString("name", "type=" + wantedType);
+                oldType = wantedType;
+                oldAddr = wantedAddr;
+                try {
+                    defIn.put("type", 0);
+                    defIn.put("address", "");
+                    defIn.put("name", "System Default (Auto)");
+                    saveConfigLocked();
+                    reverted = true;
+                } catch (Throwable ignored) {}
+            }
+        }
+        if (reverted) {
+            clearPreferredCapturePresets();
+            sLastAppliedAppIn = "";
+            try {
+                AudioDeviceInfo comm = (AudioDeviceInfo) callNoArg(sAudio, "getCommunicationDevice");
+                if (comm != null && comm.getType() == oldType
+                        && (oldAddr.isEmpty() || oldAddr.equalsIgnoreCase(comm.getAddress() != null ? comm.getAddress() : ""))) {
+                    clearCommunicationDeviceSafe();
+                }
+            } catch (Throwable ignored) {}
+            Log.i(TAG, "Selected microphone disconnected (" + oldName + ", type=" + oldType
+                    + ") -> reverted defaultInput to System Default (Auto)");
+        }
+        return reverted;
+    }
+
     private static void applyInputProfile(JSONObject prof) {
         if (sAudio == null || prof == null) return;
         int wantedType = prof.optInt("type", 0);
@@ -2867,12 +2984,9 @@ public final class AudioRouterDaemon {
 
         try {
             if (wantedType <= 0) {
-                for (int preset : CAPTURE_PRESETS) {
-                    callMethod(sAudio, "clearPreferredDevicesForCapturePreset",
-                            new Class<?>[]{int.class}, new Object[]{preset});
-                }
+                clearPreferredCapturePresets();
             } else {
-                AudioDeviceInfo target = findDevice(AudioManager.GET_DEVICES_INPUTS, wantedType, wantedAddr);
+                AudioDeviceInfo target = findInputDeviceExact(wantedType, wantedAddr);
                 if (target != null) {
                     Object devAttr = buildAudioDeviceAttributes(target);
                     if (devAttr != null) {
@@ -2880,6 +2994,18 @@ public final class AudioRouterDaemon {
                             callMethod(sAudio, "setPreferredDeviceForCapturePreset",
                                     new Class<?>[]{int.class, devAttr.getClass()},
                                     new Object[]{preset, devAttr});
+                        }
+                    }
+                } else {
+                    // Target input device is disconnected: never leave stale capture presets!
+                    if (prof == sConfig.optJSONObject("defaultInput")) {
+                        verifyDefaultInputConnected(null);
+                    } else {
+                        JSONObject defIn = sConfig.optJSONObject("defaultInput");
+                        if (defIn != null && defIn != prof && defIn.optInt("type", 0) > 0) {
+                            applyInputProfile(defIn);
+                        } else {
+                            clearPreferredCapturePresets();
                         }
                     }
                 }
@@ -3074,6 +3200,7 @@ public final class AudioRouterDaemon {
                 }
                 evaluateAdaptiveBitPerfect();
                 rebuildDynamicPerAppPolicy(false);
+                verifyDefaultInputConnected(null);
 
                 JSONObject perApp = sConfig.optJSONObject("perApp");
                 if (perApp == null || perApp.length() == 0) {
@@ -3089,14 +3216,21 @@ public final class AudioRouterDaemon {
 
                 String activeRecPkg = findActiveProfiledRecordingPkg(pm, perApp);
                 if (activeRecPkg != null) {
-                    if (!activeRecPkg.equals(sLastAppliedAppIn)) {
-                        JSONObject appProf = perApp.optJSONObject(activeRecPkg);
-                        if (appProf != null && appProf.optInt("inType", 0) > 0) {
-                            JSONObject inObj = new JSONObject();
-                            inObj.put("type", appProf.optInt("inType", 0));
-                            inObj.put("address", appProf.optString("inAddr", ""));
-                            applyInputProfile(inObj);
-                            sLastAppliedAppIn = activeRecPkg;
+                    JSONObject appProf = perApp.optJSONObject(activeRecPkg);
+                    int appInType = appProf != null ? appProf.optInt("inType", 0) : 0;
+                    String appInAddr = appProf != null ? appProf.optString("inAddr", "") : "";
+                    if (appInType > 0) {
+                        if (findInputDeviceExact(appInType, appInAddr) != null) {
+                            if (!activeRecPkg.equals(sLastAppliedAppIn)) {
+                                JSONObject inObj = new JSONObject();
+                                inObj.put("type", appInType);
+                                inObj.put("address", appInAddr);
+                                applyInputProfile(inObj);
+                                sLastAppliedAppIn = activeRecPkg;
+                            }
+                        } else if (activeRecPkg.equals(sLastAppliedAppIn)) {
+                            applyInputProfile(sConfig.optJSONObject("defaultInput"));
+                            sLastAppliedAppIn = "";
                         }
                     }
                 } else if (!sLastAppliedAppIn.isEmpty()) {
@@ -3104,6 +3238,14 @@ public final class AudioRouterDaemon {
                     if (fgPkg == null || !fgPkg.equals(sLastAppliedAppIn)) {
                         applyInputProfile(sConfig.optJSONObject("defaultInput"));
                         sLastAppliedAppIn = "";
+                    } else {
+                        JSONObject fgProf = perApp.optJSONObject(fgPkg);
+                        int fgInType = fgProf != null ? fgProf.optInt("inType", 0) : 0;
+                        String fgInAddr = fgProf != null ? fgProf.optString("inAddr", "") : "";
+                        if (fgInType <= 0 || findInputDeviceExact(fgInType, fgInAddr) == null) {
+                            applyInputProfile(sConfig.optJSONObject("defaultInput"));
+                            sLastAppliedAppIn = "";
+                        }
                     }
                 }
 
@@ -3130,10 +3272,13 @@ public final class AudioRouterDaemon {
                             }
                             sLastAppliedAppOut = activeOutPkg;
                         }
-                        if (activeRecPkg == null && !activeOutPkg.equals(sLastAppliedAppIn) && appProf.optInt("inType", 0) > 0) {
+                        int appInType = appProf.optInt("inType", 0);
+                        String appInAddr = appProf.optString("inAddr", "");
+                        if (activeRecPkg == null && !activeOutPkg.equals(sLastAppliedAppIn)
+                                && appInType > 0 && findInputDeviceExact(appInType, appInAddr) != null) {
                             JSONObject inObj = new JSONObject();
-                            inObj.put("type", appProf.optInt("inType", 0));
-                            inObj.put("address", appProf.optString("inAddr", ""));
+                            inObj.put("type", appInType);
+                            inObj.put("address", appInAddr);
                             applyInputProfile(inObj);
                             sLastAppliedAppIn = activeOutPkg;
                         }
@@ -3297,6 +3442,7 @@ public final class AudioRouterDaemon {
                 out.put("savedApps", buildSavedAppsJson());
                 out.put("telemetry", buildAudioTelemetryJson());
             } else if ("/status".equals(path)) {
+                verifyDefaultInputConnected(null);
                 enforceAllPerAppVolumes(null);
                 probeAudioFlingerTelemetryIfNeeded(true);
                 out.put("ok", true);

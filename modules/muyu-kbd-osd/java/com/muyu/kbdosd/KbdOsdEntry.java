@@ -156,10 +156,11 @@ public final class KbdOsdEntry {
                     sSidebar = new AudioSidebarController(app);
                     sSidebar.start();
                     installBrightnessDialogSuppressor(app);
+                    installBrightnessDisplayListener(app);
                     installVolumeChangeReceiver(app);
                     installPreviewReceiver(app);
                     scheduleVolumeCallbackHook();
-                    Log.i(TAG, "Adaptive Keyboard OSD v2.5.0 (+ Dockable L/R Audio Sidebar, Adaptive BT Bit-Perfect & Game ULL Bridge) installed in " + app.getPackageName());
+                    Log.i(TAG, "Adaptive Keyboard OSD v2.12.0 (Silky Spring + Unified Inline Mixer + Audio Sidebar) installed in " + app.getPackageName());
                 } catch (Throwable t) {
                     Log.e(TAG, "Failed to install KbdOsdEntry", t);
                 }
@@ -193,9 +194,11 @@ public final class KbdOsdEntry {
 
                         case EVT_BRI_UP:
                         case EVT_BRI_DOWN:
+                            // Show current brightness immediately at t=0ms so the subsequent OS step glides smoothly!
+                            showLiveBrightnessHud();
                             sMain.postDelayed(new Runnable() {
                                 @Override public void run() { showLiveBrightnessHud(); }
-                            }, 40);
+                            }, 55);
                             sMain.postDelayed(new Runnable() {
                                 @Override public void run() { showLiveBrightnessHud(); }
                             }, 160);
@@ -460,6 +463,28 @@ public final class KbdOsdEntry {
     // =========================================================================
     // LIVE VOLUME BROADCAST RECEIVER & STOCK DIALOG SUPPRESSORS
     // =========================================================================
+
+    private static void installBrightnessDisplayListener(Application app) {
+        try {
+            DisplayManager dm = (DisplayManager) app.getSystemService(Context.DISPLAY_SERVICE);
+            if (dm != null) {
+                dm.registerDisplayListener(new DisplayManager.DisplayListener() {
+                    @Override public void onDisplayAdded(int displayId) {}
+                    @Override public void onDisplayRemoved(int displayId) {}
+                    @Override
+                    public void onDisplayChanged(int displayId) {
+                        if (displayId != Display.DEFAULT_DISPLAY || sHud == null) return;
+                        long now = SystemClock.uptimeMillis();
+                        if ((now - sLastKbdBrightnessMs) < SUPPRESS_WINDOW_MS || sHud.isShowingMode(MODE_BRIGHTNESS)) {
+                            showLiveBrightnessHud();
+                        }
+                    }
+                }, sMain);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "installBrightnessDisplayListener warning", t);
+        }
+    }
 
     private static void installVolumeChangeReceiver(Application app) {
         IntentFilter filter = new IntentFilter();
@@ -989,6 +1014,7 @@ public final class KbdOsdEntry {
         void onTouchEnded();
         void onScrubSlider(int mode, float frac);
         void onToggleMute();
+        void onToggleMixer();
         void onCapsTap();
     }
 
@@ -1006,6 +1032,7 @@ public final class KbdOsdEntry {
         private final WindowManager.LayoutParams mLp;
         private boolean mAttached = false;
         private boolean mShowing = false;
+        private boolean mEntering = false;
         private boolean mDragging = false;
         private boolean mMixerExpanded = false;
         private boolean mSysDockOnly = false;
@@ -1091,14 +1118,14 @@ public final class KbdOsdEntry {
             mMixerCard = new LinearLayout(ctx);
             mMixerCard.setOrientation(LinearLayout.VERTICAL);
             mMixerHost.addView(mMixerCard, new FrameLayout.LayoutParams(
-                    dp(ctx, 356), ViewGroup.LayoutParams.WRAP_CONTENT));
+                    dp(ctx, 376), ViewGroup.LayoutParams.WRAP_CONTENT));
 
             mDevicePopupCard = new LinearLayout(ctx);
             mDevicePopupCard.setOrientation(LinearLayout.VERTICAL);
             mDevicePopupCard.setVisibility(View.GONE);
             mDevicePopupCard.setClickable(true);
             FrameLayout.LayoutParams popLp = new FrameLayout.LayoutParams(
-                    dp(ctx, 356), ViewGroup.LayoutParams.WRAP_CONTENT);
+                    dp(ctx, 376), ViewGroup.LayoutParams.WRAP_CONTENT);
             popLp.gravity = Gravity.CENTER;
             mMixerHost.addView(mDevicePopupCard, popLp);
 
@@ -1112,7 +1139,7 @@ public final class KbdOsdEntry {
             mSecondaryDevBar.setOrientation(LinearLayout.VERTICAL);
             mSecondaryDevBar.setVisibility(View.GONE);
             LinearLayout.LayoutParams sdLp = new LinearLayout.LayoutParams(
-                    dp(ctx, 356), ViewGroup.LayoutParams.WRAP_CONTENT);
+                    dp(ctx, 376), ViewGroup.LayoutParams.WRAP_CONTENT);
             sdLp.setMargins(0, 0, 0, dp(ctx, 8));
             mRoot.addView(mSecondaryDevBar, sdLp);
 
@@ -1268,24 +1295,28 @@ public final class KbdOsdEntry {
         }
 
         void showSlider(int mode, String title, float fraction, boolean muted) {
+            boolean wasShowingSameMode = mShowing && mAttached && !mSysDockOnly && mPill.getMode() == mode;
             mSysDockOnly = false;
             applyWindowAnchorMode(false);
             mDevicePopupCard.setVisibility(View.GONE);
             mPill.setVisibility(View.VISIBLE);
             mPill.refreshPalette();
-            mPill.setSliderState(mode, title, fraction, muted, false);
+            // Mixer toggle is now directly integrated inside mPill — keep separate mMixerChip hidden!
+            mMixerChip.setVisibility(View.GONE);
             if (mode == MODE_VOLUME) {
-                styleMixerChip();
+                syncPillMixerState();
                 updateSecondaryDeviceBar(sLastMixerJson);
-                mMixerChip.setVisibility(View.VISIBLE);
                 fetchMixerStateAsync(false);
             } else {
                 mMixerExpanded = false;
+                mMixerHost.animate().cancel();
                 mMixerHost.setVisibility(View.GONE);
                 mSecondaryDevBar.setVisibility(View.GONE);
-                mMixerChip.setVisibility(View.GONE);
             }
+            // Attach/show window first so Choreographer spring ticks see isAttachedToWindow() == true!
             showInternal();
+            // If re-opening from hidden, initialize bar to current value immediately so the OS step glides smoothly from it!
+            mPill.setSliderState(mode, title, fraction, muted, !wasShowingSameMode);
         }
 
         void showCaps(boolean on) {
@@ -1321,17 +1352,54 @@ public final class KbdOsdEntry {
             showInternal();
         }
 
+        private void syncPillMixerState() {
+            int appCnt = 0;
+            int devCnt = 0;
+            if (sLastMixerJson != null) {
+                JSONArray arr = sLastMixerJson.optJSONArray("apps");
+                if (arr != null) appCnt = arr.length();
+                JSONArray devs = sLastMixerJson.optJSONArray("activePlaybackDevices");
+                if (devs != null) devCnt = devs.length();
+            }
+            mPill.setMixerUiState(mMixerExpanded, appCnt, devCnt);
+        }
+
         void openMixerExpanded() {
             mMixerExpanded = true;
             mSecondaryDevBar.setVisibility(View.GONE);
             mDevicePopupCard.setVisibility(View.GONE);
             mMixerCard.setVisibility(View.VISIBLE);
+            mMixerCard.setAlpha(1f);
             mPill.refreshPalette();
-            styleMixerChip();
+            if (mSysDockOnly) {
+                styleMixerChip();
+            } else {
+                mMixerChip.setVisibility(View.GONE);
+                syncPillMixerState();
+            }
+            boolean wasVisible = (mMixerHost.getVisibility() == View.VISIBLE);
+            mMixerHost.animate().cancel();
             mMixerHost.setVisibility(View.VISIBLE);
             rebuildMixerCardUi(sLastMixerJson);
             fetchMixerStateAsync(true);
             showInternal();
+            if (!wasVisible) {
+                mMixerHost.setAlpha(0f);
+                mMixerHost.setTranslationX(mCurrentAnchorSide ? dp(mCtx, 14) : 0f);
+                mMixerHost.setTranslationY(mCurrentAnchorSide ? 0f : dp(mCtx, 14));
+                mMixerHost.setScaleX(0.94f);
+                mMixerHost.setScaleY(0.94f);
+                mMixerHost.animate()
+                        .alpha(1f)
+                        .translationX(0f)
+                        .translationY(0f)
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(240)
+                        .setInterpolator(new PathInterpolator(0.18f, 1.12f, 0.30f, 1f))
+                        .setListener(null)
+                        .start();
+            }
             if (mSysDockOnly) {
                 ensureStockVolumeWindowGuard();
                 startStockKeepAlive();
@@ -1357,11 +1425,38 @@ public final class KbdOsdEntry {
             mMixerExpanded = false;
             stopStockKeepAlive();
             mDevicePopupCard.setVisibility(View.GONE);
-            mMixerHost.setVisibility(View.GONE);
+            mMixerCard.setAlpha(1f);
             if (!mSysDockOnly && mPill.getMode() == MODE_VOLUME) {
                 updateSecondaryDeviceBar(sLastMixerJson);
+                syncPillMixerState();
+            } else {
+                styleMixerChip();
             }
-            styleMixerChip();
+            if (mMixerHost.getVisibility() == View.VISIBLE) {
+                mMixerHost.animate().cancel();
+                mMixerHost.animate()
+                        .alpha(0f)
+                        .translationX(mCurrentAnchorSide ? dp(mCtx, 10) : 0f)
+                        .translationY(mCurrentAnchorSide ? 0f : dp(mCtx, 10))
+                        .scaleX(0.96f)
+                        .scaleY(0.96f)
+                        .setDuration(160)
+                        .setInterpolator(new PathInterpolator(0.3f, 0f, 0.8f, 0.2f))
+                        .setListener(new AnimatorListenerAdapter() {
+                            @Override
+                            public void onAnimationEnd(Animator animation) {
+                                if (!mMixerExpanded) {
+                                    mMixerHost.setVisibility(View.GONE);
+                                    mMixerHost.setAlpha(1f);
+                                    mMixerHost.setTranslationX(0f);
+                                    mMixerHost.setTranslationY(0f);
+                                    mMixerHost.setScaleX(1f);
+                                    mMixerHost.setScaleY(1f);
+                                }
+                            }
+                        })
+                        .start();
+            }
             if (mSysDockOnly) {
                 // Reset stock VolumeDialog's 3s timer cleanly so BOTH vanish together!
                 keepStockVolumeDialogAlive();
@@ -1403,21 +1498,18 @@ public final class KbdOsdEntry {
                             @Override
                             public void run() {
                                 if (!mShowing) return;
-                                // Refresh primary pill title with exact live playback device name!
+                                // Refresh primary pill title & mixer badge ONLY — never snap/cancel active spring animation!
                                 if (!mSysDockOnly && mPill.getMode() == MODE_VOLUME && !mDragging) {
                                     AudioManager am = (AudioManager) mCtx.getSystemService(Context.AUDIO_SERVICE);
                                     if (am != null) {
-                                        int cur = am.getStreamVolume(sActiveStream);
-                                        int max = Math.max(1, am.getStreamMaxVolume(sActiveStream));
-                                        boolean muted = (cur <= 0) || am.isStreamMute(sActiveStream);
-                                        float frac = muted ? 0f : Math.max(0f, Math.min(1f, (float) cur / (float) max));
-                                        mPill.setSliderState(MODE_VOLUME, streamDisplayTitle(am, sActiveStream), frac, muted, true);
+                                        mPill.updateTitleOnly(streamDisplayTitle(am, sActiveStream));
                                     }
+                                    syncPillMixerState();
                                     if (!mMixerExpanded) {
                                         updateSecondaryDeviceBar(json);
                                     }
                                 }
-                                styleMixerChip();
+                                if (mSysDockOnly) styleMixerChip();
                                 if ((rebuildCard || mMixerExpanded) && mDevicePopupCard.getVisibility() != View.VISIBLE) {
                                     rebuildMixerCardUi(json);
                                 }
@@ -2228,23 +2320,36 @@ public final class KbdOsdEntry {
         }
 
         @Override
+        public void onToggleMixer() {
+            sLastKbdVolumeMs = SystemClock.uptimeMillis();
+            mPill.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            if (mMixerExpanded) {
+                collapseMixer();
+            } else {
+                openMixerExpanded();
+            }
+        }
+
+        @Override
         public void onCapsTap() {
             animateHide();
         }
 
         private void showInternal() {
             sMain.removeCallbacks(mHideRunnable);
-            mRoot.animate().cancel();
 
+            boolean freshlyAttached = false;
             if (!mAttached) {
                 try {
                     mWm.addView(mRoot, mLp);
                     mAttached = true;
+                    freshlyAttached = true;
                 } catch (Throwable t) {
                     try {
                         mLp.type = 2038;
                         mWm.addView(mRoot, mLp);
                         mAttached = true;
+                        freshlyAttached = true;
                     } catch (Throwable t2) {
                         Log.e(TAG, "addView failed", t2);
                         return;
@@ -2254,22 +2359,36 @@ public final class KbdOsdEntry {
 
             if (!mShowing) {
                 mShowing = true;
-                mRoot.setAlpha(0f);
-                mRoot.setTranslationX(mCurrentAnchorSide ? dp(mCtx, 26) : 0f);
-                mRoot.setTranslationY(mCurrentAnchorSide ? 0f : dp(mCtx, 24));
-                mRoot.setScaleX(0.86f);
-                mRoot.setScaleY(0.86f);
+                mEntering = true;
+                mRoot.animate().cancel();
+                if (freshlyAttached || mRoot.getAlpha() < 0.05f) {
+                    mRoot.setAlpha(0f);
+                    mRoot.setTranslationX(mCurrentAnchorSide ? dp(mCtx, 24) : 0f);
+                    mRoot.setTranslationY(mCurrentAnchorSide ? 0f : dp(mCtx, 22));
+                    mRoot.setScaleX(0.88f);
+                    mRoot.setScaleY(0.88f);
+                }
                 mRoot.animate()
                         .alpha(1f)
                         .translationX(0f)
                         .translationY(0f)
                         .scaleX(1f)
                         .scaleY(1f)
-                        .setDuration(300)
-                        .setInterpolator(new PathInterpolator(0.20f, 1.18f, 0.34f, 1f))
-                        .setListener(null)
+                        .setDuration(320)
+                        .setInterpolator(new PathInterpolator(0.18f, 1.15f, 0.30f, 1f))
+                        .setListener(new AnimatorListenerAdapter() {
+                            @Override
+                            public void onAnimationEnd(Animator animation) {
+                                mEntering = false;
+                            }
+                            @Override
+                            public void onAnimationCancel(Animator animation) {
+                                mEntering = false;
+                            }
+                        })
                         .start();
-            } else {
+            } else if (!mEntering) {
+                // Only normalize if not mid-entrance; never cancel/snap an active entrance spring!
                 mRoot.setAlpha(1f);
                 mRoot.setTranslationX(0f);
                 mRoot.setTranslationY(0f);
@@ -2295,9 +2414,11 @@ public final class KbdOsdEntry {
             sMain.removeCallbacks(mHideRunnable);
             if (!mAttached) return;
             mShowing = false;
+            mEntering = false;
             mMixerExpanded = false;
             mPrimaryMasterSeekBar = null;
             mPrimaryMasterPctTv = null;
+            mPill.setMixerUiState(false, 0, 0);
             mRoot.animate().cancel();
             mRoot.animate()
                     .alpha(0f)
@@ -2634,6 +2755,14 @@ public final class KbdOsdEntry {
         private int mLastDir = 0;           // +1 increasing, -1 decreasing
         private boolean mIsScrubbing = false;
         private boolean mTouchStartedOnIcon = false;
+        private boolean mTouchStartedOnMixer = false;
+        private boolean mMixerExpanded = false;
+        private int mMixerAppCount = 0;
+        private int mMixerDevCount = 0;
+        private float mMixerAnim = 0f;      // 0f = collapsed -> 1f = expanded (spring-morphed!)
+        private float mMixerTarget = 0f;
+        private float mMixerVel = 0f;
+        private float mMixerBounce = 0f;    // Tactile press/tap spring on integrated mixer button
         private boolean mSpringRunning = false;
         private long mLastFrameNs = 0L;
 
@@ -2647,10 +2776,10 @@ public final class KbdOsdEntry {
 
                 boolean keepGoing = false;
 
-                // 1. Expressive spring for Volume / Brightness progress bar (preserves velocity across rapid steps!)
+                // 1. Silky liquid spring for Volume / Brightness progress bar (preserves momentum across keyboard repeats!)
                 float dp = mTargetProgress - mDisplayProgress;
-                if (Math.abs(dp) > 0.0006f || Math.abs(mVelProgress) > 0.003f) {
-                    float acc = dp * 340f - mVelProgress * 30f;
+                if (Math.abs(dp) > 0.0004f || Math.abs(mVelProgress) > 0.002f) {
+                    float acc = dp * 145f - mVelProgress * 21.5f;
                     mVelProgress += acc * dt;
                     mDisplayProgress += mVelProgress * dt;
                     if (mDisplayProgress < 0f) { mDisplayProgress = 0f; mVelProgress = 0f; }
@@ -2661,9 +2790,9 @@ public final class KbdOsdEntry {
                     mVelProgress = 0f;
                 }
 
-                // 2. Elastic directional micro-nudge spring back to 0
-                if (Math.abs(mNudgeX) > 0.02f || Math.abs(mNudgeVel) > 0.1f) {
-                    float acc = -mNudgeX * 290f - mNudgeVel * 22f;
+                // 2. Gentle elastic directional micro-nudge spring back to 0
+                if (Math.abs(mNudgeX) > 0.02f || Math.abs(mNudgeVel) > 0.08f) {
+                    float acc = -mNudgeX * 195f - mNudgeVel * 20f;
                     mNudgeVel += acc * dt;
                     mNudgeX += mNudgeVel * dt;
                     keepGoing = true;
@@ -2675,7 +2804,7 @@ public final class KbdOsdEntry {
                 // 3. Smooth tactile spring for Caps Lock ON/OFF morph (chip, icon, glow, bounce)
                 float dc = mCapsTarget - mCapsAnim;
                 if (Math.abs(dc) > 0.001f || Math.abs(mCapsVel) > 0.005f) {
-                    float acc = dc * 310f - mCapsVel * 25f;
+                    float acc = dc * 280f - mCapsVel * 24f;
                     mCapsVel += acc * dt;
                     mCapsAnim += mCapsVel * dt;
                     keepGoing = true;
@@ -2684,29 +2813,47 @@ public final class KbdOsdEntry {
                     mCapsVel = 0f;
                 }
 
-                // 4. Icon bounce, fill tip glow, track thickness swell & value pop decay
+                // 3b. Smooth spring morph for integrated Mixer button (collapsed <-> expanded)
+                float dm = mMixerTarget - mMixerAnim;
+                if (Math.abs(dm) > 0.001f || Math.abs(mMixerVel) > 0.005f) {
+                    float acc = dm * 260f - mMixerVel * 23f;
+                    mMixerVel += acc * dt;
+                    mMixerAnim += mMixerVel * dt;
+                    keepGoing = true;
+                } else {
+                    mMixerAnim = mMixerTarget;
+                    mMixerVel = 0f;
+                }
+
+                // 4. Icon bounce, mixer bounce, fill tip glow, track thickness swell & value pop decay
                 if (Math.abs(mIconBounce) > 0.002f) {
-                    mIconBounce *= (float) Math.exp(-13.5 * dt);
+                    mIconBounce *= (float) Math.exp(-11.5 * dt);
                     keepGoing = true;
                 } else {
                     mIconBounce = 0f;
                 }
+                if (Math.abs(mMixerBounce) > 0.002f) {
+                    mMixerBounce *= (float) Math.exp(-12.5 * dt);
+                    keepGoing = true;
+                } else {
+                    mMixerBounce = 0f;
+                }
                 if (mFillGlow > 0.005f) {
-                    mFillGlow *= (float) Math.exp(-6.5 * dt);
+                    mFillGlow *= (float) Math.exp(-4.8 * dt);
                     keepGoing = true;
                 } else {
                     mFillGlow = 0f;
                 }
-                float wantSwell = mIsScrubbing ? 1f : Math.min(1f, mFillGlow * 0.85f);
+                float wantSwell = mIsScrubbing ? 1f : Math.min(1f, mFillGlow * 0.90f);
                 float ds = wantSwell - mTrackSwell;
-                if (Math.abs(ds) > 0.004f) {
-                    mTrackSwell += ds * Math.min(1f, dt * 16f);
+                if (Math.abs(ds) > 0.003f) {
+                    mTrackSwell += ds * Math.min(1f, dt * 13f);
                     keepGoing = true;
                 } else {
                     mTrackSwell = wantSwell;
                 }
                 if (mValuePop > 0.003f) {
-                    mValuePop *= (float) Math.exp(-12.0 * dt);
+                    mValuePop *= (float) Math.exp(-10.5 * dt);
                     keepGoing = true;
                 } else {
                     mValuePop = 0f;
@@ -2733,9 +2880,11 @@ public final class KbdOsdEntry {
         @Override
         protected void onAttachedToWindow() {
             super.onAttachedToWindow();
-            if (Math.abs(mTargetProgress - mDisplayProgress) > 0.0006f
+            if (Math.abs(mTargetProgress - mDisplayProgress) > 0.0004f
                     || Math.abs(mCapsTarget - mCapsAnim) > 0.001f
+                    || Math.abs(mMixerTarget - mMixerAnim) > 0.001f
                     || Math.abs(mIconBounce) > 0.002f
+                    || Math.abs(mMixerBounce) > 0.002f
                     || mFillGlow > 0.005f
                     || Math.abs(mNudgeX) > 0.02f) {
                 ensureSpringRunning();
@@ -2749,10 +2898,14 @@ public final class KbdOsdEntry {
             super.onDetachedFromWindow();
         }
 
-        // Cached layout geometry for touch scrubbing
+        // Cached layout geometry for touch scrubbing & integrated mixer button
         private float mIconRightX = 0f;
         private float mTrackLeftX = 0f;
         private float mTrackRightX = 0f;
+        private float mMixerLeftX = 0f;
+        private float mMixerCx = 0f;
+        private float mMixerCy = 0f;
+        private float mMixerR = 0f;
 
         // Adaptive Monet palette
         private int mColorSurface;
@@ -2831,7 +2984,11 @@ public final class KbdOsdEntry {
                 case MotionEvent.ACTION_DOWN:
                     mCallback.onTouchStarted();
                     mTouchStartedOnIcon = (mMode == MODE_VOLUME && x <= mIconRightX + 6f * mDensity);
-                    if (!mTouchStartedOnIcon) {
+                    mTouchStartedOnMixer = (mMode == MODE_VOLUME && mMixerLeftX > 0f && x >= mMixerLeftX - 4f * mDensity);
+                    if (mTouchStartedOnMixer) {
+                        mMixerBounce = -0.09f;
+                        ensureSpringRunning();
+                    } else if (!mTouchStartedOnIcon) {
                         mIsScrubbing = true;
                         dispatchScrub(x);
                     }
@@ -2839,6 +2996,9 @@ public final class KbdOsdEntry {
                     return true;
 
                 case MotionEvent.ACTION_MOVE:
+                    if (mTouchStartedOnMixer) {
+                        return true;
+                    }
                     if (mTouchStartedOnIcon && x > mIconRightX + 12f * mDensity) {
                         mTouchStartedOnIcon = false;
                         mIsScrubbing = true;
@@ -2849,10 +3009,17 @@ public final class KbdOsdEntry {
                     return true;
 
                 case MotionEvent.ACTION_UP:
-                    if (mTouchStartedOnIcon && mMode == MODE_VOLUME) {
+                    if (mTouchStartedOnMixer && mMode == MODE_VOLUME) {
+                        if (x >= mMixerLeftX - 10f * mDensity) {
+                            mMixerBounce = 0.16f;
+                            ensureSpringRunning();
+                            mCallback.onToggleMixer();
+                        }
+                    } else if (mTouchStartedOnIcon && mMode == MODE_VOLUME) {
                         mCallback.onToggleMute();
                     }
                     mTouchStartedOnIcon = false;
+                    mTouchStartedOnMixer = false;
                     mIsScrubbing = false;
                     mCallback.onTouchEnded();
                     invalidate();
@@ -2860,6 +3027,7 @@ public final class KbdOsdEntry {
 
                 case MotionEvent.ACTION_CANCEL:
                     mTouchStartedOnIcon = false;
+                    mTouchStartedOnMixer = false;
                     mIsScrubbing = false;
                     mCallback.onTouchEnded();
                     invalidate();
@@ -2934,8 +3102,30 @@ public final class KbdOsdEntry {
             }
         }
 
+        void updateTitleOnly(String title) {
+            if (title == null || title.equals(mTitle)) return;
+            mTitle = title;
+            invalidate();
+        }
+
+        void setMixerUiState(boolean expanded, int appCount, int devCount) {
+            boolean expChanged = (mMixerExpanded != expanded);
+            boolean cntChanged = (mMixerAppCount != appCount || mMixerDevCount != devCount);
+            mMixerExpanded = expanded;
+            mMixerTarget = expanded ? 1f : 0f;
+            mMixerAppCount = appCount;
+            mMixerDevCount = devCount;
+            if (expChanged) {
+                mMixerBounce = expanded ? 0.14f : -0.10f;
+                ensureSpringRunning();
+            } else if (cntChanged) {
+                invalidate();
+            }
+        }
+
         void setSliderState(int mode, String title, float progress, boolean muted, boolean immediate) {
             boolean modeChanged = (mMode != mode);
+            boolean muteChanged = (mMuted != muted);
             float prevTarget = mTargetProgress;
             mMode = mode;
             mTitle = title;
@@ -2948,9 +3138,9 @@ public final class KbdOsdEntry {
                 mVelProgress = 0f;
                 mNudgeX = 0f;
                 mNudgeVel = 0f;
-                mFillGlow = modeChanged ? 0.55f : 0f;
+                mFillGlow = modeChanged ? 0.45f : 0f;
                 if (modeChanged) {
-                    mIconBounce = 0.12f;
+                    mIconBounce = 0.10f;
                     requestLayout();
                     ensureSpringRunning();
                 }
@@ -2958,24 +3148,27 @@ public final class KbdOsdEntry {
             } else {
                 float delta = clamped - prevTarget;
                 if (delta > 0.002f) {
-                    // Increasing: elastic rightward impulse, luminous fill bloom, icon pop up!
+                    // Increasing: smooth rightward liquid impulse, luminous fill bloom, subtle icon pop!
                     mLastDir = 1;
-                    mNudgeVel = Math.min(80f, mNudgeVel + 36f * mDensity);
-                    mIconBounce = 0.15f;
+                    mNudgeVel = Math.min(48f * mDensity, mNudgeVel + 18f * mDensity);
+                    mIconBounce = Math.min(0.14f, mIconBounce + 0.09f);
                     mFillGlow = 1.0f;
-                    mValuePop = 0.09f;
+                    mValuePop = 0.075f;
+                    ensureSpringRunning();
                 } else if (delta < -0.002f) {
-                    // Decreasing: elastic leftward compress, smooth icon contract!
+                    // Decreasing: smooth leftward glide, subtle icon contract!
                     mLastDir = -1;
-                    mNudgeVel = Math.max(-80f, mNudgeVel - 32f * mDensity);
-                    mIconBounce = -0.10f;
-                    mFillGlow = 0.72f;
-                    mValuePop = 0.07f;
-                } else {
-                    mIconBounce = 0.08f;
-                    mFillGlow = 0.45f;
+                    mNudgeVel = Math.max(-48f * mDensity, mNudgeVel - 16f * mDensity);
+                    mIconBounce = Math.max(-0.10f, mIconBounce - 0.07f);
+                    mFillGlow = 0.80f;
+                    mValuePop = 0.06f;
+                    ensureSpringRunning();
+                } else if (muteChanged) {
+                    mIconBounce = muted ? -0.12f : 0.12f;
+                    mFillGlow = 0.60f;
+                    ensureSpringRunning();
                 }
-                ensureSpringRunning();
+                // Duplicate polling callback with delta == 0: do NOT twitch bounce/glow!
             }
         }
 
@@ -3003,7 +3196,7 @@ public final class KbdOsdEntry {
 
         @Override
         protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-            int wDp = (mMode == MODE_CAPS) ? 226 : 334;
+            int wDp = (mMode == MODE_CAPS) ? 226 : (mMode == MODE_VOLUME ? 376 : 334);
             int hDp = (mMode == MODE_CAPS) ? 60 : 76;
             setMeasuredDimension(Math.round(wDp * mDensity), Math.round(hDp * mDensity));
         }
@@ -3064,11 +3257,102 @@ public final class KbdOsdEntry {
             canvas.restore();
 
             if (mMode == MODE_CAPS) {
+                mMixerLeftX = 0f;
                 drawCapsContent(canvas, mIconRightX + 13f * mDensity, w - 16f * mDensity, cy);
+            } else if (mMode == MODE_VOLUME) {
+                // Unified Main OSD Pill with integrated right-side Mixer action button!
+                float mixerR = 21.5f * mDensity;
+                float mixerCx = w - 13.5f * mDensity - mixerR;
+                float divX = mixerCx - mixerR - 11f * mDensity;
+                mMixerLeftX = divX;
+                mMixerCx = mixerCx;
+                mMixerCy = cy;
+                mMixerR = mixerR;
+
+                mTrackLeftX = mIconRightX + 14f * mDensity;
+                mTrackRightX = divX - 13f * mDensity;
+                drawSliderContent(canvas, mTrackLeftX, mTrackRightX, h);
+
+                // Subtle vertical hairline divider inside unified pill
+                mIconPaint.setStyle(Paint.Style.STROKE);
+                mIconPaint.setStrokeWidth(1.0f * mDensity);
+                mIconPaint.setColor(withAlpha(mColorBorder, 120));
+                canvas.drawLine(divX, 18f * mDensity, divX, h - 18f * mDensity, mIconPaint);
+
+                drawInlineMixerButton(canvas, mixerCx, cy, mixerR);
             } else {
+                mMixerLeftX = 0f;
                 mTrackLeftX = mIconRightX + 14f * mDensity;
                 mTrackRightX = w - 25f * mDensity;
                 drawSliderContent(canvas, mTrackLeftX, mTrackRightX, h);
+            }
+        }
+
+        private void drawInlineMixerButton(Canvas c, float cx, float cy, float r) {
+            float t = Math.max(0f, Math.min(1f, mMixerAnim));
+            int bgCol = blendColors(mColorIconBg, mColorChipOnBg, t);
+            int fgCol = blendColors(mColorIconFg, mColorChipOnFg, t);
+            float scale = 1f + mMixerBounce;
+
+            c.save();
+            c.scale(scale, scale, cx, cy);
+            mIconBgPaint.setColor(bgCol);
+            c.drawCircle(cx, cy, r, mIconBgPaint);
+
+            // Morph smoothly between 3-bar equalizer/mixer icon (t=0) and collapse chevron (t=1)
+            if (t < 0.5f) {
+                float alphaMul = 1f - (t * 2f);
+                int icCol = withAlpha(fgCol, Math.round(Color.alpha(fgCol) * alphaMul));
+                mIconPaint.setColor(icCol);
+                mIconPaint.setStyle(Paint.Style.STROKE);
+                mIconPaint.setStrokeCap(Paint.Cap.ROUND);
+                mIconPaint.setStrokeWidth(1.85f * mDensity);
+
+                float halfW = 8.2f * mDensity;
+                float gapY = 5.2f * mDensity;
+                float knobR = 2.15f * mDensity;
+                float[] knobOffsets = new float[]{-3.2f * mDensity, 3.4f * mDensity, -0.8f * mDensity};
+                for (int i = -1; i <= 1; i++) {
+                    float ly = cy + i * gapY;
+                    c.drawLine(cx - halfW, ly, cx + halfW, ly, mIconPaint);
+                }
+                mIconPaint.setStyle(Paint.Style.FILL);
+                for (int i = -1; i <= 1; i++) {
+                    float ly = cy + i * gapY;
+                    c.drawCircle(cx + knobOffsets[i + 1], ly, knobR, mIconPaint);
+                }
+            } else {
+                float alphaMul = (t - 0.5f) * 2f;
+                int icCol = withAlpha(fgCol, Math.round(Color.alpha(fgCol) * alphaMul));
+                mIconPaint.setColor(icCol);
+                mIconPaint.setStyle(Paint.Style.STROKE);
+                mIconPaint.setStrokeCap(Paint.Cap.ROUND);
+                mIconPaint.setStrokeJoin(Paint.Join.ROUND);
+                mIconPaint.setStrokeWidth(2.2f * mDensity);
+                float cw = 6.2f * mDensity;
+                float ch = 3.4f * mDensity;
+                mPath.reset();
+                mPath.moveTo(cx - cw, cy - ch * 0.5f);
+                mPath.lineTo(cx, cy + ch);
+                mPath.lineTo(cx + cw, cy - ch * 0.5f);
+                c.drawPath(mPath, mIconPaint);
+            }
+            c.restore();
+
+            // Live badge pill showing playing app count (or multi-device count) when collapsed
+            if (t < 0.35f && (mMixerAppCount > 0 || mMixerDevCount >= 2)) {
+                String badge = (mMixerDevCount >= 2) ? (mMixerDevCount + "D") : String.valueOf(mMixerAppCount);
+                float bx = cx + r * 0.68f;
+                float by = cy - r * 0.68f;
+                float br = 7.5f * mDensity;
+                mChipBgPaint.setColor(mColorChipOnBg);
+                c.drawCircle(bx, by, br, mChipBgPaint);
+                float prevSize = mChipTextPaint.getTextSize();
+                mChipTextPaint.setTextSize(sp(getContext(), 9.2f));
+                mChipTextPaint.setColor(mColorChipOnFg);
+                Paint.FontMetrics fm = mChipTextPaint.getFontMetrics();
+                c.drawText(badge, bx, by - (fm.ascent + fm.descent) / 2f, mChipTextPaint);
+                mChipTextPaint.setTextSize(prevSize);
             }
         }
 
@@ -3198,12 +3482,18 @@ public final class KbdOsdEntry {
                 c.drawLine(x1, cy - dy, x2, cy + dy, mIconPaint);
                 c.drawLine(x2, cy - dy, x1, cy + dy, mIconPaint);
             } else {
-                int waves = level > 0.66f ? 3 : (level > 0.33f ? 2 : 1);
-                for (int i = 1; i <= waves; i++) {
+                // Smoothly fade in each sound wave arc with mDisplayProgress instead of snapping at 33%/66%!
+                float[] starts = new float[]{0.02f, 0.30f, 0.62f};
+                int baseAlpha = Color.alpha(color);
+                for (int i = 1; i <= 3; i++) {
+                    float waveFrac = Math.max(0f, Math.min(1f, (level - starts[i - 1]) / 0.20f));
+                    if (waveFrac <= 0.01f) continue;
+                    mIconPaint.setColor(withAlpha(color, Math.round(baseAlpha * waveFrac)));
                     float wr = r * (0.28f + i * 0.26f);
                     mRect.set(sx + r * 0.12f - wr, cy - wr, sx + r * 0.12f + wr, cy + wr);
                     c.drawArc(mRect, -42f, 84f, false, mIconPaint);
                 }
+                mIconPaint.setColor(color);
             }
         }
 

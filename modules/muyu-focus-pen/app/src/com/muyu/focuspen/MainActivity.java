@@ -66,19 +66,20 @@ public final class MainActivity extends Activity {
     private boolean mCheckingFw = false;
 
     private static final String[] ACTION_VALS = new String[]{
-            "partial_screenshot", "screenshot", "quick_note", "smart_focus",
-            "clear_or_spotlight", "toggle_mode", "set_highlighter", "clear_ink",
-            "shutter", "page_up", "page_down", "pulse", "back", "home", "none"
+            "partial_screenshot", "screenshot", "quick_note", "shutter_or_pulse",
+            "smart_focus", "clear_ink", "clear_or_spotlight", "toggle_mode",
+            "set_highlighter", "shutter", "page_up", "page_down", "pulse", "back", "home", "none"
     };
     private static final String[] ACTION_LABELS = new String[]{
             "Partial Screenshot (HyperOS Crop)",
             "Full Screenshot",
             "Quick Note / Writing Canvas",
-            "HyperOS Smart (Camera Shutter / Mode)",
+            "Camera Shutter / Laser Pulse (Stable)",
+            "Camera Shutter / Cycle Mode",
+            "Clear On-Screen Ink",
             "Clear Ink / Toggle Spotlight",
             "Cycle Laser / Spotlight / Highlighter",
             "Switch to Highlighter Ink",
-            "Clear On-Screen Ink",
             "Remote Camera Shutter",
             "Previous Slide / Switch Color",
             "Next Slide / Switch Brush",
@@ -493,8 +494,8 @@ public final class MainActivity extends Activity {
         btnHdr.addView(resetBtn);
         btnCard.addView(btnHdr);
 
-        btnCard.addView(makeActionSpinner("Focus Button — Short Press", "focusShort", mConfig.optString("focusShort", "smart_focus")));
-        btnCard.addView(makeActionSpinner("Focus Button — Double Press", "focusDouble", mConfig.optString("focusDouble", "clear_or_spotlight")));
+        btnCard.addView(makeActionSpinner("Focus Button — Short Press", "focusShort", mConfig.optString("focusShort", "shutter_or_pulse")));
+        btnCard.addView(makeActionSpinner("Focus Button — Double Press", "focusDouble", mConfig.optString("focusDouble", "clear_ink")));
         btnCard.addView(makeActionSpinner("Secondary (Upper) — Hold", "upperLong", mConfig.optString("upperLong", "partial_screenshot")));
         btnCard.addView(makeActionSpinner("Secondary (Upper) — Short Press", "upperShort", mConfig.optString("upperShort", "page_up")));
         btnCard.addView(makeActionSpinner("Primary (Lower) — Hold", "lowerLong", mConfig.optString("lowerLong", "quick_note")));

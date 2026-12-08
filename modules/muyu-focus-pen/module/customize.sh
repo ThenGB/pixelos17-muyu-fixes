@@ -1,6 +1,6 @@
 #!/system/bin/sh
 ui_print "============================================================"
-ui_print " Xiaomi Focus Pen Suite v1.1.0 (HyperOS Experience)"
+ui_print " Xiaomi Focus Pen Suite v1.1.1 (HyperOS Experience)"
 ui_print " Adaptive 144Hz • Smart Charging • Partial Crop • OTA Check"
 ui_print "============================================================"
 

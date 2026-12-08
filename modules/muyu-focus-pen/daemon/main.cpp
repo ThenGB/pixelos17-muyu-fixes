@@ -46,8 +46,8 @@ static constexpr int kOsdUdpPort          = 47623;
 struct PenConfig {
     // HyperOS Official Focus Pen Defaults (fully customizable!)
     std::string holdMode        = "laser";              // "laser", "spotlight", "highlighter", "mouse"
-    std::string focusShort      = "smart_focus";        // Camera shutter in Camera, else toggle mode/pulse
-    std::string focusDouble     = "clear_or_spotlight"; // Clear ink or toggle Spotlight
+    std::string focusShort      = "shutter_or_pulse";   // Camera shutter in Camera, pulse elsewhere (never randomly changes mode!)
+    std::string focusDouble     = "clear_ink";          // Clear ink in Highlighter mode (never randomly flips mode!)
     std::string upperShort      = "page_up";            // Secondary short: Prev Slide / Color Switch
     std::string upperLong       = "partial_screenshot"; // Secondary hold: HyperOS Partial Screenshot
     std::string lowerShort      = "page_down";          // Primary short: Next Slide / Brush Switch
@@ -64,6 +64,7 @@ struct PenConfig {
     // UI & Notifications
     bool showPenOsd             = true;
     bool hideStatusBarNotif     = true;
+    int configSchema            = 2;
 };
 
 struct PenState {
@@ -266,7 +267,8 @@ static std::string buildConfigJsonLocked() {
              "  \"chargeStopPct\": %d,\n"
              "  \"chargeStartPct\": %d,\n"
              "  \"showPenOsd\": %s,\n"
-             "  \"hideStatusBarNotif\": %s\n"
+             "  \"hideStatusBarNotif\": %s,\n"
+             "  \"configSchema\": %d\n"
              "}\n",
              jsonEscape(gCfg.holdMode).c_str(),
              jsonEscape(gCfg.focusShort).c_str(),
@@ -284,7 +286,8 @@ static std::string buildConfigJsonLocked() {
              gCfg.chargeStopPct,
              gCfg.chargeStartPct,
              gCfg.showPenOsd ? "true" : "false",
-             gCfg.hideStatusBarNotif ? "true" : "false");
+             gCfg.hideStatusBarNotif ? "true" : "false",
+             gCfg.configSchema);
     return std::string(buf);
 }
 
@@ -320,6 +323,13 @@ static void loadConfig() {
         gCfg.chargeStartPct     = extractJsonInt(raw, "chargeStartPct", gCfg.chargeStartPct);
         gCfg.showPenOsd         = extractJsonBool(raw, "showPenOsd", gCfg.showPenOsd);
         gCfg.hideStatusBarNotif = extractJsonBool(raw, "hideStatusBarNotif", gCfg.hideStatusBarNotif);
+        int schema = extractJsonInt(raw, "configSchema", 1);
+        if (schema < 2) {
+            // Migrate v1.1.0 defaults that caused accidental mode flips to stable v1.1.1 defaults
+            if (gCfg.focusShort == "smart_focus") gCfg.focusShort = "shutter_or_pulse";
+            if (gCfg.focusDouble == "clear_or_spotlight") gCfg.focusDouble = "clear_ink";
+            gCfg.configSchema = 2;
+        }
         clampSmartChargeThresholdsLocked();
     }
     saveConfigLocked();
@@ -532,6 +542,13 @@ static void executeButtonAction(const std::string &action) {
         runCmdBg("input keyevent 120");
     } else if (action == "shutter") {
         runCmdBg("input keyevent 27 || input keyevent 24");
+    } else if (action == "shutter_or_pulse") {
+        if (isCameraInForeground()) {
+            LOGI("Focus Button: Camera foreground -> Remote Shutter!");
+            runCmdBg("input keyevent 24");
+        } else {
+            executeButtonAction("pulse");
+        }
     } else if (action == "smart_focus") {
         if (isCameraInForeground()) {
             LOGI("Smart Focus: Camera foreground -> Remote Shutter!");
@@ -900,21 +917,32 @@ struct ButtonTracker {
     bool pendingSingle = false;
 };
 
+static bool isFocusClickKey(uint16_t code) {
+    // Real Focus button click keycodes on "Xiaomi Focus Pen Keyboard" (Report ID 0x02).
+    // NEVER include KEY_KPPLUS (0x4e/78) — Linux HID maps Report ID 0x05 tip pressure telemetry to KEY_KPPLUS!
+    return (code >= KEY_F13 && code <= KEY_F19)
+            || code == KEY_COMPOSE
+            || code == KEY_END
+            || code == KEY_DELETE
+            || code == KEY_KPENTER;
+}
+
 static void *inputThread(void *) {
-    int mouseFd = -1, kbdFd = -1, extraFd = -1;
+    int mouseFd = -1, kbdFd = -1;
     int uinputFd = -1;
+    int64_t lastImuMoveTs = 0;
     ButtonTracker upperBtn, lowerBtn, focusBtn;
 
     while (gRunning.load()) {
         if (mouseFd < 0 && kbdFd < 0) {
             mouseFd = openInputByName("Xiaomi Focus Pen Mouse");
             kbdFd   = openInputByName("Xiaomi Focus Pen Keyboard");
-            extraFd = openInputByName("Xiaomi Focus Pen");
+            // IMPORTANT: Do NOT open/grab "Xiaomi Focus Pen" (event20) — it is Report ID 0x05
+            // tip-pressure/tilt telemetry stream mis-mapped to KEY_KPPLUS by generic Linux HID!
             if (mouseFd >= 0) ioctl(mouseFd, EVIOCGRAB, 1);
             if (kbdFd >= 0)   ioctl(kbdFd, EVIOCGRAB, 1);
-            if (extraFd >= 0) ioctl(extraFd, EVIOCGRAB, 1);
             if (mouseFd >= 0 || kbdFd >= 0) {
-                LOGI("Grabbed Focus Pen input nodes: mouse=%d kbd=%d extra=%d", mouseFd, kbdFd, extraFd);
+                LOGI("Grabbed Focus Pen input nodes: mouse=%d kbd=%d (ignoring event20 telemetry)", mouseFd, kbdFd);
                 {
                     std::lock_guard<std::mutex> lk(gMutex);
                     gState.btConnected = true;
@@ -951,12 +979,11 @@ static void *inputThread(void *) {
             uinputFd = -1;
         }
 
-        struct pollfd pfds[3];
+        struct pollfd pfds[2];
         int nfds = 0;
-        int idxMouse = -1, idxKbd = -1, idxExtra = -1;
+        int idxMouse = -1, idxKbd = -1;
         if (mouseFd >= 0) { idxMouse = nfds; pfds[nfds++] = { mouseFd, POLLIN, 0 }; }
         if (kbdFd >= 0)   { idxKbd   = nfds; pfds[nfds++] = { kbdFd,   POLLIN, 0 }; }
-        if (extraFd >= 0) { idxExtra = nfds; pfds[nfds++] = { extraFd, POLLIN, 0 }; }
 
         int pollTimeout = (upperBtn.down || lowerBtn.down || focusBtn.down || focusBtn.pendingSingle) ? 40 : 500;
         int rc = poll(pfds, nfds, pollTimeout);
@@ -973,11 +1000,11 @@ static void *inputThread(void *) {
         }
         if (focusBtn.down && !focusBtn.longFired && (tNow - focusBtn.downTs) >= 400) {
             focusBtn.longFired = true;
-            if (curMode != "mouse") executeButtonAction("pulse");
+            if (curMode != "mouse" && (tNow - lastImuMoveTs) > 400) executeButtonAction("pulse");
         }
         if (focusBtn.pendingSingle && (tNow - focusBtn.lastShortUpTs) >= 280) {
             focusBtn.pendingSingle = false;
-            if (curMode != "mouse") executeButtonAction(fShort);
+            if (curMode != "mouse" && (tNow - lastImuMoveTs) > 400) executeButtonAction(fShort);
         }
 
         if (rc <= 0) continue;
@@ -993,7 +1020,6 @@ static void *inputThread(void *) {
             LOGI("Focus Pen input nodes disconnected, waiting for reconnect...");
             if (mouseFd >= 0) { ioctl(mouseFd, EVIOCGRAB, 0); close(mouseFd); mouseFd = -1; }
             if (kbdFd >= 0)   { ioctl(kbdFd, EVIOCGRAB, 0); close(kbdFd); kbdFd = -1; }
-            if (extraFd >= 0) { ioctl(extraFd, EVIOCGRAB, 0); close(extraFd); extraFd = -1; }
             upperBtn = {}; lowerBtn = {}; focusBtn = {};
             {
                 std::lock_guard<std::mutex> lk(gMutex);
@@ -1026,6 +1052,8 @@ static void *inputThread(void *) {
                     }
                 }
                 if (curMode != "mouse" && (accDx != 0 || accDy != 0)) {
+                    lastImuMoveTs = tNow;
+                    focusBtn.pendingSingle = false; // Never fire a short-click after IMU motion
                     float sdx = accDx * speed;
                     float sdy = accDy * speed;
                     char pkt[160];
@@ -1036,7 +1064,7 @@ static void *inputThread(void *) {
             }
         }
 
-        // 2. Side Buttons (Xiaomi Focus Pen Keyboard: KEY_PAGEUP=Secondary/Upper, KEY_PAGEDOWN=Primary/Lower)
+        // 2. Side & Focus Buttons (Xiaomi Focus Pen Keyboard: KEY_PAGEUP=Secondary/Upper, KEY_PAGEDOWN=Primary/Lower)
         if (idxKbd >= 0 && (pfds[idxKbd].revents & POLLIN)) {
             struct input_event evs[32];
             ssize_t n = read(kbdFd, evs, sizeof(evs));
@@ -1075,34 +1103,22 @@ static void *inputThread(void *) {
                             lowerBtn.down = false;
                             if (!wasLong) executeButtonAction(loShort);
                         }
-                    }
-                }
-            }
-        }
-
-        // 3. Focus / Spotlight Button (Xiaomi Focus Pen extra consumer event)
-        if (idxExtra >= 0 && (pfds[idxExtra].revents & POLLIN)) {
-            struct input_event evs[16];
-            ssize_t n = read(extraFd, evs, sizeof(evs));
-            if (n > 0) {
-                int cnt = (int)(n / sizeof(struct input_event));
-                for (int k = 0; k < cnt; ++k) {
-                    const auto &e = evs[k];
-                    if (e.type != EV_KEY || e.value == 2) continue;
-                    if (e.value == 1) {
-                        focusBtn.down = true;
-                        focusBtn.longFired = false;
-                        focusBtn.downTs = tNow;
-                    } else if (e.value == 0 && focusBtn.down) {
-                        bool wasLong = focusBtn.longFired;
-                        focusBtn.down = false;
-                        if (!wasLong && curMode != "mouse") {
-                            if (focusBtn.pendingSingle && (tNow - focusBtn.lastShortUpTs) < 280) {
-                                focusBtn.pendingSingle = false;
-                                executeButtonAction(fDouble);
-                            } else {
-                                focusBtn.pendingSingle = true;
-                                focusBtn.lastShortUpTs = tNow;
+                    } else if (isFocusClickKey(e.code)) {
+                        if (e.value == 1) {
+                            focusBtn.down = true;
+                            focusBtn.longFired = false;
+                            focusBtn.downTs = tNow;
+                        } else if (e.value == 0 && focusBtn.down) {
+                            bool wasLong = focusBtn.longFired;
+                            focusBtn.down = false;
+                            if (!wasLong && (tNow - lastImuMoveTs) > 400) {
+                                if (focusBtn.pendingSingle && (tNow - focusBtn.lastShortUpTs) < 280) {
+                                    focusBtn.pendingSingle = false;
+                                    executeButtonAction(fDouble);
+                                } else {
+                                    focusBtn.pendingSingle = true;
+                                    focusBtn.lastShortUpTs = tNow;
+                                }
                             }
                         }
                     }
@@ -1113,7 +1129,6 @@ static void *inputThread(void *) {
 
     if (mouseFd >= 0) close(mouseFd);
     if (kbdFd >= 0) close(kbdFd);
-    if (extraFd >= 0) close(extraFd);
     if (uinputFd >= 0) { ioctl(uinputFd, UI_DEV_DESTROY); close(uinputFd); }
     return nullptr;
 }

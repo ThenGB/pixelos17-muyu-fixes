@@ -754,6 +754,7 @@ static void *ueventThread(void *) {
 
         if (dockChanged) {
             if (nowDocked) {
+                sendUdpToOsd("R|144");
                 bool paused = false;
                 int effSoc = -1;
                 {
@@ -766,6 +767,7 @@ static void *ueventThread(void *) {
                         : (nowCharging ? "Charging" : "Attached");
                 pushPenOsdEvent("attach", sub);
             } else {
+                sendUdpToOsd("R|120");
                 pushPenOsdEvent("detach", "Ready • 144 Hz Adaptive");
             }
             writeStateFileAndNotify();
@@ -781,12 +783,17 @@ static void *ueventThread(void *) {
 }
 
 // =========================================================================
-// THREAD 2: ZERO-LATENCY HIDRAW CONTACT WATCHER (SEAMLESS 144Hz VRR HANDOFF)
+// THREAD 2: ZERO-DROP ADAPTIVE 144Hz VRR ENGINE (PEN READY + FINGER 144Hz)
 // =========================================================================
-// Watches Xiaomi Focus Pen BLE HID reports (/dev/hidraw*) at 0% idle CPU.
-// On exact millisecond of tip contact while display is at 144Hz, triggers
-// <1ms SurfaceFlinger VRR micro-handoff (R|120) so 1st tap never drops while
-// keeping full 144Hz active everywhere else!
+// Watches /dev/hidraw* (BLE tip pressure), NVTCapacitivePenM80p-merged (hover/touch),
+// and NVTCapacitiveTouchScreen (finger touch) in a single 0%-idle-CPU poll() loop:
+//   - Pen Docked              -> 144 Hz (full native refresh rate)
+//   - Pen Detached & Ready    -> 120 Hz armed (NT36532 stylus beacon warm -> 0% 2-tap drops!)
+//   - Finger Touching Screen  -> 144 Hz immediately (buttery 144 Hz finger scrolling!)
+//   - 420ms after Finger Lift -> smoothly re-arms 120 Hz BEFORE pen reaches glass!
+//   - Pen Tip Contact / Hover -> immediately cancels finger 144 Hz and locks 120 Hz!
+
+static int openInputByName(const char *exactName);
 
 static int openFocusPenHidraw() {
     for (int i = 0; i < 16; ++i) {
@@ -798,7 +805,7 @@ static int openFocusPenHidraw() {
             snprintf(devPath, sizeof(devPath), "/dev/hidraw%d", i);
             int fd = open(devPath, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
             if (fd >= 0) {
-                LOGI("Opened %s for sub-ms 144Hz VRR pen contact handoff", devPath);
+                LOGI("Opened %s for Zero-Drop Adaptive 144Hz VRR handoff", devPath);
                 return fd;
             }
         }
@@ -808,47 +815,149 @@ static int openFocusPenHidraw() {
 
 static void *hidrawVrrThread(void *) {
     int hfd = -1;
-    int64_t lastSentMs = 0;
-    uint8_t buf[64];
+    int touchFd = -1;
+    int penDigFd = -1;
+    bool fingerDown = false;
+    bool penHoverOrDown = false;
+    bool in144Boost = false;
+    int64_t fingerLiftTs = 0;
+    int64_t lastScanTs = 0;
+    bool lastKnownDocked = true;
+    uint8_t hbuf[64];
+
     while (gRunning.load()) {
-        if (hfd < 0) {
-            hfd = openFocusPenHidraw();
-            if (hfd < 0) {
-                usleep(900 * 1000);
-                continue;
-            }
+        int64_t tNow = nowMs();
+        if (tNow - lastScanTs >= 1500) {
+            lastScanTs = tNow;
+            if (hfd < 0)      hfd      = openFocusPenHidraw();
+            if (touchFd < 0)  touchFd  = openInputByName("NVTCapacitiveTouchScreen");
+            if (penDigFd < 0) penDigFd = openInputByName("NVTCapacitivePenM80p-merged");
+            if (penDigFd < 0) penDigFd = openInputByName("NVTCapacitivePenM80p");
         }
-        struct pollfd pfd { hfd, POLLIN, 0 };
-        int rc = poll(&pfd, 1, 2000);
-        if (rc < 0) {
-            if (errno == EINTR) continue;
-            close(hfd); hfd = -1;
-            continue;
+
+        bool docked = true;
+        {
+            std::lock_guard<std::mutex> lk(gMutex);
+            docked = gState.docked;
         }
-        if (rc == 0) continue;
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            close(hfd); hfd = -1;
-            continue;
-        }
-        ssize_t n = read(hfd, buf, sizeof(buf));
-        if (n <= 0) continue;
-        // Focus Pen tip pressure / contact report (report ID 0x05 with active tip bits)
-        bool contact = false;
-        if (buf[0] == 0x05 && n >= 4) {
-            // Pressure / tip-switch bytes non-zero
-            for (ssize_t k = 1; k < std::min<ssize_t>(n, 6); ++k) {
-                if (buf[k] != 0) { contact = true; break; }
-            }
-        }
-        if (contact) {
-            int64_t now = nowMs();
-            if (now - lastSentMs >= 180) {
-                lastSentMs = now;
+        if (docked != lastKnownDocked) {
+            lastKnownDocked = docked;
+            if (docked) {
+                in144Boost = false;
+                fingerLiftTs = 0;
+                sendUdpToOsd("R|144");
+            } else {
+                in144Boost = false;
+                fingerLiftTs = 0;
                 sendUdpToOsd("R|120");
+            }
+        }
+
+        // If finger lifted while pen is detached, re-arm 120Hz after 420ms so 1st pen tap NEVER misses!
+        if (!docked && in144Boost && !fingerDown && fingerLiftTs > 0 && (tNow - fingerLiftTs) >= 420) {
+            in144Boost = false;
+            fingerLiftTs = 0;
+            sendUdpToOsd("R|120");
+        }
+
+        struct pollfd pfds[3];
+        int nfds = 0;
+        int idxH = -1, idxT = -1, idxP = -1;
+        if (hfd >= 0)      { idxH = nfds; pfds[nfds++] = { hfd,      POLLIN, 0 }; }
+        if (touchFd >= 0)  { idxT = nfds; pfds[nfds++] = { touchFd,  POLLIN, 0 }; }
+        if (penDigFd >= 0) { idxP = nfds; pfds[nfds++] = { penDigFd, POLLIN, 0 }; }
+
+        if (nfds == 0) {
+            usleep(400 * 1000);
+            continue;
+        }
+
+        int timeoutMs = (!docked && in144Boost && !fingerDown && fingerLiftTs > 0) ? 60 : 800;
+        int rc = poll(pfds, nfds, timeoutMs);
+        if (rc <= 0) continue;
+        tNow = nowMs();
+
+        // 1. HIDRAW BLE tip-pressure / contact report (instant <1ms wake)
+        if (idxH >= 0) {
+            if (pfds[idxH].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                close(hfd); hfd = -1;
+            } else if (pfds[idxH].revents & POLLIN) {
+                ssize_t n = read(hfd, hbuf, sizeof(hbuf));
+                if (n >= 3 && hbuf[0] == 0x05) {
+                    int16_t pressure = (int16_t)((uint16_t)hbuf[1] | ((uint16_t)hbuf[2] << 8));
+                    if (pressure > 0) {
+                        in144Boost = false;
+                        fingerLiftTs = 0;
+                        sendUdpToOsd("R|120");
+                    }
+                }
+            }
+        }
+
+        // 2. Stylus digitizer hover / touch (keeps 120Hz solid while pen is active)
+        if (idxP >= 0) {
+            if (pfds[idxP].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                close(penDigFd); penDigFd = -1;
+                penHoverOrDown = false;
+            } else if (pfds[idxP].revents & POLLIN) {
+                struct input_event evs[32];
+                ssize_t n = read(penDigFd, evs, sizeof(evs));
+                if (n > 0) {
+                    int cnt = (int)(n / sizeof(struct input_event));
+                    for (int k = 0; k < cnt; ++k) {
+                        const auto &e = evs[k];
+                        if (e.type == EV_KEY && (e.code == BTN_TOOL_PEN || e.code == BTN_TOUCH)) {
+                            if (e.value == 1) {
+                                penHoverOrDown = true;
+                                if (in144Boost) {
+                                    in144Boost = false;
+                                    fingerLiftTs = 0;
+                                    sendUdpToOsd("R|120");
+                                }
+                            } else if (e.code == BTN_TOOL_PEN && e.value == 0) {
+                                penHoverOrDown = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Finger touchscreen (boosts to 144Hz while finger scrolls, re-arms 120Hz 420ms after lift)
+        if (idxT >= 0) {
+            if (pfds[idxT].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                close(touchFd); touchFd = -1;
+                fingerDown = false;
+            } else if (pfds[idxT].revents & POLLIN) {
+                struct input_event evs[64];
+                ssize_t n = read(touchFd, evs, sizeof(evs));
+                if (n > 0) {
+                    int cnt = (int)(n / sizeof(struct input_event));
+                    for (int k = 0; k < cnt; ++k) {
+                        const auto &e = evs[k];
+                        if (e.type == EV_KEY && e.code == BTN_TOUCH) {
+                            if (e.value == 1) {
+                                fingerDown = true;
+                                fingerLiftTs = 0;
+                                if (!docked && !penHoverOrDown && !in144Boost) {
+                                    in144Boost = true;
+                                    sendUdpToOsd("R|144");
+                                }
+                            } else if (e.value == 0) {
+                                fingerDown = false;
+                                if (!docked && in144Boost) {
+                                    fingerLiftTs = tNow;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
     if (hfd >= 0) close(hfd);
+    if (touchFd >= 0) close(touchFd);
+    if (penDigFd >= 0) close(penDigFd);
     return nullptr;
 }
 
@@ -1376,11 +1485,15 @@ static void onSig(int) {
 }
 
 static void *delayedBootSyncThread(void *) {
-    // Give SystemUI & PenService a few seconds after boot to settle, then apply notif silence
-    // and disable org.lineageos.pen's choppy 350ms refresh_probe so 144Hz never flickers!
     sleep(4);
     if (!gRunning.load()) return nullptr;
     applyStatusBarNotifPolicy();
+    bool dockedNow = true;
+    {
+        std::lock_guard<std::mutex> lk(gMutex);
+        dockedNow = gState.docked;
+    }
+    sendUdpToOsd(dockedNow ? "R|144" : "R|120");
     runCmdBg("am startservice -n org.lineageos.pen/.PenService --ez refresh_probe false >/dev/null 2>&1");
     sleep(6);
     if (!gRunning.load()) return nullptr;

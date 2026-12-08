@@ -3440,11 +3440,21 @@ public final class KbdOsdEntry {
             }
         }
 
+        private boolean mPenCompact = false;
+
+        void setPenCompact(boolean compact) {
+            if (mPenCompact != compact) {
+                mPenCompact = compact;
+                requestLayout();
+                invalidate();
+            }
+        }
+
         @Override
         protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
             int wDp = (mMode == MODE_CAPS) ? 226
-                    : (mMode == MODE_VOLUME ? 376 : (mMode == MODE_PEN ? 348 : 334));
-            int hDp = (mMode == MODE_CAPS) ? 60 : 76;
+                    : (mMode == MODE_VOLUME ? 376 : (mMode == MODE_PEN ? (mPenCompact ? 276 : 348) : 334));
+            int hDp = (mMode == MODE_CAPS) ? 60 : (mMode == MODE_PEN && mPenCompact ? 68 : 76);
             setMeasuredDimension(Math.round(wDp * mDensity), Math.round(hDp * mDensity));
         }
 
@@ -6124,6 +6134,224 @@ public final class KbdOsdEntry {
     }
 
     // =========================================================================
+    // ROTATION-AWARE MAGNETIC-EDGE XIAOMI FOCUS PEN OSD CONTROLLER (muyu)
+    // =========================================================================
+    // Physical magnetic strip location on Xiaomi Pad 7 Pro (muyu):
+    //   Surface.ROTATION_90  (Landscape normal)   -> TOP edge
+    //   Surface.ROTATION_270 (Landscape reverse)  -> BOTTOM edge
+    //   Surface.ROTATION_0   (Portrait normal)    -> RIGHT edge
+    //   Surface.ROTATION_180 (Portrait reverse)   -> LEFT edge
+    private static final class PenMagneticOsdController {
+        private final Context mCtx;
+        private final WindowManager mWm;
+        private final DisplayManager mDm;
+        private final FrameLayout mRoot;
+        private final OsdPillView mPill;
+        private final WindowManager.LayoutParams mLp;
+        private boolean mAttached = false;
+        private boolean mShowing = false;
+        private int mLastRotation = -1;
+
+        private final Runnable mAutoHide = new Runnable() {
+            @Override public void run() { hideAnimated(); }
+        };
+
+        private final DisplayManager.DisplayListener mRotListener = new DisplayManager.DisplayListener() {
+            @Override public void onDisplayAdded(int displayId) {}
+            @Override public void onDisplayRemoved(int displayId) {}
+            @Override public void onDisplayChanged(int displayId) {
+                if (displayId != Display.DEFAULT_DISPLAY || !mShowing || !mAttached) return;
+                int rot = readCurrentRotation();
+                if (rot != mLastRotation) {
+                    applyEdgeForRotation(rot, true);
+                }
+            }
+        };
+
+        PenMagneticOsdController(Context ctx) {
+            mCtx = ctx;
+            mWm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+            mDm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+
+            mRoot = new FrameLayout(ctx);
+            mRoot.setClipChildren(false);
+            mRoot.setClipToPadding(false);
+
+            mPill = new OsdPillView(ctx, new TouchCallback() {
+                @Override public void onTouchStarted() {}
+                @Override public void onTouchEnded() {}
+                @Override public void onScrubSlider(int mode, float frac) {}
+                @Override public void onToggleMute() { openFocusPenApp(); }
+                @Override public void onToggleMixer() { openFocusPenApp(); }
+                @Override public void onCapsTap() { openFocusPenApp(); }
+            });
+            mPill.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { openFocusPenApp(); }
+            });
+            mRoot.addView(mPill, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                    | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                    | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
+            mLp = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    2020 /* TYPE_VOLUME_OVERLAY */,
+                    flags,
+                    PixelFormat.TRANSLUCENT);
+            mLp.setTitle("MuyuFocusPenOsd");
+            mLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            mLp.y = dp(ctx, 28);
+
+            if (mDm != null) {
+                try { mDm.registerDisplayListener(mRotListener, sMain); } catch (Throwable ignored) {}
+            }
+        }
+
+        private void openFocusPenApp() {
+            try {
+                Intent it = new Intent();
+                it.setClassName("com.muyu.focuspen", "com.muyu.focuspen.MainActivity");
+                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                mCtx.startActivity(it);
+                hideAnimated();
+            } catch (Throwable ignored) {}
+        }
+
+        private int readCurrentRotation() {
+            try {
+                if (mDm != null) {
+                    Display d = mDm.getDisplay(Display.DEFAULT_DISPLAY);
+                    if (d != null) return d.getRotation();
+                }
+            } catch (Throwable ignored) {}
+            try {
+                Display d = mWm.getDefaultDisplay();
+                if (d != null) return d.getRotation();
+            } catch (Throwable ignored) {}
+            return android.view.Surface.ROTATION_90;
+        }
+
+        private void applyEdgeForRotation(int rot, boolean updateLive) {
+            mLastRotation = rot;
+            boolean sideEdge = (rot == android.view.Surface.ROTATION_0 || rot == android.view.Surface.ROTATION_180);
+            mPill.setPenCompact(sideEdge);
+            if (rot == android.view.Surface.ROTATION_90) {
+                // Normal Landscape -> Pen magnetic strip is at TOP
+                mLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                mLp.x = 0;
+                mLp.y = dp(mCtx, 28);
+            } else if (rot == android.view.Surface.ROTATION_270) {
+                // Reverse Landscape -> Pen magnetic strip is at BOTTOM
+                mLp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+                mLp.x = 0;
+                mLp.y = dp(mCtx, 34);
+            } else if (rot == android.view.Surface.ROTATION_0) {
+                // Natural Portrait -> Pen magnetic strip is at RIGHT
+                mLp.gravity = Gravity.RIGHT | Gravity.CENTER_VERTICAL;
+                mLp.x = dp(mCtx, 16);
+                mLp.y = 0;
+            } else {
+                // Reverse Portrait (ROTATION_180) -> Pen magnetic strip is at LEFT
+                mLp.gravity = Gravity.LEFT | Gravity.CENTER_VERTICAL;
+                mLp.x = dp(mCtx, 16);
+                mLp.y = 0;
+            }
+            if (updateLive && mAttached) {
+                try { mWm.updateViewLayout(mRoot, mLp); } catch (Throwable ignored) {}
+            }
+        }
+
+        void show(String title, String subtitle, int soc, boolean charging, boolean placeErr) {
+            sMain.removeCallbacks(mAutoHide);
+            int rot = readCurrentRotation();
+            applyEdgeForRotation(rot, mAttached);
+
+            mPill.refreshPalette();
+            mPill.setPenState(title, subtitle, soc, charging, placeErr);
+
+            if (!mAttached) {
+                try {
+                    mWm.addView(mRoot, mLp);
+                    mAttached = true;
+                } catch (Throwable t) {
+                    try {
+                        mLp.type = 2038;
+                        mWm.addView(mRoot, mLp);
+                        mAttached = true;
+                    } catch (Throwable ignored) { return; }
+                }
+            }
+
+            if (!mShowing) {
+                mShowing = true;
+                mRoot.animate().cancel();
+                float startTx = 0f, startTy = 0f;
+                if (rot == android.view.Surface.ROTATION_90) startTy = -dp(mCtx, 30);
+                else if (rot == android.view.Surface.ROTATION_270) startTy = dp(mCtx, 30);
+                else if (rot == android.view.Surface.ROTATION_0) startTx = dp(mCtx, 36);
+                else startTx = -dp(mCtx, 36);
+
+                mRoot.setAlpha(0f);
+                mRoot.setTranslationX(startTx);
+                mRoot.setTranslationY(startTy);
+                mRoot.setScaleX(0.94f);
+                mRoot.setScaleY(0.94f);
+                mRoot.animate()
+                        .alpha(1f)
+                        .translationX(0f)
+                        .translationY(0f)
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(230)
+                        .setInterpolator(new PathInterpolator(0.05f, 0.7f, 0.1f, 1.0f))
+                        .setListener(null)
+                        .start();
+            } else {
+                mRoot.animate().cancel();
+                mRoot.setAlpha(1f);
+                mRoot.setTranslationX(0f);
+                mRoot.setTranslationY(0f);
+                mRoot.setScaleX(1f);
+                mRoot.setScaleY(1f);
+            }
+            sMain.postDelayed(mAutoHide, 2800L);
+        }
+
+        void hideAnimated() {
+            sMain.removeCallbacks(mAutoHide);
+            if (!mAttached || !mShowing) return;
+            mShowing = false;
+            float endTx = 0f, endTy = 0f;
+            if (mLastRotation == android.view.Surface.ROTATION_90) endTy = -dp(mCtx, 22);
+            else if (mLastRotation == android.view.Surface.ROTATION_270) endTy = dp(mCtx, 22);
+            else if (mLastRotation == android.view.Surface.ROTATION_0) endTx = dp(mCtx, 26);
+            else endTx = -dp(mCtx, 26);
+
+            mRoot.animate().cancel();
+            mRoot.animate()
+                    .alpha(0f)
+                    .translationX(endTx)
+                    .translationY(endTy)
+                    .scaleX(0.95f)
+                    .scaleY(0.95f)
+                    .setDuration(190)
+                    .setInterpolator(new PathInterpolator(0.3f, 0f, 0.8f, 0.15f))
+                    .setListener(new AnimatorListenerAdapter() {
+                        @Override public void onAnimationEnd(Animator animation) {
+                            if (!mShowing && mAttached) {
+                                try { mWm.removeViewImmediate(mRoot); } catch (Throwable ignored) {}
+                                mAttached = false;
+                            }
+                        }
+                    })
+                    .start();
+        }
+    }
+
+    // =========================================================================
     // HYPEROS FOCUS PEN LASER POINTER, SPOTLIGHT PROJECTOR & PEN OSD RECEIVER
     // =========================================================================
 
@@ -6131,16 +6359,16 @@ public final class KbdOsdEntry {
         private static final int UDP_PORT = 47623;
         private static final long IDLE_FADE_MS = 560L;
         private static final long HIGHLIGHTER_FADE_MS = 4500L;
-        private static final long VRR_RESTORE_MS = 1800L;
 
         private final Context mCtx;
         private final WindowManager mWm;
         private final LaserCanvasView mView;
+        private final PenMagneticOsdController mPenOsd;
         private final WindowManager.LayoutParams mLp;
         private boolean mAttached = false;
         private boolean mVisible = false;
-        private boolean mVrrPenActive = false;
-        private android.os.IBinder mSfBinder = null;
+        private volatile boolean mVrrPen120Active = false;
+        private volatile float mUserPeakHz = 144.0f;
 
         private final Runnable mIdleFadeRunnable = new Runnable() {
             @Override public void run() {
@@ -6148,16 +6376,11 @@ public final class KbdOsdEntry {
             }
         };
 
-        private final Runnable mVrrRestoreRunnable = new Runnable() {
-            @Override public void run() {
-                restoreNativeRefreshRate();
-            }
-        };
-
         FocusPenOverlayController(Context ctx) {
             mCtx = ctx;
             mWm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
             mView = new LaserCanvasView(ctx);
+            mPenOsd = new PenMagneticOsdController(ctx);
 
             int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                     | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -6185,20 +6408,11 @@ public final class KbdOsdEntry {
             sMain.postDelayed(new Runnable() {
                 @Override public void run() {
                     try {
-                        java.io.File cf = new java.io.File("/data/adb/muyu_focus_pen/config.json");
+                        JSONObject st = readFocusPenStateFile();
                         boolean hide = true;
-                        if (cf.isFile() && cf.canRead()) {
-                            java.io.FileInputStream fis = new java.io.FileInputStream(cf);
-                            byte[] b = new byte[(int) Math.min(cf.length(), 4096)];
-                            int n = fis.read(b);
-                            fis.close();
-                            if (n > 0) {
-                                String s = new String(b, 0, n, StandardCharsets.UTF_8);
-                                if (s.contains("\"hideStatusBarNotif\": false")
-                                        || s.contains("\"hideStatusBarNotif\":false")) {
-                                    hide = false;
-                                }
-                            }
+                        if (st != null) {
+                            JSONObject cfg = st.optJSONObject("config");
+                            if (cfg != null) hide = cfg.optBoolean("hideStatusBarNotif", true);
                         }
                         if (hide) applyPenBatteryNotifSilence(true);
                     } catch (Throwable ignored) {}
@@ -6217,14 +6431,12 @@ public final class KbdOsdEntry {
                     sock.receive(pkt);
                     final String msg = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8).trim();
                     if (msg.isEmpty()) continue;
-                    // Handle VRR micro-handoff IMMEDIATELY off main-thread latency if R|120!
+                    // Handle Adaptive 144Hz <-> 120Hz VRR in-process immediately (<2ms, zero fork, zero EPERM!)
                     if (msg.startsWith("R|120")) {
-                        requestPenVrr120();
+                        applyAdaptiveVrr120();
                         continue;
-                    } else if (msg.startsWith("R|auto")) {
-                        sMain.post(new Runnable() {
-                            @Override public void run() { restoreNativeRefreshRate(); }
-                        });
+                    } else if (msg.startsWith("R|144") || msg.startsWith("R|auto")) {
+                        restoreAdaptiveVrrNative();
                         continue;
                     }
                     sMain.post(new Runnable() {
@@ -6238,52 +6450,35 @@ public final class KbdOsdEntry {
             }
         }
 
-        private void requestPenVrr120() {
+        private void applyAdaptiveVrr120() {
             try {
-                float peak = Settings.System.getFloat(mCtx.getContentResolver(), "peak_refresh_rate", 144f);
-                if (peak <= 121f) return; // Already <= 120Hz, digitizer works natively!
-            } catch (Throwable ignored) {}
-            if (!mVrrPenActive) {
-                mVrrPenActive = true;
-                transactSfMode(0); // sfModeId=0 -> 120.0 Hz on muyu
-            }
-            sMain.removeCallbacks(mVrrRestoreRunnable);
-            sMain.postDelayed(mVrrRestoreRunnable, VRR_RESTORE_MS);
-        }
-
-        private void restoreNativeRefreshRate() {
-            sMain.removeCallbacks(mVrrRestoreRunnable);
-            if (!mVrrPenActive) return;
-            mVrrPenActive = false;
-            int targetMode = 1; // sfModeId=1 -> 144.0 Hz on muyu
-            try {
-                float peak = Settings.System.getFloat(mCtx.getContentResolver(), "peak_refresh_rate", 144f);
-                if (peak >= 135f) targetMode = 1;
-                else if (peak >= 110f) targetMode = 0;
-                else if (peak >= 80f) targetMode = 2;
-                else targetMode = 3;
-            } catch (Throwable ignored) {}
-            transactSfMode(targetMode);
-        }
-
-        private void transactSfMode(int sfModeId) {
-            try {
-                if (mSfBinder == null) {
-                    Class<?> smCls = Class.forName("android.os.ServiceManager");
-                    Method getSvc = smCls.getDeclaredMethod("getService", String.class);
-                    mSfBinder = (android.os.IBinder) getSvc.invoke(null, "SurfaceFlinger");
+                float cur = Settings.System.getFloat(mCtx.getContentResolver(), "peak_refresh_rate", 144.0f);
+                if (!mVrrPen120Active) {
+                    if (cur <= 121.0f && cur > 30.0f) {
+                        // User explicitly picked 60/90/120Hz — pen works natively, never touch it!
+                        return;
+                    }
+                    if (cur > 121.0f && cur <= 145.0f) {
+                        mUserPeakHz = cur;
+                    }
                 }
-                if (mSfBinder == null) return;
-                android.os.Parcel data = android.os.Parcel.obtain();
-                try {
-                    data.writeInterfaceToken("android.ui.ISurfaceComposer");
-                    data.writeInt(sfModeId);
-                    mSfBinder.transact(1035, data, null, android.os.IBinder.FLAG_ONEWAY);
-                } finally {
-                    data.recycle();
+                if (cur > 121.0f || !mVrrPen120Active) {
+                    mVrrPen120Active = true;
+                    Settings.System.putFloat(mCtx.getContentResolver(), "peak_refresh_rate", 120.0f);
                 }
             } catch (Throwable t) {
-                Log.w(TAG, "transactSfMode(" + sfModeId + ") failed", t);
+                Log.w(TAG, "applyAdaptiveVrr120 failed", t);
+            }
+        }
+
+        private void restoreAdaptiveVrrNative() {
+            try {
+                if (!mVrrPen120Active) return;
+                mVrrPen120Active = false;
+                float target = (mUserPeakHz > 121.0f && mUserPeakHz <= 145.0f) ? mUserPeakHz : 144.0f;
+                Settings.System.putFloat(mCtx.getContentResolver(), "peak_refresh_rate", target);
+            } catch (Throwable t) {
+                Log.w(TAG, "restoreAdaptiveVrrNative failed", t);
             }
         }
 
@@ -6355,9 +6550,7 @@ public final class KbdOsdEntry {
                     boolean charging = "1".equals(parts[3]);
                     boolean placeErr = "1".equals(parts[5]);
                     String sub = parts[6];
-                    if (sHud != null) {
-                        sHud.showPenStatus("Xiaomi Focus Pen", sub, soc, charging, placeErr);
-                    }
+                    mPenOsd.show("Xiaomi Focus Pen", sub, soc, charging, placeErr);
                 } else if ("M".equals(parts[0]) && parts.length >= 7) {
                     // M|<mode>|<dx>|<dy>|<color>|<size>|<radius>
                     String mode = parts[1];

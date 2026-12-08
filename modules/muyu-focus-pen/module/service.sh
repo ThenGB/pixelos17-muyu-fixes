@@ -22,7 +22,7 @@ sleep 2
   done
   if [ -f "$MODDIR/MuyuFocusPen.apk" ]; then
     CUR_VER="$(dumpsys package com.muyu.focuspen 2>/dev/null | grep -m1 versionCode= | sed 's/.*versionCode=\([0-9]*\).*/\1/')"
-    if [ "$CUR_VER" != "1110" ]; then
+    if [ "$CUR_VER" != "1120" ]; then
       cp "$MODDIR/MuyuFocusPen.apk" /data/local/tmp/MuyuFocusPen.apk
       pm install -r -g /data/local/tmp/MuyuFocusPen.apk >/dev/null 2>&1 || true
       rm -f /data/local/tmp/MuyuFocusPen.apk

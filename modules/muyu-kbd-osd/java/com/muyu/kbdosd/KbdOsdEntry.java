@@ -25,6 +25,9 @@ import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
+import android.graphics.RadialGradient;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
@@ -107,6 +110,7 @@ public final class KbdOsdEntry {
     private static final int MODE_VOLUME = 1;
     private static final int MODE_BRIGHTNESS = 2;
     private static final int MODE_CAPS = 3;
+    private static final int MODE_PEN = 4;
 
     // AOSP Gamma BrightnessUtils constants (1:1 with QS brightness slider)
     private static final float GAMMA_R = 0.5f;
@@ -135,6 +139,7 @@ public final class KbdOsdEntry {
     private static OsdWindowController sHud;
     private static AudioSidebarController sSidebar;
     private static BtLowLatencyBridge sBtBridge;
+    private static FocusPenOverlayController sPenOverlay;
     private static volatile Object sVolumeComponentRef = null;
     private static volatile Window sGuardedVolumeWindow = null;
     private static volatile View sGuardedVolumeDecor = null;
@@ -156,12 +161,14 @@ public final class KbdOsdEntry {
                     sBtBridge.start();
                     sSidebar = new AudioSidebarController(app);
                     sSidebar.start();
+                    sPenOverlay = new FocusPenOverlayController(app);
+                    sPenOverlay.start();
                     installBrightnessDialogSuppressor(app);
                     installBrightnessDisplayListener(app);
                     installVolumeChangeReceiver(app);
                     installPreviewReceiver(app);
                     scheduleVolumeCallbackHook();
-                    Log.i(TAG, "Adaptive Keyboard OSD v2.13.0 (Zero-Shift Dual-Window Mixer + Silky Spring + Audio Sidebar) installed in " + app.getPackageName());
+                    Log.i(TAG, "Adaptive Keyboard OSD v2.14.0 (Focus Pen OSD + HyperOS Laser/Spotlight + Dual-Window Mixer) installed in " + app.getPackageName());
                 } catch (Throwable t) {
                     Log.e(TAG, "Failed to install KbdOsdEntry", t);
                 }
@@ -1429,6 +1436,21 @@ public final class KbdOsdEntry {
             mPill.refreshPalette();
             mPill.setCapsState(on);
             showInternal();
+        }
+
+        void showPenStatus(String title, String subtitle, int soc, boolean charging, boolean placeErr) {
+            mSysDockOnly = false;
+            applyWindowAnchorMode(false);
+            mMixerExpanded = false;
+            mMixerAnimGen++;
+            detachMixerWindowSafe();
+            mSecondaryDevBar.setVisibility(View.GONE);
+            mMixerChip.setVisibility(View.GONE);
+            mPill.setVisibility(View.VISIBLE);
+            mPill.refreshPalette();
+            showInternal();
+            mPill.setPenState(title, subtitle, soc, charging, placeErr);
+            resetAutoHide(2600L);
         }
 
         /**
@@ -2942,6 +2964,10 @@ public final class KbdOsdEntry {
         private float mVelProgress = 0f;
         private boolean mMuted = false;
         private boolean mCapsOn = false;
+        private String mPenSubtitle = "";
+        private int mPenSoc = -1;
+        private boolean mPenCharging = false;
+        private boolean mPenPlaceErr = false;
         private float mCapsAnim = 0f;     // 0f = OFF -> 1f = ON (spring-interpolated!)
         private float mCapsTarget = 0f;
         private float mCapsVel = 0f;
@@ -3172,7 +3198,7 @@ public final class KbdOsdEntry {
             int action = ev.getActionMasked();
             float x = ev.getX();
 
-            if (mMode == MODE_CAPS) {
+            if (mMode == MODE_CAPS || mMode == MODE_PEN) {
                 if (action == MotionEvent.ACTION_UP) {
                     mCallback.onCapsTap();
                 }
@@ -3371,6 +3397,27 @@ public final class KbdOsdEntry {
             }
         }
 
+        void setPenState(String title, String subtitle, int soc, boolean charging, boolean placeErr) {
+            boolean modeChanged = (mMode != MODE_PEN);
+            mMode = MODE_PEN;
+            mTitle = (title != null && !title.isEmpty()) ? title : "Xiaomi Focus Pen";
+            mPenSubtitle = subtitle != null ? subtitle : "";
+            mPenSoc = soc;
+            mPenCharging = charging;
+            mPenPlaceErr = placeErr;
+            float target = (soc >= 0 && soc <= 100) ? (soc / 100f) : 0f;
+            mTargetProgress = target;
+            if (modeChanged) {
+                mDisplayProgress = Math.max(0f, target - 0.14f);
+                mVelProgress = 0f;
+                requestLayout();
+            }
+            mIconBounce = 0.18f;
+            mFillGlow = 0.9f;
+            ensureSpringRunning();
+            invalidate();
+        }
+
         void setCapsState(boolean on) {
             boolean modeChanged = (mMode != MODE_CAPS);
             boolean stateChanged = (mCapsOn != on);
@@ -3395,7 +3442,8 @@ public final class KbdOsdEntry {
 
         @Override
         protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-            int wDp = (mMode == MODE_CAPS) ? 226 : (mMode == MODE_VOLUME ? 376 : 334);
+            int wDp = (mMode == MODE_CAPS) ? 226
+                    : (mMode == MODE_VOLUME ? 376 : (mMode == MODE_PEN ? 348 : 334));
             int hDp = (mMode == MODE_CAPS) ? 60 : 76;
             setMeasuredDimension(Math.round(wDp * mDensity), Math.round(hDp * mDensity));
         }
@@ -3435,6 +3483,17 @@ public final class KbdOsdEntry {
             if (mMode == MODE_CAPS) {
                 iconBgColor = blendColors(mColorIconBgMuted, mColorIconBg, capsT);
                 iconColor = blendColors(mColorIconFgMuted, mColorIconFg, capsT);
+            } else if (mMode == MODE_PEN) {
+                if (mPenPlaceErr) {
+                    iconBgColor = 0x55FBBF24;
+                    iconColor = 0xFFFBBF24;
+                } else if (mPenCharging) {
+                    iconBgColor = 0x4834D399;
+                    iconColor = 0xFF34D399;
+                } else {
+                    iconBgColor = mColorIconBg;
+                    iconColor = mColorIconFg;
+                }
             } else {
                 boolean inactive = (mMode == MODE_VOLUME && mMuted);
                 iconBgColor = inactive ? mColorIconBgMuted : mColorIconBg;
@@ -3450,6 +3509,8 @@ public final class KbdOsdEntry {
                 drawVolumeIcon(canvas, cx, cy, 10.5f * mDensity, iconColor, mDisplayProgress, mMuted);
             } else if (mMode == MODE_BRIGHTNESS) {
                 drawSunIcon(canvas, cx, cy, 10.5f * mDensity, iconColor, mDisplayProgress);
+            } else if (mMode == MODE_PEN) {
+                drawPenIcon(canvas, cx, cy, 10.2f * mDensity, iconColor, mPenCharging);
             } else {
                 drawCapsIcon(canvas, cx, cy, 10f * mDensity, iconColor, capsT > 0.5f);
             }
@@ -3458,6 +3519,9 @@ public final class KbdOsdEntry {
             if (mMode == MODE_CAPS) {
                 mMixerLeftX = 0f;
                 drawCapsContent(canvas, mIconRightX + 13f * mDensity, w - 16f * mDensity, cy);
+            } else if (mMode == MODE_PEN) {
+                mMixerLeftX = 0f;
+                drawPenContent(canvas, mIconRightX + 14f * mDensity, w - 22f * mDensity, h);
             } else if (mMode == MODE_VOLUME) {
                 // Unified Main OSD Pill with integrated right-side Mixer action button!
                 float mixerR = 21.5f * mDensity;
@@ -3628,6 +3692,68 @@ public final class KbdOsdEntry {
                     mRect.set(capCx - capW / 2f, trackCy - capH / 2f, capCx + capW / 2f, trackCy + capH / 2f);
                     canvas.drawRoundRect(mRect, capW / 2f, capW / 2f, mThumbPaint);
                 }
+            }
+        }
+
+        private void drawPenContent(Canvas canvas, float left, float right, float h) {
+            mTitlePaint.setColor(mColorValue);
+            mTitlePaint.setTextAlign(Paint.Align.LEFT);
+            float topBaseline = 26.5f * mDensity;
+            String head = mPenSubtitle.isEmpty() ? mTitle : (mTitle + "  •  " + mPenSubtitle);
+            canvas.drawText(head, left, topBaseline, mTitlePaint);
+
+            String pctStr = (mPenSoc >= 0 && mPenSoc <= 100)
+                    ? ((mPenCharging ? "⚡ " : "") + mPenSoc + "%")
+                    : (mPenPlaceErr ? "!" : "");
+            int valCol = mPenPlaceErr ? 0xFFFBBF24 : (mPenCharging ? 0xFF34D399 : mColorValue);
+            mValuePaint.setColor(valCol);
+            mValuePaint.setTextAlign(Paint.Align.RIGHT);
+            canvas.drawText(pctStr, right, topBaseline, mValuePaint);
+
+            float trackH = 12f * mDensity;
+            float trackCy = h - 22.5f * mDensity;
+            float trackTop = trackCy - trackH / 2f;
+            float trackBottom = trackCy + trackH / 2f;
+            float trackR = trackH / 2f;
+
+            mTrackBgPaint.setColor(mColorTrackBg);
+            mRect.set(left, trackTop, right, trackBottom);
+            canvas.drawRoundRect(mRect, trackR, trackR, mTrackBgPaint);
+
+            float frac = (mPenSoc >= 0 && mPenSoc <= 100) ? Math.max(0f, Math.min(1f, mDisplayProgress)) : 0f;
+            if (frac > 0.01f) {
+                float fillW = Math.max(trackH, (right - left) * frac);
+                float fillRight = Math.min(right, left + fillW);
+                int cStart = mPenPlaceErr ? 0xFFF59E0B : (mPenCharging ? 0xFF10B981 : mColorAccentStart);
+                int cEnd   = mPenPlaceErr ? 0xFFFBBF24 : (mPenCharging ? 0xFF34D399 : mColorAccentEnd);
+                LinearGradient grad = new LinearGradient(left, trackTop, fillRight, trackTop, cStart, cEnd, Shader.TileMode.CLAMP);
+                mTrackFillPaint.setShader(grad);
+                mRect.set(left, trackTop, fillRight, trackBottom);
+                canvas.drawRoundRect(mRect, trackR, trackR, mTrackFillPaint);
+                mTrackFillPaint.setShader(null);
+            }
+        }
+
+        private void drawPenIcon(Canvas c, float cx, float cy, float r, int color, boolean charging) {
+            mIconPaint.setColor(color);
+            mIconPaint.setStyle(Paint.Style.STROKE);
+            mIconPaint.setStrokeCap(Paint.Cap.ROUND);
+            mIconPaint.setStrokeJoin(Paint.Join.ROUND);
+            mIconPaint.setStrokeWidth(1.9f * mDensity);
+
+            // Sleek diagonal stylus body + nib
+            mPath.reset();
+            mPath.moveTo(cx - r * 0.68f, cy + r * 0.68f);
+            mPath.lineTo(cx - r * 0.22f, cy + r * 0.56f);
+            mPath.lineTo(cx + r * 0.68f, cy - r * 0.34f);
+            mPath.lineTo(cx + r * 0.34f, cy - r * 0.68f);
+            mPath.lineTo(cx - r * 0.56f, cy + r * 0.22f);
+            mPath.close();
+            c.drawPath(mPath, mIconPaint);
+
+            if (charging) {
+                mIconPaint.setStyle(Paint.Style.FILL);
+                c.drawCircle(cx + r * 0.55f, cy + r * 0.52f, 2.3f * mDensity, mIconPaint);
             }
         }
 
@@ -4505,6 +4631,45 @@ public final class KbdOsdEntry {
             tvTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
             tvTitle.setTextColor(cTxt);
             hdr.addView(tvTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            // Compact live Xiaomi Focus Pen status pill inside Sidebar header (moves pen battery cleanly into UI!)
+            JSONObject penSt = readFocusPenStateFile();
+            if (penSt != null && penSt.optBoolean("ok", false)) {
+                int pSoc = penSt.optInt("soc", -1);
+                boolean pChg = penSt.optBoolean("charging", false);
+                boolean pDocked = penSt.optBoolean("docked", false);
+                boolean pBt = penSt.optBoolean("btConnected", false);
+                if (pDocked || pBt || pSoc >= 0) {
+                    TextView penChip = new TextView(mCtx);
+                    String pTxt = "✎ " + (pSoc >= 0 ? (pSoc + "%") : "Pen") + (pChg ? " ⚡" : "");
+                    penChip.setText(pTxt);
+                    penChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+                    penChip.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                    penChip.setTextColor(pChg ? cEmerald : cAcc);
+                    penChip.setPadding(dp(mCtx, 8), dp(mCtx, 4), dp(mCtx, 8), dp(mCtx, 4));
+                    GradientDrawable pBg = new GradientDrawable();
+                    pBg.setColor(pChg ? cEmeraldBg : cCard);
+                    pBg.setCornerRadius(dp(mCtx, 11));
+                    penChip.setBackground(pBg);
+                    LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    pLp.rightMargin = dp(mCtx, 6);
+                    penChip.setLayoutParams(pLp);
+                    penChip.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                            closeSidebar();
+                            try {
+                                Intent it = new Intent();
+                                it.setClassName("com.muyu.focuspen", "com.muyu.focuspen.MainActivity");
+                                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                mCtx.startActivity(it);
+                            } catch (Throwable ignored) {}
+                        }
+                    });
+                    hdr.addView(penChip);
+                }
+            }
 
             TextView btnFlip = makeIconBtn("⇄", cCard, cSub);
             btnFlip.setOnClickListener(new View.OnClickListener() {
@@ -5933,6 +6098,565 @@ public final class KbdOsdEntry {
     private static float sp(Context ctx, float sp) {
         return TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_SP, sp, ctx.getResources().getDisplayMetrics());
+    }
+
+    private static JSONObject readFocusPenStateFile() {
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection) new java.net.URL("http://127.0.0.1:47624/status").openConnection();
+            c.setRequestMethod("GET");
+            c.setConnectTimeout(350);
+            c.setReadTimeout(500);
+            if (c.getResponseCode() == 200) {
+                java.io.InputStream is = c.getInputStream();
+                byte[] buf = new byte[4096];
+                java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                int n;
+                while ((n = is.read(buf)) > 0) baos.write(buf, 0, n);
+                is.close();
+                return new JSONObject(baos.toString("UTF-8"));
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.disconnect();
+        }
+        return null;
+    }
+
+    // =========================================================================
+    // HYPEROS FOCUS PEN LASER POINTER, SPOTLIGHT PROJECTOR & PEN OSD RECEIVER
+    // =========================================================================
+
+    private static final class FocusPenOverlayController {
+        private static final int UDP_PORT = 47623;
+        private static final long IDLE_FADE_MS = 560L;
+        private static final long HIGHLIGHTER_FADE_MS = 4500L;
+        private static final long VRR_RESTORE_MS = 1800L;
+
+        private final Context mCtx;
+        private final WindowManager mWm;
+        private final LaserCanvasView mView;
+        private final WindowManager.LayoutParams mLp;
+        private boolean mAttached = false;
+        private boolean mVisible = false;
+        private boolean mVrrPenActive = false;
+        private android.os.IBinder mSfBinder = null;
+
+        private final Runnable mIdleFadeRunnable = new Runnable() {
+            @Override public void run() {
+                hideBeam();
+            }
+        };
+
+        private final Runnable mVrrRestoreRunnable = new Runnable() {
+            @Override public void run() {
+                restoreNativeRefreshRate();
+            }
+        };
+
+        FocusPenOverlayController(Context ctx) {
+            mCtx = ctx;
+            mWm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+            mView = new LaserCanvasView(ctx);
+
+            int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                    | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                    | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
+            mLp = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    2020 /* TYPE_VOLUME_OVERLAY */,
+                    flags,
+                    PixelFormat.TRANSLUCENT);
+            mLp.setTitle("MuyuFocusPenLaser");
+        }
+
+        void start() {
+            Thread t = new Thread(new Runnable() {
+                @Override public void run() {
+                    runUdpLoop();
+                }
+            }, "MuyuFocusPenUdp");
+            t.setDaemon(true);
+            t.start();
+            // Apply clean XiaomiPenBattery channel silence shortly after SystemUI startup
+            sMain.postDelayed(new Runnable() {
+                @Override public void run() {
+                    try {
+                        java.io.File cf = new java.io.File("/data/adb/muyu_focus_pen/config.json");
+                        boolean hide = true;
+                        if (cf.isFile() && cf.canRead()) {
+                            java.io.FileInputStream fis = new java.io.FileInputStream(cf);
+                            byte[] b = new byte[(int) Math.min(cf.length(), 4096)];
+                            int n = fis.read(b);
+                            fis.close();
+                            if (n > 0) {
+                                String s = new String(b, 0, n, StandardCharsets.UTF_8);
+                                if (s.contains("\"hideStatusBarNotif\": false")
+                                        || s.contains("\"hideStatusBarNotif\":false")) {
+                                    hide = false;
+                                }
+                            }
+                        }
+                        if (hide) applyPenBatteryNotifSilence(true);
+                    } catch (Throwable ignored) {}
+                }
+            }, 4500L);
+        }
+
+        private void runUdpLoop() {
+            java.net.DatagramSocket sock = null;
+            try {
+                sock = new java.net.DatagramSocket(UDP_PORT, java.net.InetAddress.getByName("127.0.0.1"));
+                byte[] buf = new byte[512];
+                java.net.DatagramPacket pkt = new java.net.DatagramPacket(buf, buf.length);
+                Log.i(TAG, "FocusPenOverlayController listening on UDP 127.0.0.1:" + UDP_PORT);
+                while (true) {
+                    sock.receive(pkt);
+                    final String msg = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8).trim();
+                    if (msg.isEmpty()) continue;
+                    // Handle VRR micro-handoff IMMEDIATELY off main-thread latency if R|120!
+                    if (msg.startsWith("R|120")) {
+                        requestPenVrr120();
+                        continue;
+                    } else if (msg.startsWith("R|auto")) {
+                        sMain.post(new Runnable() {
+                            @Override public void run() { restoreNativeRefreshRate(); }
+                        });
+                        continue;
+                    }
+                    sMain.post(new Runnable() {
+                        @Override public void run() { handlePacket(msg); }
+                    });
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "FocusPenOverlay UDP loop ended", t);
+            } finally {
+                if (sock != null) try { sock.close(); } catch (Throwable ignored) {}
+            }
+        }
+
+        private void requestPenVrr120() {
+            try {
+                float peak = Settings.System.getFloat(mCtx.getContentResolver(), "peak_refresh_rate", 144f);
+                if (peak <= 121f) return; // Already <= 120Hz, digitizer works natively!
+            } catch (Throwable ignored) {}
+            if (!mVrrPenActive) {
+                mVrrPenActive = true;
+                transactSfMode(0); // sfModeId=0 -> 120.0 Hz on muyu
+            }
+            sMain.removeCallbacks(mVrrRestoreRunnable);
+            sMain.postDelayed(mVrrRestoreRunnable, VRR_RESTORE_MS);
+        }
+
+        private void restoreNativeRefreshRate() {
+            sMain.removeCallbacks(mVrrRestoreRunnable);
+            if (!mVrrPenActive) return;
+            mVrrPenActive = false;
+            int targetMode = 1; // sfModeId=1 -> 144.0 Hz on muyu
+            try {
+                float peak = Settings.System.getFloat(mCtx.getContentResolver(), "peak_refresh_rate", 144f);
+                if (peak >= 135f) targetMode = 1;
+                else if (peak >= 110f) targetMode = 0;
+                else if (peak >= 80f) targetMode = 2;
+                else targetMode = 3;
+            } catch (Throwable ignored) {}
+            transactSfMode(targetMode);
+        }
+
+        private void transactSfMode(int sfModeId) {
+            try {
+                if (mSfBinder == null) {
+                    Class<?> smCls = Class.forName("android.os.ServiceManager");
+                    Method getSvc = smCls.getDeclaredMethod("getService", String.class);
+                    mSfBinder = (android.os.IBinder) getSvc.invoke(null, "SurfaceFlinger");
+                }
+                if (mSfBinder == null) return;
+                android.os.Parcel data = android.os.Parcel.obtain();
+                try {
+                    data.writeInterfaceToken("android.ui.ISurfaceComposer");
+                    data.writeInt(sfModeId);
+                    mSfBinder.transact(1035, data, null, android.os.IBinder.FLAG_ONEWAY);
+                } finally {
+                    data.recycle();
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "transactSfMode(" + sfModeId + ") failed", t);
+            }
+        }
+
+        private void applyPenBatteryNotifSilence(boolean hide) {
+            try {
+                int uid = mCtx.getPackageManager().getPackageUid("org.lineageos.pen", 0);
+                Method getSvc = android.app.NotificationManager.class.getDeclaredMethod("getService");
+                getSvc.setAccessible(true);
+                Object inm = getSvc.invoke(null);
+                if (inm == null) return;
+
+                // Fetch XiaomiPenBattery channel ONLY (keep XiaomiPen pairing channel intact!)
+                Object ch = null;
+                for (Method m : inm.getClass().getMethods()) {
+                    if ("getNotificationChannelForPackage".equals(m.getName())) {
+                        Class<?>[] pt = m.getParameterTypes();
+                        if (pt.length == 5) {
+                            ch = m.invoke(inm, "org.lineageos.pen", uid, "XiaomiPenBattery", null, false);
+                            break;
+                        } else if (pt.length == 4) {
+                            ch = m.invoke(inm, "org.lineageos.pen", uid, "XiaomiPenBattery", false);
+                            break;
+                        }
+                    }
+                }
+                if (ch instanceof android.app.NotificationChannel) {
+                    android.app.NotificationChannel nc = (android.app.NotificationChannel) ch;
+                    nc.setImportance(hide ? 0 /* IMPORTANCE_NONE */ : 2 /* IMPORTANCE_LOW */);
+                    try {
+                        Method lockM = nc.getClass().getMethod("lockFields", int.class);
+                        lockM.invoke(nc, 4 /* USER_LOCKED_IMPORTANCE */);
+                    } catch (Throwable ignored) {}
+                    for (Method m : inm.getClass().getMethods()) {
+                        if ("updateNotificationChannelForPackage".equals(m.getName())
+                                && m.getParameterTypes().length == 3) {
+                            m.invoke(inm, "org.lineageos.pen", uid, nc);
+                            break;
+                        }
+                    }
+                    Log.i(TAG, "Updated org.lineageos.pen XiaomiPenBattery channel importance=" + (hide ? 0 : 2));
+                }
+                if (hide) {
+                    // Also cancel currently posted XiaomiPenBattery notification (id=1001)
+                    for (Method m : inm.getClass().getMethods()) {
+                        if ("cancelNotificationWithTag".equals(m.getName())) {
+                            Class<?>[] pt = m.getParameterTypes();
+                            if (pt.length == 5) {
+                                m.invoke(inm, "org.lineageos.pen", "org.lineageos.pen", null, 1001, 0);
+                                break;
+                            } else if (pt.length == 4) {
+                                m.invoke(inm, "org.lineageos.pen", null, 1001, 0);
+                                break;
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "applyPenBatteryNotifSilence(" + hide + ") error", t);
+            }
+        }
+
+        private void handlePacket(String msg) {
+            try {
+                String[] parts = msg.split("\\|", -1);
+                if (parts.length == 0) return;
+                if ("O".equals(parts[0]) && parts.length >= 7) {
+                    // O|<event>|<soc>|<charging>|<docked>|<placeErr>|<subtitle>
+                    int soc = Integer.parseInt(parts[2]);
+                    boolean charging = "1".equals(parts[3]);
+                    boolean placeErr = "1".equals(parts[5]);
+                    String sub = parts[6];
+                    if (sHud != null) {
+                        sHud.showPenStatus("Xiaomi Focus Pen", sub, soc, charging, placeErr);
+                    }
+                } else if ("M".equals(parts[0]) && parts.length >= 7) {
+                    // M|<mode>|<dx>|<dy>|<color>|<size>|<radius>
+                    String mode = parts[1];
+                    float dx = Float.parseFloat(parts[2]);
+                    float dy = Float.parseFloat(parts[3]);
+                    int color = parseColorSafe(parts[4], 0xFFFF3B30);
+                    float size = Float.parseFloat(parts[5]);
+                    int radiusDp = Integer.parseInt(parts[6]);
+                    int mKind = "spotlight".equals(mode) ? 1 : ("highlighter".equals(mode) ? 2 : 0);
+                    showOrMoveBeam(mKind, dx, dy, color, size, radiusDp);
+                } else if ("P".equals(parts[0]) && parts.length >= 2) {
+                    int color = parseColorSafe(parts[1], 0xFFFF3B30);
+                    if (mVisible) mView.triggerPulse(color);
+                } else if ("C".equals(parts[0])) {
+                    mView.clearInk();
+                    hideBeam();
+                } else if ("N".equals(parts[0]) && parts.length >= 2) {
+                    applyPenBatteryNotifSilence("hide".equals(parts[1]));
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        private void showOrMoveBeam(int modeKind, float dx, float dy, int color, float size, int radiusDp) {
+            sMain.removeCallbacks(mIdleFadeRunnable);
+            boolean freshlyOpened = !mVisible;
+            if (!mAttached) {
+                try {
+                    mWm.addView(mView, mLp);
+                    mAttached = true;
+                } catch (Throwable t) {
+                    try {
+                        mLp.type = 2038;
+                        mWm.addView(mView, mLp);
+                        mAttached = true;
+                    } catch (Throwable ignored) { return; }
+                }
+            }
+            if (!mVisible) {
+                mVisible = true;
+                mView.resetToCenter();
+                mView.animate().cancel();
+                mView.setAlpha(0f);
+                mView.animate().alpha(1f).setDuration(110).setListener(null).start();
+            }
+            mView.updateMotion(modeKind, dx, dy, color, size, radiusDp, freshlyOpened);
+            sMain.postDelayed(mIdleFadeRunnable, modeKind == 2 ? HIGHLIGHTER_FADE_MS : IDLE_FADE_MS);
+        }
+
+        private void hideBeam() {
+            if (!mAttached || !mVisible) return;
+            mVisible = false;
+            mView.animate().cancel();
+            mView.animate()
+                    .alpha(0f)
+                    .setDuration(260)
+                    .setListener(new AnimatorListenerAdapter() {
+                        @Override public void onAnimationEnd(Animator animation) {
+                            if (!mVisible && mAttached) {
+                                try { mWm.removeViewImmediate(mView); } catch (Throwable ignored) {}
+                                mAttached = false;
+                                mView.clearTrail();
+                                mView.clearInk();
+                            }
+                        }
+                    })
+                    .start();
+        }
+
+        private static int parseColorSafe(String hex, int def) {
+            try { return Color.parseColor(hex); } catch (Throwable ignored) { return def; }
+        }
+
+        private static final class LaserCanvasView extends View {
+            private static final int TRAIL_MAX = 14;
+            private static final int INK_MAX = 260;
+            private final float mDensity;
+            private final float[] mTrailX = new float[TRAIL_MAX];
+            private final float[] mTrailY = new float[TRAIL_MAX];
+            private int mTrailCount = 0;
+
+            private final float[] mInkX = new float[INK_MAX];
+            private final float[] mInkY = new float[INK_MAX];
+            private int mInkCount = 0;
+
+            private int mModeKind = 0; // 0=laser, 1=spotlight, 2=highlighter
+            private float mTargetX = 0f, mTargetY = 0f;
+            private float mX = 0f, mY = 0f;
+            private int mColor = 0xFFFF3B30;
+            private float mSize = 1.0f;
+            private int mSpotRadiusDp = 135;
+            private float mPulseAnim = 0f;
+            private boolean mTickRunning = false;
+
+            private final Paint mPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Paint mScrimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Paint mClearPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+            private final Choreographer.FrameCallback mTick = new Choreographer.FrameCallback() {
+                @Override
+                public void doFrame(long frameTimeNanos) {
+                    if (!mTickRunning) return;
+                    float dx = mTargetX - mX;
+                    float dy = mTargetY - mY;
+                    mX += dx * 0.42f;
+                    mY += dy * 0.42f;
+
+                    if (mModeKind == 0) {
+                        for (int i = Math.min(mTrailCount, TRAIL_MAX - 1); i > 0; i--) {
+                            mTrailX[i] = mTrailX[i - 1];
+                            mTrailY[i] = mTrailY[i - 1];
+                        }
+                        mTrailX[0] = mX;
+                        mTrailY[0] = mY;
+                        if (mTrailCount < TRAIL_MAX) mTrailCount++;
+                    } else if (mModeKind == 2) {
+                        if (mInkCount == 0 || Math.hypot(mX - mInkX[mInkCount - 1], mY - mInkY[mInkCount - 1]) > 2.5f * mDensity) {
+                            if (mInkCount >= INK_MAX) {
+                                System.arraycopy(mInkX, 1, mInkX, 0, INK_MAX - 1);
+                                System.arraycopy(mInkY, 1, mInkY, 0, INK_MAX - 1);
+                                mInkCount = INK_MAX - 1;
+                            }
+                            mInkX[mInkCount] = mX;
+                            mInkY[mInkCount] = mY;
+                            mInkCount++;
+                        }
+                    }
+                    if (mPulseAnim > 0.01f) {
+                        mPulseAnim *= 0.88f;
+                    } else {
+                        mPulseAnim = 0f;
+                    }
+
+                    invalidate();
+                    boolean moving = (Math.abs(dx) > 0.35f || Math.abs(dy) > 0.35f || mPulseAnim > 0.01f);
+                    if (moving && isAttachedToWindow()) {
+                        Choreographer.getInstance().postFrameCallback(this);
+                    } else {
+                        mTickRunning = false;
+                    }
+                }
+            };
+
+            LaserCanvasView(Context ctx) {
+                super(ctx);
+                mDensity = ctx.getResources().getDisplayMetrics().density;
+                setLayerType(LAYER_TYPE_HARDWARE, null);
+                mScrimPaint.setColor(0x98000000);
+                mClearPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.CLEAR));
+            }
+
+            void resetToCenter() {
+                DisplayMetrics dm = getResources().getDisplayMetrics();
+                mX = mTargetX = dm.widthPixels * 0.5f;
+                mY = mTargetY = dm.heightPixels * 0.5f;
+                mTrailCount = 0;
+            }
+
+            void clearTrail() {
+                mTrailCount = 0;
+                mTickRunning = false;
+            }
+
+            void clearInk() {
+                mInkCount = 0;
+                invalidate();
+            }
+
+            void triggerPulse(int color) {
+                mColor = color;
+                mPulseAnim = 1.0f;
+                ensureTick();
+            }
+
+            void updateMotion(int modeKind, float dx, float dy, int color, float size, int radiusDp, boolean reset) {
+                DisplayMetrics dm = getResources().getDisplayMetrics();
+                float w = Math.max(1f, getWidth() > 0 ? getWidth() : dm.widthPixels);
+                float h = Math.max(1f, getHeight() > 0 ? getHeight() : dm.heightPixels);
+                if (reset || (mTargetX == 0f && mTargetY == 0f)) {
+                    mX = mTargetX = w * 0.5f;
+                    mY = mTargetY = h * 0.5f;
+                    mTrailCount = 0;
+                    mInkCount = 0;
+                }
+                if (mModeKind != modeKind) {
+                    mTrailCount = 0;
+                    if (modeKind != 2) mInkCount = 0;
+                }
+                mModeKind = modeKind;
+                mColor = color;
+                mSize = Math.max(0.5f, Math.min(2.0f, size));
+                mSpotRadiusDp = Math.max(70, Math.min(240, radiusDp));
+                mTargetX = Math.max(12f * mDensity, Math.min(w - 12f * mDensity, mTargetX + dx * mDensity * 1.4f));
+                mTargetY = Math.max(12f * mDensity, Math.min(h - 12f * mDensity, mTargetY + dy * mDensity * 1.4f));
+                ensureTick();
+            }
+
+            private void ensureTick() {
+                if (!mTickRunning) {
+                    mTickRunning = true;
+                    Choreographer.getInstance().postFrameCallback(mTick);
+                }
+            }
+
+            @Override
+            protected void onDetachedFromWindow() {
+                mTickRunning = false;
+                super.onDetachedFromWindow();
+            }
+
+            @Override
+            protected void onDraw(Canvas canvas) {
+                float w = getWidth();
+                float h = getHeight();
+                if (w <= 4f || h <= 4f) return;
+
+                if (mModeKind == 1) {
+                    // HyperOS Spotlight Projector: dimmed scrim + glowing crystal-clear circular spotlight
+                    float r = mSpotRadiusDp * mDensity * mSize;
+                    int save = canvas.saveLayer(0f, 0f, w, h, null);
+                    canvas.drawRect(0f, 0f, w, h, mScrimPaint);
+                    canvas.drawCircle(mX, mY, r, mClearPaint);
+                    canvas.restoreToCount(save);
+
+                    // Crisp glowing spotlight rim
+                    mPaint.setStyle(Paint.Style.STROKE);
+                    mPaint.setStrokeWidth(2.4f * mDensity);
+                    mPaint.setColor(withAlpha(Color.WHITE, 190));
+                    canvas.drawCircle(mX, mY, r, mPaint);
+
+                    mPaint.setStrokeWidth(6f * mDensity);
+                    mPaint.setColor(withAlpha(mColor, 72));
+                    canvas.drawCircle(mX, mY, r + 2f * mDensity, mPaint);
+                    mPaint.setStyle(Paint.Style.FILL);
+                } else if (mModeKind == 2) {
+                    // HyperOS Highlighter / On-Screen Annotation Ink
+                    if (mInkCount >= 2) {
+                        mPaint.setStyle(Paint.Style.STROKE);
+                        mPaint.setStrokeCap(Paint.Cap.ROUND);
+                        mPaint.setStrokeJoin(Paint.Join.ROUND);
+                        Path inkPath = new Path();
+                        inkPath.moveTo(mInkX[0], mInkY[0]);
+                        for (int i = 1; i < mInkCount; i++) {
+                            inkPath.lineTo(mInkX[i], mInkY[i]);
+                        }
+                        mPaint.setColor(withAlpha(mColor, 80));
+                        mPaint.setStrokeWidth(18f * mSize * mDensity);
+                        canvas.drawPath(inkPath, mPaint);
+
+                        mPaint.setColor(withAlpha(mColor, 205));
+                        mPaint.setStrokeWidth(7.5f * mSize * mDensity);
+                        canvas.drawPath(inkPath, mPaint);
+                        mPaint.setStyle(Paint.Style.FILL);
+                    }
+                    // Active nib indicator
+                    mPaint.setColor(withAlpha(mColor, 220));
+                    canvas.drawCircle(mX, mY, 7f * mDensity * mSize, mPaint);
+                    mPaint.setColor(0xEEFFFFFF);
+                    canvas.drawCircle(mX, mY, 3.2f * mDensity * mSize, mPaint);
+                } else {
+                    // HyperOS Laser Pointer (Proyektor Poin): silky fading comet trail + multi-layer glowing laser dot
+                    if (mTrailCount >= 2) {
+                        mPaint.setStyle(Paint.Style.STROKE);
+                        mPaint.setStrokeCap(Paint.Cap.ROUND);
+                        for (int i = 0; i < mTrailCount - 1; i++) {
+                            float frac = 1f - ((float) i / (float) mTrailCount);
+                            mPaint.setColor(withAlpha(mColor, Math.round(135 * frac * frac)));
+                            mPaint.setStrokeWidth((9.5f * mSize * frac) * mDensity);
+                            canvas.drawLine(mTrailX[i], mTrailY[i], mTrailX[i + 1], mTrailY[i + 1], mPaint);
+                        }
+                        mPaint.setStyle(Paint.Style.FILL);
+                    }
+
+                    float outerR = 26f * mDensity * mSize;
+                    RadialGradient halo = new RadialGradient(
+                            mX, mY, outerR,
+                            new int[]{withAlpha(mColor, 200), withAlpha(mColor, 75), 0x00000000},
+                            new float[]{0.18f, 0.55f, 1.0f},
+                            Shader.TileMode.CLAMP);
+                    mPaint.setShader(halo);
+                    canvas.drawCircle(mX, mY, outerR, mPaint);
+                    mPaint.setShader(null);
+
+                    // Saturated ring + incandescent hot white core
+                    mPaint.setColor(mColor);
+                    canvas.drawCircle(mX, mY, 7.2f * mDensity * mSize, mPaint);
+                    mPaint.setColor(0xEEFFFFFF);
+                    canvas.drawCircle(mX, mY, 3.6f * mDensity * mSize, mPaint);
+                }
+
+                if (mPulseAnim > 0.01f) {
+                    float pr = (20f + (1f - mPulseAnim) * 56f) * mDensity * mSize;
+                    mPaint.setStyle(Paint.Style.STROKE);
+                    mPaint.setStrokeWidth(3f * mDensity);
+                    mPaint.setColor(withAlpha(mColor, Math.round(220 * mPulseAnim)));
+                    canvas.drawCircle(mX, mY, pr, mPaint);
+                    mPaint.setStyle(Paint.Style.FILL);
+                }
+            }
+        }
     }
 
     private static Method findMethod(Class<?> cls, String name, Class<?>... params) {

@@ -1,0 +1,48 @@
+#!/system/bin/sh
+MODDIR="${0%/*}"
+LOG="$MODDIR/daemon.log"
+exec > "$LOG" 2>&1
+
+echo "=== [muyu_focus_pen] $(date) ==="
+
+BOOT_WAIT=0
+while [ "$(getprop sys.boot_completed)" != "1" ] && [ "$BOOT_WAIT" -lt 120 ]; do
+  sleep 1
+  BOOT_WAIT=$((BOOT_WAIT + 1))
+done
+sleep 2
+
+# Ensure companion app (Settings UI, Partial Screenshot & QS Tile) is installed with BLE permissions granted
+(
+  PM_WAIT=0
+  while [ "$PM_WAIT" -lt 20 ]; do
+    pm path android >/dev/null 2>&1 && break
+    sleep 1
+    PM_WAIT=$((PM_WAIT + 1))
+  done
+  if [ -f "$MODDIR/MuyuFocusPen.apk" ]; then
+    CUR_VER="$(dumpsys package com.muyu.focuspen 2>/dev/null | grep -m1 versionCode= | sed 's/.*versionCode=\([0-9]*\).*/\1/')"
+    if [ "$CUR_VER" != "1101" ]; then
+      cp "$MODDIR/MuyuFocusPen.apk" /data/local/tmp/MuyuFocusPen.apk
+      pm install -r -g /data/local/tmp/MuyuFocusPen.apk >/dev/null 2>&1 || true
+      rm -f /data/local/tmp/MuyuFocusPen.apk
+    fi
+  fi
+  pm grant com.muyu.focuspen android.permission.BLUETOOTH_CONNECT >/dev/null 2>&1 || true
+  pm grant com.muyu.focuspen android.permission.BLUETOOTH_SCAN >/dev/null 2>&1 || true
+) &
+
+# Stop stock dumb mouse-pointer daemon so our HyperOS Laser/Spotlight/Highlighter/Button daemon owns Focus Pen events
+stop vendor.focus-pen-mouse 2>/dev/null || true
+killall xiaomi-focus-pen-mouse 2>/dev/null || true
+
+(
+  while true; do
+    stop vendor.focus-pen-mouse 2>/dev/null || true
+    echo "Starting muyu_focus_pen_daemon..."
+    "$MODDIR/bin/muyu_focus_pen_daemon"
+    echo "muyu_focus_pen_daemon exited ($?), restarting in 3s..."
+    sleep 3
+  done
+) >/dev/null 2>&1 &
+echo "Launched muyu_focus_pen_daemon supervisor."

@@ -50,6 +50,7 @@ import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
@@ -160,7 +161,7 @@ public final class KbdOsdEntry {
                     installVolumeChangeReceiver(app);
                     installPreviewReceiver(app);
                     scheduleVolumeCallbackHook();
-                    Log.i(TAG, "Adaptive Keyboard OSD v2.12.0 (Silky Spring + Unified Inline Mixer + Audio Sidebar) installed in " + app.getPackageName());
+                    Log.i(TAG, "Adaptive Keyboard OSD v2.13.0 (Zero-Shift Dual-Window Mixer + Silky Spring + Audio Sidebar) installed in " + app.getPackageName());
                 } catch (Throwable t) {
                     Log.e(TAG, "Failed to install KbdOsdEntry", t);
                 }
@@ -1022,6 +1023,7 @@ public final class KbdOsdEntry {
         private final Context mCtx;
         private final WindowManager mWm;
         private final LinearLayout mRoot;
+        private final FrameLayout mMixerWinRoot;
         private final FrameLayout mMixerHost;
         private final LinearLayout mMixerCard;
         private final LinearLayout mDevicePopupCard;
@@ -1030,13 +1032,17 @@ public final class KbdOsdEntry {
         private final OsdPillView mPill;
         private final TextView mMixerChip;
         private final WindowManager.LayoutParams mLp;
+        private final WindowManager.LayoutParams mMixerLp;
         private boolean mAttached = false;
+        private boolean mMixerAttached = false;
         private boolean mShowing = false;
         private boolean mEntering = false;
         private boolean mDragging = false;
         private boolean mMixerExpanded = false;
         private boolean mSysDockOnly = false;
         private boolean mCurrentAnchorSide = false;
+        private int mMixerAnimGen = 0;
+        private String mLastMixerCardSig = "";
         private int mLastAppliedVolIndex = -1;
         private ThickPillSliderView mPrimaryMasterSeekBar = null;
         private TextView mPrimaryMasterPctTv = null;
@@ -1109,9 +1115,27 @@ public final class KbdOsdEntry {
             mRoot.setClipChildren(false);
             mRoot.setClipToPadding(false);
 
-            // 1. Expandable Adaptive Monet Per-App Volume & Multi-Device Mixer Host (supports in-panel Dropdown Popup!)
+            // 1. Decoupled Expandable Mixer Window (zero layout resize/shift on anchor pill or side toggle!)
+            mMixerWinRoot = new FrameLayout(ctx) {
+                @Override
+                public boolean dispatchTouchEvent(MotionEvent ev) {
+                    if (mSysDockOnly) {
+                        sLastSideTouchMs = SystemClock.uptimeMillis();
+                        ensureStockVolumeWindowGuard();
+                        keepStockVolumeDialogAlive();
+                        if (mMixerExpanded && !mDragging) {
+                            resetAutoHide(mDevicePopupCard.getVisibility() == View.VISIBLE
+                                    ? (MIXER_AUTO_HIDE_MS * 2) : MIXER_AUTO_HIDE_MS);
+                        }
+                    }
+                    return super.dispatchTouchEvent(ev);
+                }
+            };
+            mMixerWinRoot.setPadding(pad, pad, pad, pad);
+            mMixerWinRoot.setClipChildren(false);
+            mMixerWinRoot.setClipToPadding(false);
+
             mMixerHost = new FrameLayout(ctx);
-            mMixerHost.setVisibility(View.GONE);
             mMixerHost.setClipChildren(false);
             mMixerHost.setClipToPadding(false);
 
@@ -1129,10 +1153,8 @@ public final class KbdOsdEntry {
             popLp.gravity = Gravity.CENTER;
             mMixerHost.addView(mDevicePopupCard, popLp);
 
-            LinearLayout.LayoutParams mcLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            mcLp.setMargins(0, 0, 0, dp(ctx, 10));
-            mRoot.addView(mMixerHost, mcLp);
+            mMixerWinRoot.addView(mMixerHost, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
             // 1b. Compact Secondary Active Playback Device Slider (auto-appears when 2+ devices play simultaneously!)
             mSecondaryDevBar = new LinearLayout(ctx);
@@ -1193,18 +1215,27 @@ public final class KbdOsdEntry {
             mLp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
             mLp.y = dp(ctx, 84);
             mLp.setTitle("MuyuKeyboardOSD");
+
+            mMixerLp = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    2020 /* TYPE_VOLUME_OVERLAY */,
+                    flags,
+                    PixelFormat.TRANSLUCENT);
+            mMixerLp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            mMixerLp.x = 0;
+            mMixerLp.y = dp(ctx, 170);
+            mMixerLp.setTitle("MuyuMixerPanel");
         }
 
         private void applyWindowAnchorMode(boolean sideAttached) {
             if (mCurrentAnchorSide == sideAttached) return;
             mCurrentAnchorSide = sideAttached;
-            LinearLayout.LayoutParams hostLp = (LinearLayout.LayoutParams) mMixerHost.getLayoutParams();
             LinearLayout.LayoutParams chipLp = (LinearLayout.LayoutParams) mMixerChip.getLayoutParams();
             if (sideAttached) {
                 // Integrated flush to the LEFT of PixelOS stock right-side VolumeDialog!
                 mRoot.setOrientation(LinearLayout.HORIZONTAL);
                 mRoot.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
-                hostLp.setMargins(0, 0, dp(mCtx, 8), 0);
                 chipLp.setMargins(0, 0, 0, 0);
                 mLp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
                 mLp.x = dp(mCtx, 72);
@@ -1213,18 +1244,74 @@ public final class KbdOsdEntry {
                 // Bottom-center Adaptive Keyboard OSD HUD!
                 mRoot.setOrientation(LinearLayout.VERTICAL);
                 mRoot.setGravity(Gravity.CENTER_HORIZONTAL);
-                hostLp.setMargins(0, 0, 0, dp(mCtx, 10));
-                chipLp.setMargins(dp(mCtx, 10), 0, 0, 0);
+                chipLp.setMargins(0, 0, 0, 0);
                 mLp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
                 mLp.x = 0;
                 mLp.y = dp(mCtx, 84);
             }
-            mMixerHost.setLayoutParams(hostLp);
             mMixerChip.setLayoutParams(chipLp);
             if (mAttached && mWm != null) {
                 try {
                     mWm.updateViewLayout(mRoot, mLp);
                 } catch (Throwable ignored) {}
+            }
+            syncMixerWindowLayoutParams();
+        }
+
+        private void syncMixerWindowLayoutParams() {
+            if (mCurrentAnchorSide) {
+                int chipW = mMixerChip.getWidth() > 0 ? mMixerChip.getWidth() : dp(mCtx, 42);
+                mMixerLp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+                mMixerLp.x = mLp.x + chipW + dp(mCtx, 8);
+                mMixerLp.y = 0;
+            } else {
+                int pillH = mPill.getHeight() > 0 ? mPill.getHeight() : dp(mCtx, 76);
+                mMixerLp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+                mMixerLp.x = 0;
+                mMixerLp.y = mLp.y + pillH + dp(mCtx, 10);
+            }
+            if (mMixerAttached && mWm != null) {
+                try {
+                    mWm.updateViewLayout(mMixerWinRoot, mMixerLp);
+                } catch (Throwable ignored) {}
+            }
+        }
+
+        private boolean attachMixerWindowSafe() {
+            if (mMixerAttached) return false;
+            syncMixerWindowLayoutParams();
+            try {
+                mWm.addView(mMixerWinRoot, mMixerLp);
+                mMixerAttached = true;
+                return true;
+            } catch (Throwable t) {
+                try {
+                    mMixerLp.type = 2038;
+                    mWm.addView(mMixerWinRoot, mMixerLp);
+                    mMixerAttached = true;
+                    return true;
+                } catch (Throwable t2) {
+                    Log.e(TAG, "addView mixer failed", t2);
+                    return false;
+                }
+            }
+        }
+
+        private void detachMixerWindowSafe() {
+            mMixerHost.animate().cancel();
+            mMixerHost.setAlpha(1f);
+            mMixerHost.setTranslationX(0f);
+            mMixerHost.setTranslationY(0f);
+            mMixerHost.setScaleX(1f);
+            mMixerHost.setScaleY(1f);
+            mDevicePopupCard.setVisibility(View.GONE);
+            mMixerCard.setAlpha(1f);
+            mLastMixerCardSig = "";
+            if (mMixerAttached) {
+                try {
+                    mWm.removeViewImmediate(mMixerWinRoot);
+                } catch (Throwable ignored) {}
+                mMixerAttached = false;
             }
         }
 
@@ -1282,12 +1369,23 @@ public final class KbdOsdEntry {
         }
 
         boolean containsScreenPoint(float rawX, float rawY) {
-            if (!mAttached || !mShowing || mRoot.getWidth() <= 0) return false;
-            int[] loc = new int[2];
-            mRoot.getLocationOnScreen(loc);
             int pad = dp(mCtx, 18);
-            return rawX >= (loc[0] - pad) && rawX <= (loc[0] + mRoot.getWidth() + pad)
-                    && rawY >= (loc[1] - pad) && rawY <= (loc[1] + mRoot.getHeight() + pad);
+            int[] loc = new int[2];
+            if (mAttached && mShowing && mRoot.getWidth() > 0) {
+                mRoot.getLocationOnScreen(loc);
+                if (rawX >= (loc[0] - pad) && rawX <= (loc[0] + mRoot.getWidth() + pad)
+                        && rawY >= (loc[1] - pad) && rawY <= (loc[1] + mRoot.getHeight() + pad)) {
+                    return true;
+                }
+            }
+            if (mMixerAttached && mMixerExpanded && mMixerWinRoot.getWidth() > 0) {
+                mMixerWinRoot.getLocationOnScreen(loc);
+                if (rawX >= (loc[0] - pad) && rawX <= (loc[0] + mMixerWinRoot.getWidth() + pad)
+                        && rawY >= (loc[1] - pad) && rawY <= (loc[1] + mMixerWinRoot.getHeight() + pad)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         boolean isShowingMode(int mode) {
@@ -1309,8 +1407,8 @@ public final class KbdOsdEntry {
                 fetchMixerStateAsync(false);
             } else {
                 mMixerExpanded = false;
-                mMixerHost.animate().cancel();
-                mMixerHost.setVisibility(View.GONE);
+                mMixerAnimGen++;
+                detachMixerWindowSafe();
                 mSecondaryDevBar.setVisibility(View.GONE);
             }
             // Attach/show window first so Choreographer spring ticks see isAttachedToWindow() == true!
@@ -1323,8 +1421,8 @@ public final class KbdOsdEntry {
             mSysDockOnly = false;
             applyWindowAnchorMode(false);
             mMixerExpanded = false;
-            mMixerHost.setVisibility(View.GONE);
-            mDevicePopupCard.setVisibility(View.GONE);
+            mMixerAnimGen++;
+            detachMixerWindowSafe();
             mSecondaryDevBar.setVisibility(View.GONE);
             mMixerChip.setVisibility(View.GONE);
             mPill.setVisibility(View.VISIBLE);
@@ -1366,6 +1464,7 @@ public final class KbdOsdEntry {
 
         void openMixerExpanded() {
             mMixerExpanded = true;
+            final int gen = ++mMixerAnimGen;
             mSecondaryDevBar.setVisibility(View.GONE);
             mDevicePopupCard.setVisibility(View.GONE);
             mMixerCard.setVisibility(View.VISIBLE);
@@ -1377,29 +1476,68 @@ public final class KbdOsdEntry {
                 mMixerChip.setVisibility(View.GONE);
                 syncPillMixerState();
             }
-            boolean wasVisible = (mMixerHost.getVisibility() == View.VISIBLE);
-            mMixerHost.animate().cancel();
-            mMixerHost.setVisibility(View.VISIBLE);
-            rebuildMixerCardUi(sLastMixerJson);
-            fetchMixerStateAsync(true);
             showInternal();
-            if (!wasVisible) {
+            rebuildMixerCardUi(sLastMixerJson, true);
+            fetchMixerStateAsync(true);
+
+            boolean wasAttached = mMixerAttached;
+            mMixerHost.animate().cancel();
+            if (!wasAttached) {
+                // Keep invisible until OnPreDraw measures exact w/h so pivot is pixel-exact on frame 0 (zero flash/jump!)
                 mMixerHost.setAlpha(0f);
-                mMixerHost.setTranslationX(mCurrentAnchorSide ? dp(mCtx, 14) : 0f);
-                mMixerHost.setTranslationY(mCurrentAnchorSide ? 0f : dp(mCtx, 14));
-                mMixerHost.setScaleX(0.94f);
-                mMixerHost.setScaleY(0.94f);
+                attachMixerWindowSafe();
+                final boolean side = mCurrentAnchorSide;
+                mMixerHost.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+                    @Override
+                    public boolean onPreDraw() {
+                        mMixerHost.getViewTreeObserver().removeOnPreDrawListener(this);
+                        if (!mMixerExpanded || gen != mMixerAnimGen || !mMixerAttached) return true;
+                        float w = mMixerHost.getWidth();
+                        float h = mMixerHost.getHeight();
+                        if (side) {
+                            mMixerHost.setPivotX(w);
+                            mMixerHost.setPivotY(h * 0.5f);
+                            mMixerHost.setTranslationX(dp(mCtx, 18));
+                            mMixerHost.setTranslationY(0f);
+                            mMixerHost.setScaleX(0.92f);
+                            mMixerHost.setScaleY(0.96f);
+                        } else {
+                            mMixerHost.setPivotX(w * 0.5f);
+                            mMixerHost.setPivotY(h);
+                            mMixerHost.setTranslationX(0f);
+                            mMixerHost.setTranslationY(dp(mCtx, 14));
+                            mMixerHost.setScaleX(0.96f);
+                            mMixerHost.setScaleY(0.90f);
+                        }
+                        mMixerHost.setAlpha(0f);
+                        mMixerHost.animate()
+                                .alpha(1f)
+                                .translationX(0f)
+                                .translationY(0f)
+                                .scaleX(1f)
+                                .scaleY(1f)
+                                .setDuration(240)
+                                .setInterpolator(new PathInterpolator(0.05f, 0.7f, 0.1f, 1.0f))
+                                .setListener(null)
+                                .start();
+                        return false;
+                    }
+                });
+            } else {
+                // Already attached (e.g. reopened mid-close): smoothly reverse back to open from current state!
+                syncMixerWindowLayoutParams();
                 mMixerHost.animate()
                         .alpha(1f)
                         .translationX(0f)
                         .translationY(0f)
                         .scaleX(1f)
                         .scaleY(1f)
-                        .setDuration(240)
-                        .setInterpolator(new PathInterpolator(0.18f, 1.12f, 0.30f, 1f))
+                        .setDuration(200)
+                        .setInterpolator(new PathInterpolator(0.05f, 0.7f, 0.1f, 1.0f))
                         .setListener(null)
                         .start();
             }
+
             if (mSysDockOnly) {
                 ensureStockVolumeWindowGuard();
                 startStockKeepAlive();
@@ -1423,6 +1561,7 @@ public final class KbdOsdEntry {
 
         void collapseMixer() {
             mMixerExpanded = false;
+            final int gen = ++mMixerAnimGen;
             stopStockKeepAlive();
             mDevicePopupCard.setVisibility(View.GONE);
             mMixerCard.setAlpha(1f);
@@ -1432,26 +1571,30 @@ public final class KbdOsdEntry {
             } else {
                 styleMixerChip();
             }
-            if (mMixerHost.getVisibility() == View.VISIBLE) {
+            if (mMixerAttached) {
+                float w = mMixerHost.getWidth();
+                float h = mMixerHost.getHeight();
+                if (mCurrentAnchorSide) {
+                    if (w > 0f) mMixerHost.setPivotX(w);
+                    if (h > 0f) mMixerHost.setPivotY(h * 0.5f);
+                } else {
+                    if (w > 0f) mMixerHost.setPivotX(w * 0.5f);
+                    if (h > 0f) mMixerHost.setPivotY(h);
+                }
                 mMixerHost.animate().cancel();
                 mMixerHost.animate()
                         .alpha(0f)
-                        .translationX(mCurrentAnchorSide ? dp(mCtx, 10) : 0f)
-                        .translationY(mCurrentAnchorSide ? 0f : dp(mCtx, 10))
-                        .scaleX(0.96f)
-                        .scaleY(0.96f)
-                        .setDuration(160)
-                        .setInterpolator(new PathInterpolator(0.3f, 0f, 0.8f, 0.2f))
+                        .translationX(mCurrentAnchorSide ? dp(mCtx, 16) : 0f)
+                        .translationY(mCurrentAnchorSide ? 0f : dp(mCtx, 12))
+                        .scaleX(mCurrentAnchorSide ? 0.92f : 0.96f)
+                        .scaleY(mCurrentAnchorSide ? 0.96f : 0.92f)
+                        .setDuration(180)
+                        .setInterpolator(new PathInterpolator(0.3f, 0f, 0.8f, 0.15f))
                         .setListener(new AnimatorListenerAdapter() {
                             @Override
                             public void onAnimationEnd(Animator animation) {
-                                if (!mMixerExpanded) {
-                                    mMixerHost.setVisibility(View.GONE);
-                                    mMixerHost.setAlpha(1f);
-                                    mMixerHost.setTranslationX(0f);
-                                    mMixerHost.setTranslationY(0f);
-                                    mMixerHost.setScaleX(1f);
-                                    mMixerHost.setScaleY(1f);
+                                if (!mMixerExpanded && gen == mMixerAnimGen) {
+                                    detachMixerWindowSafe();
                                 }
                             }
                         })
@@ -1471,11 +1614,12 @@ public final class KbdOsdEntry {
             sMain.removeCallbacks(mHideRunnable);
             mRoot.animate().cancel();
             mShowing = false;
+            mEntering = false;
             mDragging = false;
             mMixerExpanded = false;
+            mMixerAnimGen++;
             mSysDockOnly = false;
-            mMixerHost.setVisibility(View.GONE);
-            mDevicePopupCard.setVisibility(View.GONE);
+            detachMixerWindowSafe();
             mSecondaryDevBar.setVisibility(View.GONE);
             detachSafe();
         }
@@ -1511,7 +1655,7 @@ public final class KbdOsdEntry {
                                 }
                                 if (mSysDockOnly) styleMixerChip();
                                 if ((rebuildCard || mMixerExpanded) && mDevicePopupCard.getVisibility() != View.VISIBLE) {
-                                    rebuildMixerCardUi(json);
+                                    rebuildMixerCardUi(json, false);
                                 }
                             }
                         });
@@ -1678,7 +1822,8 @@ public final class KbdOsdEntry {
                 if (devs != null) devCnt = devs.length();
             }
             if (mSysDockOnly) {
-                mMixerChip.setPadding(dp(mCtx, 11), dp(mCtx, 16), dp(mCtx, 11), dp(mCtx, 16));
+                mMixerChip.setMinWidth(dp(mCtx, 42));
+                mMixerChip.setPadding(dp(mCtx, 10), dp(mCtx, 16), dp(mCtx, 10), dp(mCtx, 16));
                 if (mMixerExpanded) {
                     mMixerChip.setText("▸");
                 } else if (devCnt >= 2) {
@@ -1689,6 +1834,7 @@ public final class KbdOsdEntry {
                     mMixerChip.setText("◂");
                 }
             } else {
+                mMixerChip.setMinWidth(0);
                 mMixerChip.setPadding(dp(mCtx, 15), dp(mCtx, 12), dp(mCtx, 15), dp(mCtx, 12));
                 if (mMixerExpanded) {
                     mMixerChip.setText("Hide ▾");
@@ -1700,7 +1846,47 @@ public final class KbdOsdEntry {
             }
         }
 
-        private void rebuildMixerCardUi(final JSONObject json) {
+        private String computeMixerCardSig(JSONObject json) {
+            if (json == null) return "null|" + mSysDockOnly;
+            StringBuilder sb = new StringBuilder();
+            sb.append(mSysDockOnly).append('|').append(json.optBoolean("multiAudioFocus", false));
+            JSONObject tel = json.optJSONObject("telemetry");
+            if (tel != null && tel.optBoolean("isPlaying", false)) {
+                sb.append('|').append(tel.optInt("sampleRateHz", 0))
+                  .append('|').append(tel.optInt("bitDepth", 0))
+                  .append('|').append(tel.optString("codecName", ""))
+                  .append('|').append(tel.optString("bitPerfectStatus", ""));
+            }
+            JSONArray actDevs = json.optJSONArray("activePlaybackDevices");
+            if (actDevs != null) {
+                sb.append("|D").append(actDevs.length());
+                for (int i = 0; i < actDevs.length(); i++) {
+                    JSONObject d = actDevs.optJSONObject(i);
+                    if (d != null) sb.append(',').append(d.optString("deviceKey", "")).append(':').append(d.optString("name", ""));
+                }
+            }
+            JSONArray apps = json.optJSONArray("apps");
+            if (apps != null) {
+                sb.append("|A").append(apps.length());
+                for (int i = 0; i < Math.min(apps.length(), 4); i++) {
+                    JSONObject a = apps.optJSONObject(i);
+                    if (a != null) {
+                        sb.append(',').append(a.optString("pkg", ""))
+                          .append(':').append(a.optInt("outType", 0))
+                          .append(':').append(a.optString("outName", ""));
+                    }
+                }
+            }
+            return sb.toString();
+        }
+
+        private void rebuildMixerCardUi(final JSONObject json, boolean force) {
+            String sig = computeMixerCardSig(json);
+            if (!force && mMixerCard.getChildCount() > 0 && sig.equals(mLastMixerCardSig)) {
+                if (mSysDockOnly) syncMasterSeekBarFromSystem();
+                return;
+            }
+            mLastMixerCardSig = sig;
             mMixerCard.removeAllViews();
             Resources res = mCtx.getResources();
             boolean dark = (res.getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
@@ -2412,13 +2598,27 @@ public final class KbdOsdEntry {
         private void animateHide() {
             stopStockKeepAlive();
             sMain.removeCallbacks(mHideRunnable);
-            if (!mAttached) return;
+            if (!mAttached && !mMixerAttached) return;
             mShowing = false;
             mEntering = false;
             mMixerExpanded = false;
+            mMixerAnimGen++;
             mPrimaryMasterSeekBar = null;
             mPrimaryMasterPctTv = null;
             mPill.setMixerUiState(false, 0, 0);
+            if (mMixerAttached) {
+                mMixerHost.animate().cancel();
+                mMixerHost.animate()
+                        .alpha(0f)
+                        .translationX(mCurrentAnchorSide ? dp(mCtx, 14) : 0f)
+                        .translationY(mCurrentAnchorSide ? 0f : dp(mCtx, 12))
+                        .scaleX(0.95f)
+                        .scaleY(0.95f)
+                        .setDuration(200)
+                        .setInterpolator(new PathInterpolator(0.3f, 0f, 0.8f, 0.15f))
+                        .setListener(null)
+                        .start();
+            }
             mRoot.animate().cancel();
             mRoot.animate()
                     .alpha(0f)
@@ -2426,15 +2626,13 @@ public final class KbdOsdEntry {
                     .translationY(mCurrentAnchorSide ? 0f : dp(mCtx, 12))
                     .scaleX(0.95f)
                     .scaleY(0.95f)
-                    .setDuration(210)
+                    .setDuration(200)
                     .setInterpolator(new PathInterpolator(0.3f, 0f, 0.8f, 0.15f))
                     .setListener(new AnimatorListenerAdapter() {
                         @Override
                         public void onAnimationEnd(Animator animation) {
                             if (!mShowing) {
-                                mMixerHost.setVisibility(View.GONE);
-                                mDevicePopupCard.setVisibility(View.GONE);
-                                mMixerCard.setAlpha(1f);
+                                detachMixerWindowSafe();
                                 detachSafe();
                             }
                         }
@@ -2443,6 +2641,7 @@ public final class KbdOsdEntry {
         }
 
         private void detachSafe() {
+            detachMixerWindowSafe();
             if (mAttached) {
                 try {
                     mWm.removeViewImmediate(mRoot);
@@ -4153,22 +4352,34 @@ public final class KbdOsdEntry {
                     return;
                 }
             }
-            float startTx = mDockedLeft ? -dp(mCtx, 34) : dp(mCtx, 34);
             mPanelRoot.animate().cancel();
-            mPanelRoot.setPivotX(mDockedLeft ? 0f : mPanelLp.width);
             mPanelRoot.setAlpha(0f);
-            mPanelRoot.setScaleX(0.95f);
-            mPanelRoot.setScaleY(0.96f);
-            mPanelRoot.setTranslationX(startTx);
-            mPanelRoot.animate()
-                    .alpha(1f)
-                    .scaleX(1f)
-                    .scaleY(1f)
-                    .translationX(0f)
-                    .setDuration(230)
-                    .setInterpolator(new PathInterpolator(0.2f, 0f, 0f, 1f))
-                    .setListener(null)
-                    .start();
+            mPanelRoot.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+                @Override
+                public boolean onPreDraw() {
+                    mPanelRoot.getViewTreeObserver().removeOnPreDrawListener(this);
+                    if (!mPanelOpen || !mPanelAttached) return true;
+                    float w = mPanelRoot.getWidth();
+                    float h = mPanelRoot.getHeight();
+                    float startTx = mDockedLeft ? -dp(mCtx, 22) : dp(mCtx, 22);
+                    mPanelRoot.setPivotX(mDockedLeft ? 0f : w);
+                    mPanelRoot.setPivotY(h * 0.5f);
+                    mPanelRoot.setAlpha(0f);
+                    mPanelRoot.setScaleX(0.94f);
+                    mPanelRoot.setScaleY(0.97f);
+                    mPanelRoot.setTranslationX(startTx);
+                    mPanelRoot.animate()
+                            .alpha(1f)
+                            .scaleX(1f)
+                            .scaleY(1f)
+                            .translationX(0f)
+                            .setDuration(240)
+                            .setInterpolator(new PathInterpolator(0.05f, 0.7f, 0.1f, 1.0f))
+                            .setListener(null)
+                            .start();
+                    return false;
+                }
+            });
             pollOnceNow();
         }
 

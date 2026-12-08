@@ -1,0 +1,2 @@
+# Enable Android InputFlinger Native ML Palm Rejector (UnwantedInteractionBlocker)
+persist.device_config.input_native_boot.palm_rejection_enabled=true

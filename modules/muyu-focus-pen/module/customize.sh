@@ -1,10 +1,11 @@
 #!/system/bin/sh
 ui_print "============================================================"
-ui_print " Xiaomi Focus Pen Suite v1.1.2 (HyperOS Experience)"
-ui_print " Adaptive 144Hz • Smart Charging • Partial Crop • OTA Check"
+ui_print " Xiaomi Focus Pen Suite v1.2.0 (HyperOS Experience)"
+ui_print " Native ML Palm Rejection • Adaptive 144Hz • Smart Charging"
 ui_print "============================================================"
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
+set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/uninstall.sh" 0 0 0755
 [ -f "$MODPATH/bin/muyu_focus_pen_daemon" ] && set_perm "$MODPATH/bin/muyu_focus_pen_daemon" 0 0 0755

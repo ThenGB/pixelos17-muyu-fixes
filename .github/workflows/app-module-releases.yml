@@ -1,0 +1,47 @@
+name: Canvas and WPS module releases
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'modules/muyu-mi-canvas/**'
+      - 'modules/muyu-wps-pc/**'
+      - 'scripts/app-payloads.sha256'
+      - 'scripts/build_app_modules.sh'
+      - 'scripts/pack_app_module.py'
+      - 'scripts/release_app_modules.sh'
+      - '.github/workflows/app-module-releases.yml'
+  schedule:
+    - cron: '37 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: app-module-releases
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - id: release
+        run: bash scripts/release_app_modules.sh check
+      - name: Build KernelSU ZIPs
+        if: steps.release.outputs.build == 'true'
+        run: |
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018'
+          tools="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar" \
+          D8="$ANDROID_HOME/build-tools/35.0.0/d8" \
+          CXX="$tools/aarch64-linux-android30-clang++" STRIP="$tools/llvm-strip" \
+            bash scripts/build_app_modules.sh
+      - name: Publish release and KernelSU update manifests
+        run: bash scripts/release_app_modules.sh publish

@@ -17,7 +17,7 @@
 
 #include <atomic>
 
-#include "mw_helper_dex.h"
+#include <mw_helper_dex.h>
 #include "zygisk.hpp"
 
 #define LOG_TAG "MuyuWpsZygisk"

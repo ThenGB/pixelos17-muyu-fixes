@@ -2,13 +2,21 @@ package com.muyu.wps;
 
 import android.app.Activity;
 import android.app.Application;
+import android.app.ActivityOptions;
+import android.app.Instrumentation;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.graphics.Rect;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowManager;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 
@@ -24,8 +32,10 @@ import java.util.WeakHashMap;
  */
 public final class MuyuWpsMwHelper {
     private static final String TAG = "MuyuWpsMwHelper";
-    private static final long DRAG_DEBOUNCE_MS = 55L;
-    private static final long IDLE_INSTANT_MS = 220L;
+    private static final long RESIZE_INTERVAL_MS = 55L;
+    private static final String WELCOME = "com.xiaomi.wpslauncher.Welcome";
+    private static final String LINUX = "com.xiaomi.mslglibrary.presentation.LinuxVirtualActivity";
+    private static final int WINDOWING_MODE_FREEFORM = 5;
 
     private static volatile boolean sInstalled = false;
     private static final Handler sHandler = new Handler(Looper.getMainLooper());
@@ -65,8 +75,9 @@ public final class MuyuWpsMwHelper {
             sSysPropSet = spCls.getDeclaredMethod("set", String.class, String.class);
             sSysPropSet.setAccessible(true);
 
-            sInstalled = true;
             app.registerActivityLifecycleCallbacks(new LifecycleCallbacks());
+            installLaunchMonitor(atCls);
+            sInstalled = true;
             Log.i(TAG, "Installed Android 17 multi-window lifecycle bridge on " + app.getPackageName());
             return true;
         } catch (Throwable t) {
@@ -75,8 +86,63 @@ public final class MuyuWpsMwHelper {
         }
     }
 
-    private static boolean isLinuxVirtualActivity(Activity a) {
-        return a != null && a.getClass().getName().endsWith(".LinuxVirtualActivity");
+    private static void installLaunchMonitor(Class<?> activityThread) {
+        try {
+            Object thread = activityThread.getMethod("currentActivityThread").invoke(null);
+            Instrumentation instrumentation = (Instrumentation) activityThread
+                    .getMethod("getInstrumentation").invoke(thread);
+            instrumentation.addMonitor(new Instrumentation.ActivityMonitor() {
+                public Instrumentation.ActivityResult onStartActivity(
+                        Context context, Intent intent, Bundle options) {
+                    ComponentName component = intent.getComponent();
+                    if (!(context instanceof Activity) || component == null
+                            || !WELCOME.equals(context.getClass().getName())
+                            || !LINUX.equals(component.getClassName())) return null;
+
+                    Activity welcome = (Activity) context;
+                    // Welcome creates a separate document task and removes its own task.
+                    // Carry the freeform placement across that handoff.
+                    ActivityOptions handoff = ActivityOptions.makeCustomAnimation(welcome, 0, 0);
+                    Rect bounds = getDesktopBounds(welcome);
+                    if (bounds != null) {
+                        handoff.setLaunchBounds(bounds);
+                        options.putInt("android.activity.windowingMode", WINDOWING_MODE_FREEFORM);
+                        Log.i(TAG, "Preserved desktop placement for WPS launch");
+                    }
+                    options.putAll(handoff.toBundle());
+                    options.putBoolean("android.activity.disableStarting", true);
+                    Log.i(TAG, "Prepared Android launch handoff to the WPS workspace");
+                    return null;
+                }
+            });
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Log.w(TAG, "Desktop launch handoff unavailable", e);
+        }
+    }
+
+    private static Rect getDesktopBounds(Activity activity) {
+        if (!activity.isInMultiWindowMode()) return null;
+        WindowInsets insets = activity.getWindow().getDecorView().getRootWindowInsets();
+        if (insets == null) return null;
+        try {
+            // Invoke API 30 methods reflectively to keep the Termux SDK stub usable.
+            Class<?> types = Class.forName("android.view.WindowInsets$Type");
+            int caption = (int) types.getMethod("captionBar").invoke(null);
+            Object inset = WindowInsets.class.getMethod("getInsetsIgnoringVisibility", int.class)
+                    .invoke(insets, caption);
+            if (inset.getClass().getField("top").getInt(inset) == 0) return null;
+
+            Object metrics = WindowManager.class.getMethod("getCurrentWindowMetrics")
+                    .invoke(activity.getWindowManager());
+            return (Rect) metrics.getClass().getMethod("getBounds").invoke(metrics);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Log.w(TAG, "Cannot read the desktop bounds", e);
+            return null;
+        }
+    }
+
+    private static boolean isLinuxVirtualActivity(Activity activity) {
+        return LINUX.equals(activity.getClass().getName());
     }
 
     private static boolean isWpsDialogActivity(Activity a) {
@@ -150,36 +216,32 @@ public final class MuyuWpsMwHelper {
         } catch (Throwable ignored) {}
     }
 
-    private static void scheduleResize(int rawW, int rawH, boolean force) {
+    private static void scheduleResize(int rawW, int rawH) {
         int w = rawW & ~1;
         int h = rawH & ~1;
-        if (w < 320 || h < 240) return;
-        if (!force && w == sLastSentW && h == sLastSentH) return;
+        sHandler.removeCallbacks(sFlushRunnable);
+        if (w < 320 || h < 240 || (w == sLastSentW && h == sLastSentH)) return;
 
         sPendingW = w;
         sPendingH = h;
-        sHandler.removeCallbacks(sFlushRunnable);
-
-        long now = SystemClock.uptimeMillis();
-        if (force || sLastSentW == 0 || (now - sLastWriteMs) >= IDLE_INSTANT_MS) {
+        long next = sLastWriteMs + RESIZE_INTERVAL_MS;
+        if (SystemClock.uptimeMillis() >= next) {
             publishSize(w, h);
         } else {
-            sHandler.postDelayed(sFlushRunnable, DRAG_DEBOUNCE_MS);
+            sHandler.postAtTime(sFlushRunnable, next);
         }
     }
 
     private static void publishSize(int w, int h) {
-        sLastSentW = w;
-        sLastSentH = h;
-        sLastWriteMs = SystemClock.uptimeMillis();
-        String val = w + "x" + h;
+        String size = w + "x" + h;
         try {
-            if (sSysPropSet != null) {
-                sSysPropSet.invoke(null, "sys.mslg.mw_size", val);
-                Log.i(TAG, "Published multi-window size: " + val);
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "Failed publishing sys.mslg.mw_size=" + val + ": " + t.getMessage());
+            sSysPropSet.invoke(null, "sys.mslg.mw_size", size);
+            sLastSentW = w;
+            sLastSentH = h;
+            sLastWriteMs = SystemClock.uptimeMillis();
+            Log.i(TAG, "Published multi-window size: " + size);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Log.w(TAG, "Failed publishing multi-window size " + size, e);
         }
     }
 
@@ -199,7 +261,7 @@ public final class MuyuWpsMwHelper {
         if (sListeners.containsKey(activity)) {
             View target = findTargetView(activity);
             if (isMain && target != null && target.getWidth() >= 320 && target.getHeight() >= 240) {
-                scheduleResize(target.getWidth(), target.getHeight(), false);
+                scheduleResize(target.getWidth(), target.getHeight());
             }
             return;
         }
@@ -213,10 +275,9 @@ public final class MuyuWpsMwHelper {
                                        int oldLeft, int oldTop, int oldRight, int oldBottom) {
                 int w = right - left;
                 int h = bottom - top;
-                if (w < 320 || h < 240) return;
                 adjustChromeForMultiWindow(activity);
                 if (isMain) {
-                    scheduleResize(w, h, false);
+                    scheduleResize(w, h);
                 } else if (isDlg) {
                     clampDialogSurfaceIfNeeded(activity, v);
                 }
@@ -226,13 +287,13 @@ public final class MuyuWpsMwHelper {
         sListeners.put(activity, listener);
 
         if (isMain && target.getWidth() >= 320 && target.getHeight() >= 240) {
-            scheduleResize(target.getWidth(), target.getHeight(), false);
+            scheduleResize(target.getWidth(), target.getHeight());
         } else if (isMain) {
             target.post(new Runnable() {
                 @Override
                 public void run() {
                     if (target.getWidth() >= 320 && target.getHeight() >= 240) {
-                        scheduleResize(target.getWidth(), target.getHeight(), false);
+                        scheduleResize(target.getWidth(), target.getHeight());
                     }
                 }
             });
@@ -271,7 +332,10 @@ public final class MuyuWpsMwHelper {
 
         @Override
         public void onActivityDestroyed(Activity activity) {
-            sListeners.remove(activity);
+            View target = findTargetView(activity);
+            View.OnLayoutChangeListener listener = sListeners.remove(activity);
+            if (target != null && listener != null) target.removeOnLayoutChangeListener(listener);
+            if (isLinuxVirtualActivity(activity)) sHandler.removeCallbacks(sFlushRunnable);
         }
     }
 }

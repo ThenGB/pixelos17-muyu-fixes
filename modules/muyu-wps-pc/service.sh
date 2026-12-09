@@ -70,7 +70,10 @@ log() {
         if [ -e "$ROOTFS/home/xiaomi/.config/Kingsoft/Office.conf" ]; then
             cp -f "$ROOTFS/home/xiaomi/.config/Kingsoft/Office.conf" "$ROOTFS/Office.conf.bak"
         fi
-        tar -xzf "$MODDIR/files/$ROOTFS_VER" -C "$ROOTFS" 2>>"$LOG"
+        if ! tar -xzf "$MODDIR/files/$ROOTFS_VER" -C "$ROOTFS" 2>>"$LOG"; then
+            log "ERROR: rootfs extraction failed; leaving version marker unchanged"
+            exit 1
+        fi
         if [ -e "$ROOTFS/Office.conf.bak" ]; then
             mkdir -p "$ROOTFS/home/xiaomi/.config/Kingsoft"
             mv -f "$ROOTFS/Office.conf.bak" "$ROOTFS/home/xiaomi/.config/Kingsoft/Office.conf"

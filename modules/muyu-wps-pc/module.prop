@@ -1,6 +1,7 @@
 id=muyu_wps_pc
 name=Muyu Official Xiaomi WPS Office PC Level (HyperOS 4 Port)
-version=v1.1.0
-versionCode=110
+version=v1.2.0
+versionCode=120
 author=ThenGB
-description=Official Xiaomi WPS Office PC v5.0.5 (WPS 12.1.2.22554 Professional ARM64) + PC Frame (MSLgRdp v3.0.2) + MSLG Linux container with native Android 17 Multi-Window (Split-Screen, Desktop Windowing/Freeform, live dynamic Weston RAIL resize, Portrait/Landscape) & scoped-storage NPE fix for PixelOS 17 (muyu).
+description=Official WPS Office PC v5.0.5 and PC Frame for PixelOS 17 muyu with native desktop launch handoff and live resize.
+updateJson=https://raw.githubusercontent.com/ThenGB/pixelos17-muyu-fixes/module-updates/muyu_wps_pc.json

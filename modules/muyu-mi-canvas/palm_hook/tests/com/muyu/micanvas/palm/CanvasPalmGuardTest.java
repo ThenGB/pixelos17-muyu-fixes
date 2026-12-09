@@ -1,0 +1,113 @@
+package com.muyu.micanvas.palm;
+
+import android.os.Looper;
+import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.MotionEvent;
+import android.view.Window;
+
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+public final class CanvasPalmGuardTest {
+    private final List<String> forwarded = new ArrayList<>();
+    private final CanvasPalmGuard.PalmWindowCallback guard;
+    private final long now = SystemClock.uptimeMillis();
+
+    private CanvasPalmGuardTest() {
+        Window.Callback target = (Window.Callback) Proxy.newProxyInstance(
+                CanvasPalmGuardTest.class.getClassLoader(), new Class<?>[]{Window.Callback.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("dispatchTouchEvent")) {
+                        MotionEvent event = (MotionEvent) args[0];
+                        forwarded.add(event.getActionMasked() + ":" + event.getPointerCount()
+                                + ":" + event.getToolType(0));
+                    }
+                    return method.getReturnType() == boolean.class ? Boolean.TRUE : null;
+                });
+        guard = new CanvasPalmGuard.PalmWindowCallback(target, () -> true, () -> null);
+    }
+
+    private void send(long down, long offset, int action, int flags, float major, int... tools) {
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[tools.length];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[tools.length];
+        for (int i = 0; i < tools.length; i++) {
+            props[i] = new MotionEvent.PointerProperties();
+            props[i].id = i;
+            props[i].toolType = tools[i];
+            coords[i] = new MotionEvent.PointerCoords();
+            coords[i].x = (i + 1) * 85;
+            coords[i].y = 500 + offset;
+            coords[i].touchMajor = major;
+            coords[i].touchMinor = major / 2;
+        }
+        MotionEvent event = MotionEvent.obtain(now + down, now + offset, action,
+                tools.length, props, coords, 0, 0, 1, 1, 3, 0,
+                InputDevice.SOURCE_TOUCHSCREEN, flags);
+        try {
+            if (action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_EXIT) {
+                guard.dispatchGenericMotionEvent(event);
+            } else {
+                guard.dispatchTouchEvent(event);
+            }
+        } finally {
+            event.recycle();
+        }
+    }
+
+    private void expect(String... expected) {
+        if (!forwarded.equals(Arrays.asList(expected))) {
+            throw new AssertionError("Expected " + Arrays.toString(expected) + ", got " + forwarded);
+        }
+        forwarded.clear();
+    }
+
+    private void run() {
+        int finger = MotionEvent.TOOL_TYPE_FINGER;
+        int pen = MotionEvent.TOOL_TYPE_STYLUS;
+        int secondDown = MotionEvent.ACTION_POINTER_DOWN | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+        int secondUp = MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+
+        send(0, 0, MotionEvent.ACTION_HOVER_ENTER, 0, 0, pen);
+        send(0, 10, MotionEvent.ACTION_DOWN, 0, 70, finger);
+        send(0, 80, MotionEvent.ACTION_MOVE, 0, 70, finger);
+        send(0, 180, MotionEvent.ACTION_UP, 0, 70, finger);
+        expect();
+
+        send(200, 200, MotionEvent.ACTION_DOWN, 0, 0, pen);
+        send(200, 230, MotionEvent.ACTION_UP, 0, 0, pen);
+        expect("0:1:2", "1:1:2");
+        send(250, 250, MotionEvent.ACTION_DOWN, 0, 75, finger);
+        send(250, 295, MotionEvent.ACTION_MOVE, 0, 75, finger);
+        send(250, 410, secondDown, 0, 75, finger, finger);
+        send(250, 425, secondUp, 0, 75, finger, finger);
+        send(250, 430, MotionEvent.ACTION_UP, 0, 75, finger);
+        expect("0:1:1", "5:2:1", "6:2:1", "1:1:1");
+
+        send(500, 500, MotionEvent.ACTION_DOWN, 0, 90, finger);
+        send(500, 520, secondDown, 0, 90, finger, pen);
+        send(500, 535, secondUp, 0, 90, finger, pen);
+        send(500, 540, MotionEvent.ACTION_UP, 0, 90, finger);
+        expect("0:1:2", "1:1:2");
+
+        send(600, 600, MotionEvent.ACTION_DOWN, 0, 65, finger);
+        send(600, 615, secondDown, 0, 65, finger, finger);
+        send(600, 630, secondUp, 0x20, 65, finger, finger);
+        send(600, 645, MotionEvent.ACTION_UP, 0, 65, finger);
+        expect("0:1:1", "5:2:1", "3:2:1");
+
+        send(700, 700, MotionEvent.ACTION_DOWN, 0, 280, finger);
+        send(700, 725, secondDown, 0, 80, finger, finger);
+        send(700, 740, secondUp, 0, 80, finger, finger);
+        send(700, 752, MotionEvent.ACTION_UP, 0, 80, finger);
+        expect();
+    }
+
+    public static void main(String[] args) {
+        Looper.prepareMainLooper();
+        new CanvasPalmGuardTest().run();
+        System.out.println("CanvasPalmGuard Android gesture regression tests passed");
+    }
+}

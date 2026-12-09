@@ -110,7 +110,6 @@ public final class MuyuWpsMwHelper {
                         Log.i(TAG, "Preserved desktop placement for WPS launch");
                     }
                     options.putAll(handoff.toBundle());
-                    options.putBoolean("android.activity.disableStarting", true);
                     Log.i(TAG, "Prepared Android launch handoff to the WPS workspace");
                     return null;
                 }
@@ -122,18 +121,17 @@ public final class MuyuWpsMwHelper {
 
     private static Rect getDesktopBounds(Activity activity) {
         if (!activity.isInMultiWindowMode()) return null;
-        WindowInsets insets = activity.getWindow().getDecorView().getRootWindowInsets();
-        if (insets == null) return null;
         try {
-            // Invoke API 30 methods reflectively to keep the Termux SDK stub usable.
+            // WindowMetrics is available before the Welcome decor attaches.
+            Object metrics = WindowManager.class.getMethod("getCurrentWindowMetrics")
+                    .invoke(activity.getWindowManager());
+            Object insets = metrics.getClass().getMethod("getWindowInsets").invoke(metrics);
             Class<?> types = Class.forName("android.view.WindowInsets$Type");
             int caption = (int) types.getMethod("captionBar").invoke(null);
             Object inset = WindowInsets.class.getMethod("getInsetsIgnoringVisibility", int.class)
                     .invoke(insets, caption);
             if (inset.getClass().getField("top").getInt(inset) == 0) return null;
 
-            Object metrics = WindowManager.class.getMethod("getCurrentWindowMetrics")
-                    .invoke(activity.getWindowManager());
             return (Rect) metrics.getClass().getMethod("getBounds").invoke(metrics);
         } catch (ReflectiveOperationException | RuntimeException e) {
             Log.w(TAG, "Cannot read the desktop bounds", e);

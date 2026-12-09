@@ -50,9 +50,11 @@ public final class CanvasPalmGuard {
             public void run() {
                 try {
                     app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
-                        @Override public void onActivityCreated(Activity a, Bundle b) { attachIfCanvas(a); }
-                        @Override public void onActivityStarted(Activity a) { attachIfCanvas(a); }
-                        @Override public void onActivityResumed(Activity a) { attachIfCanvas(a); }
+                        @Override public void onActivityCreated(Activity a, Bundle b) {}
+                        @Override public void onActivityStarted(Activity a) {}
+                        @Override public void onActivityResumed(Activity a) {}
+                        // Wait until AppCompat has installed its own Window.Callback.
+                        public void onActivityPostResumed(Activity a) { attachIfCanvas(a); }
                         @Override public void onActivityPaused(Activity a) {}
                         @Override public void onActivityStopped(Activity a) {}
                         @Override public void onActivitySaveInstanceState(Activity a, Bundle b) {}
@@ -80,7 +82,9 @@ public final class CanvasPalmGuard {
                     Field af = rec.getClass().getDeclaredField("activity");
                     af.setAccessible(true);
                     Object act = af.get(rec);
-                    if (act instanceof Activity) attachIfCanvas((Activity) act);
+                    if (act instanceof Activity && ((Activity) act).hasWindowFocus()) {
+                        attachIfCanvas((Activity) act);
+                    }
                 }
             }
         } catch (Throwable ignored) {}

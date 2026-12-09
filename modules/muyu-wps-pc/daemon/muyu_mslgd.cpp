@@ -16,9 +16,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <string>
-#include <vector>
-
 #define LOG_TAG "muyu_mslgd"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
@@ -33,6 +30,51 @@ static const char *kMslgLabel = "u:object_r:mslg_file:s0";
 static pid_t g_mslg_pid = -1;
 static uid_t g_app_uid = 7100;
 
+static constexpr int kMaxMwSubs = 16;
+static int g_mw_subs[kMaxMwSubs];
+static int g_mw_sub_count = 0;
+static char g_mw_size[64] = {0};
+
+static void broadcast_mw_size(const char *val) {
+    if (!val || !val[0]) return;
+    strncpy(g_mw_size, val, sizeof(g_mw_size) - 1);
+    g_mw_size[sizeof(g_mw_size) - 1] = '\0';
+
+    char msg[80];
+    int mlen = snprintf(msg, sizeof(msg), "%s\n", g_mw_size);
+    if (mlen <= 0) return;
+
+    int keep = 0;
+    for (int i = 0; i < g_mw_sub_count; ++i) {
+        int fd = g_mw_subs[i];
+        ssize_t w = send(fd, msg, static_cast<size_t>(mlen), MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w <= 0) {
+            close(fd);
+        } else {
+            g_mw_subs[keep++] = fd;
+        }
+    }
+    g_mw_sub_count = keep;
+}
+
+static void add_mw_subscriber(int fd) {
+    if (g_mw_sub_count >= kMaxMwSubs) {
+        close(g_mw_subs[0]);
+        memmove(&g_mw_subs[0], &g_mw_subs[1], sizeof(int) * (kMaxMwSubs - 1));
+        g_mw_sub_count = kMaxMwSubs - 1;
+    }
+    g_mw_subs[g_mw_sub_count++] = fd;
+    LOGI("MW_SIZE subscriber connected (fd=%d, total=%d)", fd, g_mw_sub_count);
+    if (g_mw_size[0] != '\0') {
+        char msg[80];
+        int mlen = snprintf(msg, sizeof(msg), "%s\n", g_mw_size);
+        if (mlen > 0 && send(fd, msg, static_cast<size_t>(mlen), MSG_NOSIGNAL | MSG_DONTWAIT) <= 0) {
+            close(fd);
+            --g_mw_sub_count;
+        }
+    }
+}
+
 static void reap_children() {
     int status = 0;
     pid_t p;
@@ -44,51 +86,59 @@ static void reap_children() {
     }
 }
 
-static void run_cmd(const std::string &cmd) {
-    int rc = system(cmd.c_str());
+static void run_cmd(const char *cmd) {
+    int rc = system(cmd);
     (void)rc;
 }
 
-static void set_prop(const std::string &key, const std::string &val) {
-    if (__system_property_set(key.c_str(), val.c_str()) != 0) {
-        run_cmd("/system/bin/setprop '" + key + "' '" + val + "'");
+static void set_prop(const char *key, const char *val) {
+    if (__system_property_set(key, val) != 0) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "/system/bin/setprop '%s' '%s'", key, val);
+        run_cmd(cmd);
     }
 }
 
-static std::string get_prop(const char *key) {
+static void get_prop(const char *key, char *out, size_t out_sz) {
     char buf[PROP_VALUE_MAX] = {0};
     __system_property_get(key, buf);
-    return std::string(buf);
+    strncpy(out, buf, out_sz - 1);
+    out[out_sz - 1] = '\0';
 }
 
 static void sync_dns() {
-    std::string d1 = get_prop("net.dns1");
-    std::string d2 = get_prop("net.dns2");
-    std::string path = std::string(kRootfs) + "/etc/resolv.conf";
-    FILE *f = fopen(path.c_str(), "w");
+    char d1[PROP_VALUE_MAX], d2[PROP_VALUE_MAX];
+    get_prop("net.dns1", d1, sizeof(d1));
+    get_prop("net.dns2", d2, sizeof(d2));
+    char path[256];
+    snprintf(path, sizeof(path), "%s/etc/resolv.conf", kRootfs);
+    FILE *f = fopen(path, "w");
     if (!f) return;
-    if (!d1.empty()) fprintf(f, "nameserver %s\n", d1.c_str());
-    if (!d2.empty()) fprintf(f, "nameserver %s\n", d2.c_str());
+    if (d1[0]) fprintf(f, "nameserver %s\n", d1);
+    if (d2[0]) fprintf(f, "nameserver %s\n", d2);
     fprintf(f, "nameserver 8.8.8.8\nnameserver 1.1.1.1\n");
     fclose(f);
-    chmod(path.c_str(), 0644);
+    chmod(path, 0644);
 }
 
 static void ensure_mslg_labels() {
     chmod(kShmDir, 0777);
     chmod("/dev/msl", 0777);
     chmod(kRdpDir, 0777);
-    run_cmd(std::string("/system/bin/chcon -R ") + kMslgLabel + " /dev/shm /dev/msl 2>/dev/null");
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "/system/bin/chcon -R %s /dev/shm /dev/msl 2>/dev/null", kMslgLabel);
+    run_cmd(cmd);
 }
 
 static bool is_mounted(const char *target) {
     FILE *f = fopen("/proc/mounts", "r");
     if (!f) return false;
     char line[1024];
+    char needle[256];
+    snprintf(needle, sizeof(needle), " %s ", target);
     bool found = false;
-    std::string needle = std::string(" ") + target + " ";
     while (fgets(line, sizeof(line), f)) {
-        if (strstr(line, needle.c_str()) != nullptr) {
+        if (strstr(line, needle) != nullptr) {
             found = true;
             break;
         }
@@ -114,36 +164,38 @@ static void ensure_tablet_mounts() {
     }
 }
 
-static std::vector<pid_t> find_chroot_pids() {
-    std::vector<pid_t> pids;
+static int find_chroot_pids(pid_t *out, int max_out) {
+    int count = 0;
     DIR *d = opendir("/proc");
-    if (!d) return pids;
+    if (!d) return 0;
     struct dirent *de;
     char linkpath[128], target[256];
-    while ((de = readdir(d)) != nullptr) {
+    pid_t self = getpid();
+    while ((de = readdir(d)) != nullptr && count < max_out) {
         if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
         pid_t pid = atoi(de->d_name);
-        if (pid <= 1 || pid == getpid()) continue;
+        if (pid <= 1 || pid == self) continue;
         snprintf(linkpath, sizeof(linkpath), "/proc/%d/root", pid);
         ssize_t n = readlink(linkpath, target, sizeof(target) - 1);
         if (n > 0) {
             target[n] = '\0';
             if (strcmp(target, kRootfs) == 0) {
-                pids.push_back(pid);
+                out[count++] = pid;
             }
         }
     }
     closedir(d);
-    return pids;
+    return count;
 }
 
 static bool is_mslgd_alive() {
     reap_children();
     if (g_mslg_pid > 0 && kill(g_mslg_pid, 0) == 0) return true;
-    auto pids = find_chroot_pids();
-    for (pid_t pid : pids) {
+    pid_t pids[128];
+    int n = find_chroot_pids(pids, 128);
+    for (int i = 0; i < n; ++i) {
         char cmdp[128], buf[256] = {0};
-        snprintf(cmdp, sizeof(cmdp), "/proc/%d/comm", pid);
+        snprintf(cmdp, sizeof(cmdp), "/proc/%d/comm", pids[i]);
         FILE *f = fopen(cmdp, "r");
         if (f) {
             if (fgets(buf, sizeof(buf), f) && strncmp(buf, "MSLGd", 5) == 0) {
@@ -162,18 +214,19 @@ static void stop_mslgd() {
         kill(-g_mslg_pid, SIGTERM);
         kill(g_mslg_pid, SIGTERM);
     }
-    auto pids = find_chroot_pids();
-    for (pid_t p : pids) kill(p, SIGTERM);
+    pid_t pids[128];
+    int n = find_chroot_pids(pids, 128);
+    for (int i = 0; i < n; ++i) kill(pids[i], SIGTERM);
 
     for (int i = 0; i < 12; ++i) {
         usleep(100000);
         reap_children();
-        if (find_chroot_pids().empty()) break;
+        if (find_chroot_pids(pids, 128) == 0) break;
     }
-    pids = find_chroot_pids();
-    for (pid_t p : pids) {
-        LOGW("Force killing leftover chroot pid=%d", p);
-        kill(p, SIGKILL);
+    n = find_chroot_pids(pids, 128);
+    for (int i = 0; i < n; ++i) {
+        LOGW("Force killing leftover chroot pid=%d", pids[i]);
+        kill(pids[i], SIGKILL);
     }
     usleep(100000);
     reap_children();
@@ -185,9 +238,11 @@ static void stop_mslgd() {
 }
 
 static void start_mslgd() {
+    char cmd[256];
     if (is_mslgd_alive() && access(kRdpSock, F_OK) == 0) {
         chmod(kRdpSock, 0777);
-        run_cmd(std::string("/system/bin/chcon ") + kMslgLabel + " " + kRdpSock + " 2>/dev/null");
+        snprintf(cmd, sizeof(cmd), "/system/bin/chcon %s %s 2>/dev/null", kMslgLabel, kRdpSock);
+        run_cmd(cmd);
         LOGI("MSLGd already alive and rdp_socket present");
         return;
     }
@@ -197,7 +252,6 @@ static void start_mslgd() {
     ensure_tablet_mounts();
     ensure_mslg_labels();
 
-    // Ensure runtime dirs exist with app UID ownership
     char chown_cmd[512];
     snprintf(chown_cmd, sizeof(chown_cmd),
              "rm -rf /data/vendor/rootfs/home/xiaomi/core; "
@@ -235,41 +289,46 @@ static void start_mslgd() {
         for (int i = 0; i < 60; ++i) {
             if (access(kRdpSock, F_OK) == 0) {
                 chmod(kRdpSock, 0777);
-                run_cmd(std::string("/system/bin/chcon ") + kMslgLabel + " " + kRdpSock + " 2>/dev/null");
+                snprintf(cmd, sizeof(cmd), "/system/bin/chcon %s %s 2>/dev/null", kMslgLabel, kRdpSock);
+                run_cmd(cmd);
                 LOGI("rdp_socket ready after %d ms!", i * 100);
                 break;
             }
             usleep(100000);
         }
-        // Also relabel any shm files created at startup
-        run_cmd(std::string("/system/bin/chcon -R ") + kMslgLabel + " /dev/shm /dev/msl/rdp 2>/dev/null");
+        snprintf(cmd, sizeof(cmd), "/system/bin/chcon -R %s /dev/shm /dev/msl/rdp 2>/dev/null", kMslgLabel);
+        run_cmd(cmd);
     } else {
         LOGW("fork() failed: %s", strerror(errno));
     }
 }
 
-static void handle_prop(const std::string &key, const std::string &val) {
-    LOGI("CMD: %s = '%s'", key.c_str(), val.c_str());
+static void handle_prop(const char *key, const char *val) {
+    if (strcmp(key, "sys.mslg.mw_size") == 0) {
+        LOGI("MW_SIZE -> '%s' (subscribers=%d)", val, g_mw_sub_count);
+        broadcast_mw_size(val);
+        return;
+    }
+    LOGI("CMD: %s = '%s'", key, val);
     set_prop(key, val);
 
-    if (key == "sys.mslg.restart") {
-        if (val == "1") {
+    if (strcmp(key, "sys.mslg.restart") == 0) {
+        if (strcmp(val, "1") == 0) {
             start_mslgd();
-        } else if (val == "0") {
+        } else if (strcmp(val, "0") == 0) {
             stop_mslgd();
         }
-    } else if (key == "sys.mslg.mounted") {
-        if (val == "1") {
+    } else if (strcmp(key, "sys.mslg.mounted") == 0) {
+        if (strcmp(val, "1") == 0) {
             ensure_tablet_mounts();
-            // Do not force-stop if already alive; start if needed
             if (!is_mslgd_alive()) {
                 start_mslgd();
             }
         }
-    } else if (key == "sys.mslg.setdns" && val == "1") {
+    } else if (strcmp(key, "sys.mslg.setdns") == 0 && strcmp(val, "1") == 0) {
         sync_dns();
         set_prop("sys.mslg.setdns", "");
-    } else if (key == "sys.mslg.wps.clearuserdata" && val == "1") {
+    } else if (strcmp(key, "sys.mslg.wps.clearuserdata") == 0 && strcmp(val, "1") == 0) {
         char cmd[512];
         snprintf(cmd, sizeof(cmd),
                  "rm -rf /data/vendor/rootfs/home/xiaomi/.local/share/Kingsoft /data/vendor/rootfs/home/xiaomi/.config/Kingsoft; "
@@ -279,13 +338,15 @@ static void handle_prop(const std::string &key, const std::string &val) {
                  g_app_uid, g_app_uid);
         run_cmd(cmd);
         set_prop("sys.mslg.wps.clearuserdata", "");
-    } else if (key == "sys.mslg.attached" && !val.empty()) {
+    } else if (strcmp(key, "sys.mslg.attached") == 0 && val[0] != '\0') {
         run_cmd("umount /data/vendor/rootfs/docker_storage 2>/dev/null");
-        run_cmd("mount --rbind '" + val + "' /data/vendor/rootfs/docker_storage 2>/dev/null");
-    } else if (key == "sys.mslg.detached" && val == "1") {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "mount --rbind '%s' /data/vendor/rootfs/docker_storage 2>/dev/null", val);
+        run_cmd(cmd);
+    } else if (strcmp(key, "sys.mslg.detached") == 0 && strcmp(val, "1") == 0) {
         run_cmd("umount /data/vendor/rootfs/docker_storage 2>/dev/null");
         set_prop("sys.mslg.detached", "0");
-    } else if (key == "sys.install.optimg" && val == "kingsoft") {
+    } else if (strcmp(key, "sys.install.optimg") == 0 && strcmp(val, "kingsoft") == 0) {
         set_prop("sys.mslg.optimg.setup", "");
         set_prop("sys.install.optimg", "null");
     }
@@ -322,7 +383,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     chmod(kCtlSock, 0666);
-    run_cmd(std::string("/system/bin/chcon ") + kMslgLabel + " " + kCtlSock + " 2>/dev/null");
+    char chcmd[256];
+    snprintf(chcmd, sizeof(chcmd), "/system/bin/chcon %s %s 2>/dev/null", kMslgLabel, kCtlSock);
+    run_cmd(chcmd);
 
     if (listen(srv, 16) < 0) {
         LOGW("listen() failed: %s", strerror(errno));
@@ -342,26 +405,37 @@ int main(int argc, char **argv) {
         }
         char buf[512];
         ssize_t n = read(cli, buf, sizeof(buf) - 1);
+        bool keep_open = false;
         if (n > 0) {
             buf[n] = '\0';
             while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
-            if (strncmp(buf, "GET ", 4) == 0) {
-                std::string val = get_prop(buf + 4);
-                std::string reply = "VAL=" + val + "\n";
-                (void)write(cli, reply.c_str(), reply.size());
+            if (strcmp(buf, "SUB_MW") == 0) {
+                add_mw_subscriber(cli);
+                keep_open = true;
+            } else if (strncmp(buf, "GET ", 4) == 0) {
+                char val[PROP_VALUE_MAX] = {0};
+                if (strcmp(buf + 4, "sys.mslg.mw_size") == 0) {
+                    strncpy(val, g_mw_size, sizeof(val) - 1);
+                } else {
+                    get_prop(buf + 4, val, sizeof(val));
+                }
+                char reply[PROP_VALUE_MAX + 16];
+                int rlen = snprintf(reply, sizeof(reply), "VAL=%s\n", val);
+                if (rlen > 0) (void)write(cli, reply, static_cast<size_t>(rlen));
             } else {
                 const char *payload = (strncmp(buf, "SET ", 4) == 0) ? (buf + 4) : buf;
                 char *eq = const_cast<char *>(strchr(payload, '='));
                 if (eq != nullptr) {
-                    std::string k(payload, static_cast<size_t>(eq - payload));
-                    std::string v(eq + 1);
-                    handle_prop(k, v);
+                    *eq = '\0';
+                    handle_prop(payload, eq + 1);
                 }
                 const char *ok = "OK\n";
                 (void)write(cli, ok, 3);
             }
         }
-        close(cli);
+        if (!keep_open) {
+            close(cli);
+        }
     }
     return 0;
 }

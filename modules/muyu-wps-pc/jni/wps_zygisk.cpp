@@ -1,14 +1,23 @@
 #include <android/log.h>
+#include <elf.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <jni.h>
+#include <link.h>
+#include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <atomic>
+
+#include "mw_helper_dex.h"
 #include "zygisk.hpp"
 
 #define LOG_TAG "MuyuWpsZygisk"
@@ -17,20 +26,501 @@
 
 static const char *kPropCtlSock = "/dev/msl/rdp/.propctl";
 
+static bool propctl_rpc(const char *req, char *out_buf, size_t out_sz);
+
+static bool g_is_wps_launcher = false;
+static bool g_is_mslg_rdp = false;
+
 static void (*orig_native_set)(JNIEnv *, jclass, jstring, jstring) = nullptr;
 static jstring (*orig_native_get)(JNIEnv *, jclass, jstring, jstring) = nullptr;
 static jint (*orig_native_get_int)(JNIEnv *, jclass, jstring, jint) = nullptr;
 static jboolean (*orig_native_get_bool)(JNIEnv *, jclass, jstring, jboolean) = nullptr;
 static jobjectArray (*orig_unix_list0)(JNIEnv *, jobject, jobject) = nullptr;
+static jstring (*orig_runtime_native_load)(JNIEnv *, jclass, jstring, jobject, jclass) = nullptr;
+
+// ============================================================================
+// Part 1: WpsLauncher Android 17 Multi-Window helper loader (InMemoryDex)
+// ============================================================================
+
+static std::atomic<bool> g_mw_helper_installed{false};
+static pthread_mutex_t g_mw_helper_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static void try_install_mw_helper(JNIEnv *env) {
+    if (!g_is_wps_launcher || g_mw_helper_installed.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (env == nullptr || env->ExceptionCheck()) {
+        return;
+    }
+    if (pthread_mutex_trylock(&g_mw_helper_mtx) != 0) {
+        return;
+    }
+    if (g_mw_helper_installed.load(std::memory_order_relaxed)) {
+        pthread_mutex_unlock(&g_mw_helper_mtx);
+        return;
+    }
+
+    jclass atCls = env->FindClass("android/app/ActivityThread");
+    jmethodID curAppMid = atCls ? env->GetStaticMethodID(atCls, "currentApplication", "()Landroid/app/Application;") : nullptr;
+    jobject app = curAppMid ? env->CallStaticObjectMethod(atCls, curAppMid) : nullptr;
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        app = nullptr;
+    }
+    if (app == nullptr) {
+        if (atCls) env->DeleteLocalRef(atCls);
+        pthread_mutex_unlock(&g_mw_helper_mtx);
+        return;
+    }
+
+    jclass objCls = env->GetObjectClass(app);
+    jmethodID getClMid = objCls ? env->GetMethodID(objCls, "getClassLoader", "()Ljava/lang/ClassLoader;") : nullptr;
+    jobject parentCl = getClMid ? env->CallObjectMethod(app, getClMid) : nullptr;
+
+    jobject dexBuf = env->NewDirectByteBuffer(const_cast<uint8_t *>(kMwHelperDex), sizeof(kMwHelperDex));
+    jclass imdclCls = env->FindClass("dalvik/system/InMemoryDexClassLoader");
+    jmethodID imdclCtor = imdclCls ? env->GetMethodID(imdclCls, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V") : nullptr;
+    jobject loader = (imdclCtor && dexBuf && parentCl)
+                         ? env->NewObject(imdclCls, imdclCtor, dexBuf, parentCl)
+                         : nullptr;
+
+    jmethodID loadClsMid = imdclCls ? env->GetMethodID(imdclCls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") : nullptr;
+    jstring helperName = loader ? env->NewStringUTF("com.muyu.wps.MuyuWpsMwHelper") : nullptr;
+    jclass helperCls = (loadClsMid && helperName)
+                           ? reinterpret_cast<jclass>(env->CallObjectMethod(loader, loadClsMid, helperName))
+                           : nullptr;
+
+    jmethodID installMid = helperCls ? env->GetStaticMethodID(helperCls, "install", "()Z") : nullptr;
+    jboolean ok = installMid ? env->CallStaticBooleanMethod(helperCls, installMid) : JNI_FALSE;
+
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        ok = JNI_FALSE;
+    }
+
+    if (ok == JNI_TRUE) {
+        g_mw_helper_installed.store(true, std::memory_order_release);
+        LOGI("Loaded and installed MuyuWpsMwHelper inside com.xiaomi.wpslauncher");
+    }
+
+    if (helperCls) env->DeleteLocalRef(helperCls);
+    if (helperName) env->DeleteLocalRef(helperName);
+    if (loader) env->DeleteLocalRef(loader);
+    if (imdclCls) env->DeleteLocalRef(imdclCls);
+    if (dexBuf) env->DeleteLocalRef(dexBuf);
+    if (parentCl) env->DeleteLocalRef(parentCl);
+    if (objCls) env->DeleteLocalRef(objCls);
+    if (app) env->DeleteLocalRef(app);
+    if (atCls) env->DeleteLocalRef(atCls);
+
+    pthread_mutex_unlock(&g_mw_helper_mtx);
+}
+
+// ============================================================================
+// Part 2: MSLgRdp dynamic RAIL workArea & output-size hooks (libfreerdp-android)
+// ============================================================================
+
+using fn_parse_cmd_t = int (*)(void *settings, int argc, char **argv, int allowUnknown);
+using fn_rail_init_t = int (*)(void *androidCtx, void *rail);
+using fn_rail_uninit_t = void (*)(void *androidCtx, void *rail);
+using fn_rail_handshake_t = uint32_t (*)(void *rail, void *order);
+using fn_rail_client_sysparam_t = uint32_t (*)(void *rail, void *sysparam);
+
+static fn_parse_cmd_t orig_parse_cmd = nullptr;
+static fn_rail_init_t orig_rail_init = nullptr;
+static fn_rail_uninit_t orig_rail_uninit = nullptr;
+static fn_rail_handshake_t orig_rail_handshake = nullptr;
+static fn_rail_handshake_t orig_rail_handshake_ex = nullptr;
+
+static pthread_mutex_t g_rail_mtx = PTHREAD_MUTEX_INITIALIZER;
+static void *g_active_rail = nullptr;
+static bool g_rail_ready = false;
+static int g_output_dim = 3200;
+static int g_default_w = 3200;
+static int g_default_h = 2000;
+static int g_last_workarea_w = 0;
+static int g_last_workarea_h = 0;
+static std::atomic<bool> g_freerdp_hooked{false};
+static std::atomic<bool> g_watcher_started{false};
+
+static bool read_mw_size_from_daemon(int *out_w, int *out_h) {
+    char resp[128];
+    if (!propctl_rpc("GET sys.mslg.mw_size\n", resp, sizeof(resp))) return false;
+    if (strncmp(resp, "VAL=", 4) != 0) return false;
+    int w = 0, h = 0;
+    if (sscanf(resp + 4, "%dx%d", &w, &h) == 2 && w >= 320 && h >= 240) {
+        *out_w = w;
+        *out_h = h;
+        return true;
+    }
+    return false;
+}
+
+static void send_workarea_locked(void *rail, int w, int h, bool force) {
+    if (rail == nullptr) return;
+    if (w < 320) w = 320;
+    if (h < 240) h = 240;
+    if (w > g_output_dim) w = g_output_dim;
+    if (h > g_output_dim) h = g_output_dim;
+    w &= ~1;
+    h &= ~1;
+
+    if (!force && w == g_last_workarea_w && h == g_last_workarea_h) {
+        return;
+    }
+
+    auto client_sysparam = *reinterpret_cast<fn_rail_client_sysparam_t *>(
+        reinterpret_cast<char *>(rail) + 0x20);
+    if (client_sysparam == nullptr) {
+        LOGW("send_workarea_locked: rail->ClientSystemParam is null");
+        return;
+    }
+
+    // RAIL_SYSPARAM_ORDER layout verified against both libfreerdp-client2.so
+    // (rail_client_system_param copies 0x80 bytes) and Weston rdp-backend.so:
+    //   +0x04: uint32_t params (0x10 = SPI_MASK_SET_WORK_AREA)
+    //   +0x18: int16_t workArea.left   (0)
+    //   +0x1a: int16_t workArea.top    (0)
+    //   +0x1c: int16_t workArea.right  (w)
+    //   +0x1e: int16_t workArea.bottom (h)
+    alignas(16) uint8_t sysparam[0x80];
+    memset(sysparam, 0, sizeof(sysparam));
+    *reinterpret_cast<uint32_t *>(sysparam + 0x04) = 0x10u;
+    *reinterpret_cast<int16_t *>(sysparam + 0x18) = 0;
+    *reinterpret_cast<int16_t *>(sysparam + 0x1a) = 0;
+    *reinterpret_cast<int16_t *>(sysparam + 0x1c) = static_cast<int16_t>(w);
+    *reinterpret_cast<int16_t *>(sysparam + 0x1e) = static_cast<int16_t>(h);
+
+    uint32_t rc = client_sysparam(rail, sysparam);
+    g_last_workarea_w = w;
+    g_last_workarea_h = h;
+    LOGI("RAIL SPI_SETWORKAREA -> 0,0,%d,%d (output=%dx%d, rc=%u)",
+         w, h, g_output_dim, g_output_dim, rc);
+}
+
+static uint32_t hooked_rail_handshake_common(void *rail, void *order, fn_rail_handshake_t orig_fn) {
+    uint32_t rc = orig_fn ? orig_fn(rail, order) : 0;
+    if (rc == 0) {
+        pthread_mutex_lock(&g_rail_mtx);
+        g_active_rail = rail;
+        g_rail_ready = true;
+        g_last_workarea_w = 0;
+        g_last_workarea_h = 0;
+        int w = g_default_w;
+        int h = g_default_h;
+        read_mw_size_from_daemon(&w, &h);
+        send_workarea_locked(rail, w, h, true);
+        pthread_mutex_unlock(&g_rail_mtx);
+    }
+    return rc;
+}
+
+static uint32_t hooked_rail_handshake(void *rail, void *order) {
+    return hooked_rail_handshake_common(rail, order, orig_rail_handshake);
+}
+
+static uint32_t hooked_rail_handshake_ex(void *rail, void *order) {
+    return hooked_rail_handshake_common(rail, order, orig_rail_handshake_ex);
+}
+
+static int hooked_android_rail_init(void *androidCtx, void *rail) {
+    int rc = orig_rail_init ? orig_rail_init(androidCtx, rail) : 0;
+    if (rc != 0 && rail != nullptr) {
+        pthread_mutex_lock(&g_rail_mtx);
+        g_active_rail = rail;
+        g_rail_ready = false;
+
+        auto **hs_slot = reinterpret_cast<fn_rail_handshake_t *>(reinterpret_cast<char *>(rail) + 0x40);
+        auto **hsex_slot = reinterpret_cast<fn_rail_handshake_t *>(reinterpret_cast<char *>(rail) + 0x48);
+        if (*hs_slot != nullptr && *hs_slot != hooked_rail_handshake) {
+            orig_rail_handshake = *hs_slot;
+            *hs_slot = hooked_rail_handshake;
+        }
+        if (*hsex_slot != nullptr && *hsex_slot != hooked_rail_handshake_ex) {
+            orig_rail_handshake_ex = *hsex_slot;
+            *hsex_slot = hooked_rail_handshake_ex;
+        }
+        LOGI("Wrapped RailClientContext=%p handshakes for dynamic multi-window workArea", rail);
+        pthread_mutex_unlock(&g_rail_mtx);
+    }
+    return rc;
+}
+
+static void hooked_android_rail_uninit(void *androidCtx, void *rail) {
+    pthread_mutex_lock(&g_rail_mtx);
+    if (g_active_rail == rail) {
+        g_active_rail = nullptr;
+        g_rail_ready = false;
+        g_last_workarea_w = 0;
+        g_last_workarea_h = 0;
+    }
+    pthread_mutex_unlock(&g_rail_mtx);
+    if (orig_rail_uninit) {
+        orig_rail_uninit(androidCtx, rail);
+    }
+}
+
+static int hooked_parse_cmd(void *settings, int argc, char **argv, int allowUnknown) {
+    if (!orig_parse_cmd || argc <= 0 || argv == nullptr) {
+        return orig_parse_cmd ? orig_parse_cmd(settings, argc, argv, allowUnknown) : -1;
+    }
+
+    char **new_argv = reinterpret_cast<char **>(calloc(static_cast<size_t>(argc), sizeof(char *)));
+    char size_arg[64] = {0};
+    if (!new_argv) {
+        return orig_parse_cmd(settings, argc, argv, allowUnknown);
+    }
+
+    for (int i = 0; i < argc; ++i) {
+        new_argv[i] = argv[i];
+        if (argv[i] != nullptr && strncmp(argv[i], "/size:", 6) == 0) {
+            int w = 0, h = 0;
+            if (sscanf(argv[i] + 6, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
+                int max_dim = (w > h) ? w : h;
+                max_dim = (max_dim + 1) & ~1;
+                if (max_dim < 3200) max_dim = 3200;
+                g_output_dim = max_dim;
+                g_default_w = w;
+                g_default_h = h;
+                snprintf(size_arg, sizeof(size_arg), "/size:%dx%d", max_dim, max_dim);
+                new_argv[i] = size_arg;
+                LOGI("Expanded Weston virtual output %s -> %s (covers landscape/portrait/multi-window)",
+                     argv[i], size_arg);
+            }
+        }
+    }
+
+    int rc = orig_parse_cmd(settings, argc, new_argv, allowUnknown);
+    free(new_argv);
+    return rc;
+}
+
+static void *mw_size_watcher_thread(void * /*arg*/) {
+    LOGI("Starting event-driven MW_SIZE subscriber over %s (0%% CPU idle)", kPropCtlSock);
+    for (;;) {
+        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) {
+            usleep(500000);
+            continue;
+        }
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        strncpy(addr.sun_path, kPropCtlSock, sizeof(addr.sun_path) - 1);
+        if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0) {
+            close(fd);
+            usleep(500000);
+            continue;
+        }
+        const char *sub = "SUB_MW\n";
+        if (write(fd, sub, strlen(sub)) <= 0) {
+            close(fd);
+            usleep(500000);
+            continue;
+        }
+        LOGI("Subscribed to MW_SIZE push updates on %s", kPropCtlSock);
+
+        char line[128];
+        size_t pos = 0;
+        char chunk[128];
+        for (;;) {
+            ssize_t r = read(fd, chunk, sizeof(chunk));
+            if (r <= 0) {
+                if (r < 0 && errno == EINTR) continue;
+                break;
+            }
+            for (ssize_t i = 0; i < r; ++i) {
+                char c = chunk[i];
+                if (c == '\n' || c == '\r') {
+                    if (pos > 0) {
+                        line[pos] = '\0';
+                        int w = 0, h = 0;
+                        if (sscanf(line, "%dx%d", &w, &h) == 2 && w >= 320 && h >= 240) {
+                            pthread_mutex_lock(&g_rail_mtx);
+                            if (g_active_rail != nullptr && g_rail_ready) {
+                                send_workarea_locked(g_active_rail, w, h, false);
+                            }
+                            pthread_mutex_unlock(&g_rail_mtx);
+                        }
+                        pos = 0;
+                    }
+                } else if (pos + 1 < sizeof(line)) {
+                    line[pos++] = c;
+                }
+            }
+        }
+        close(fd);
+        usleep(300000);
+    }
+    return nullptr;
+}
+
+struct PltPatchTarget {
+    const char *sym_name;
+    void *replacement;
+    void **original_out;
+    bool patched;
+};
+
+struct ElfPatchCtx {
+    PltPatchTarget *targets;
+    size_t count;
+    bool found_lib;
+};
+
+static bool patch_got_slot(void **slot, void *new_fn, void **old_out) {
+    if (!slot || !new_fn) return false;
+    long pagesz = sysconf(_SC_PAGESIZE);
+    if (pagesz <= 0) pagesz = 4096;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(slot);
+    uintptr_t page = addr & ~(static_cast<uintptr_t>(pagesz) - 1);
+    if (mprotect(reinterpret_cast<void *>(page), static_cast<size_t>(pagesz), PROT_READ | PROT_WRITE) != 0) {
+        LOGW("mprotect(RW) failed for GOT %p: %s", slot, strerror(errno));
+        return false;
+    }
+    if (old_out) *old_out = *slot;
+    *slot = new_fn;
+    __builtin___clear_cache(reinterpret_cast<char *>(slot), reinterpret_cast<char *>(slot + 1));
+    mprotect(reinterpret_cast<void *>(page), static_cast<size_t>(pagesz), PROT_READ);
+    return true;
+}
+
+static int dl_phdr_cb(struct dl_phdr_info *info, size_t /*size*/, void *data) {
+    auto *ctx = reinterpret_cast<ElfPatchCtx *>(data);
+    if (!info->dlpi_name) return 0;
+    const char *base = strrchr(info->dlpi_name, '/');
+    const char *fname = base ? (base + 1) : info->dlpi_name;
+    if (strcmp(fname, "libfreerdp-android.so") != 0) {
+        return 0;
+    }
+    ctx->found_lib = true;
+
+    const ElfW(Dyn) *dyn = nullptr;
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+            dyn = reinterpret_cast<const ElfW(Dyn) *>(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+            break;
+        }
+    }
+    if (!dyn) return 1;
+
+    const ElfW(Sym) *symtab = nullptr;
+    const char *strtab = nullptr;
+    const ElfW(Rela) *jmprel = nullptr;
+    size_t pltrelsz = 0;
+
+    uintptr_t load_bias = static_cast<uintptr_t>(info->dlpi_addr);
+    auto fix_ptr = [load_bias](ElfW(Addr) val) -> uintptr_t {
+        return (val < load_bias) ? (load_bias + static_cast<uintptr_t>(val))
+                                 : static_cast<uintptr_t>(val);
+    };
+
+    for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; ++d) {
+        switch (d->d_tag) {
+            case DT_SYMTAB:
+                symtab = reinterpret_cast<const ElfW(Sym) *>(fix_ptr(d->d_un.d_ptr));
+                break;
+            case DT_STRTAB:
+                strtab = reinterpret_cast<const char *>(fix_ptr(d->d_un.d_ptr));
+                break;
+            case DT_JMPREL:
+                jmprel = reinterpret_cast<const ElfW(Rela) *>(fix_ptr(d->d_un.d_ptr));
+                break;
+            case DT_PLTRELSZ:
+                pltrelsz = static_cast<size_t>(d->d_un.d_val);
+                break;
+            default:
+                break;
+        }
+    }
+
+    if (!symtab || !strtab || !jmprel || pltrelsz == 0) {
+        LOGW("libfreerdp-android.so missing DT_SYMTAB/STRTAB/JMPREL");
+        return 1;
+    }
+
+    size_t nrel = pltrelsz / sizeof(ElfW(Rela));
+    for (size_t i = 0; i < nrel; ++i) {
+        ElfW(Xword) sym_idx = ELF64_R_SYM(jmprel[i].r_info);
+        const char *name = strtab + symtab[sym_idx].st_name;
+        for (size_t t = 0; t < ctx->count; ++t) {
+            if (!ctx->targets[t].patched && strcmp(name, ctx->targets[t].sym_name) == 0) {
+                auto **slot = reinterpret_cast<void **>(info->dlpi_addr + jmprel[i].r_offset);
+                if (patch_got_slot(slot, ctx->targets[t].replacement, ctx->targets[t].original_out)) {
+                    ctx->targets[t].patched = true;
+                    LOGI("PLT-hooked %s in libfreerdp-android.so (orig=%p)", name, *ctx->targets[t].original_out);
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+static void install_freerdp_mw_hooks() {
+    bool expected = false;
+    if (!g_freerdp_hooked.compare_exchange_strong(expected, true)) {
+        return;
+    }
+
+    PltPatchTarget targets[] = {
+        {"freerdp_client_settings_parse_command_line",
+         reinterpret_cast<void *>(hooked_parse_cmd),
+         reinterpret_cast<void **>(&orig_parse_cmd), false},
+        {"android_rail_init",
+         reinterpret_cast<void *>(hooked_android_rail_init),
+         reinterpret_cast<void **>(&orig_rail_init), false},
+        {"android_rail_uninit",
+         reinterpret_cast<void *>(hooked_android_rail_uninit),
+         reinterpret_cast<void **>(&orig_rail_uninit), false},
+    };
+    ElfPatchCtx ctx{targets, 3, false};
+    dl_iterate_phdr(dl_phdr_cb, &ctx);
+
+    if (!ctx.found_lib) {
+        g_freerdp_hooked.store(false);
+        return;
+    }
+
+    bool w_exp = false;
+    if (g_watcher_started.compare_exchange_strong(w_exp, true)) {
+        pthread_t tid;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_create(&tid, &attr, mw_size_watcher_thread, nullptr);
+        pthread_attr_destroy(&attr);
+    }
+}
+
+static jstring hooked_runtime_native_load(JNIEnv *env, jclass cls, jstring jfilename,
+                                          jobject jloader, jclass jcaller) {
+    jstring err = orig_runtime_native_load
+                      ? orig_runtime_native_load(env, cls, jfilename, jloader, jcaller)
+                      : nullptr;
+    if (err == nullptr && jfilename != nullptr && g_is_mslg_rdp &&
+        !g_freerdp_hooked.load(std::memory_order_acquire)) {
+        const char *fname = env->GetStringUTFChars(jfilename, nullptr);
+        if (fname != nullptr) {
+            bool is_freerdp = (strstr(fname, "libfreerdp-android.so") != nullptr);
+            env->ReleaseStringUTFChars(jfilename, fname);
+            if (is_freerdp) {
+                install_freerdp_mw_hooks();
+            }
+        }
+    }
+    return err;
+}
+
+// ============================================================================
+// Part 3: Existing Android 17 scoped-storage NPE guard & SystemProperties bridge
+// ============================================================================
 
 static jobjectArray hooked_unix_list0(JNIEnv *env, jobject thiz, jobject jfile) {
     jobjectArray res = orig_unix_list0 ? orig_unix_list0(env, thiz, jfile) : nullptr;
     if (res != nullptr || jfile == nullptr) {
         return res;
     }
-    // On Android 11–17 AOSP, File.listFiles() on /storage/emulated/0/Android/data or /Android/obb
-    // returns null even with MANAGE_EXTERNAL_STORAGE. MSLgRdp's Utils.traverseFolder5 crashes with
-    // NPE when listFiles() returns null. Return an empty String[0] for restricted external dirs!
     jclass fileCls = env->FindClass("java/io/File");
     if (!fileCls) return nullptr;
     jmethodID getPathMid = env->GetMethodID(fileCls, "getPath", "()Ljava/lang/String;");
@@ -128,6 +618,9 @@ static bool get_prop_from_daemon(const char *key, char *val_out, size_t val_sz) 
 }
 
 static void hooked_native_set(JNIEnv *env, jclass clazz, jstring jkey, jstring jval) {
+    if (g_is_wps_launcher && !g_mw_helper_installed.load(std::memory_order_acquire)) {
+        try_install_mw_helper(env);
+    }
     if (jkey != nullptr) {
         const char *key = env->GetStringUTFChars(jkey, nullptr);
         if (key != nullptr) {
@@ -152,6 +645,9 @@ static void hooked_native_set(JNIEnv *env, jclass clazz, jstring jkey, jstring j
 }
 
 static jstring hooked_native_get(JNIEnv *env, jclass clazz, jstring jkey, jstring jdef) {
+    if (g_is_wps_launcher && !g_mw_helper_installed.load(std::memory_order_acquire)) {
+        try_install_mw_helper(env);
+    }
     if (jkey != nullptr) {
         const char *key = env->GetStringUTFChars(jkey, nullptr);
         if (key != nullptr) {
@@ -228,10 +724,14 @@ public:
         if (args->nice_name != nullptr) {
             const char *name = env_->GetStringUTFChars(args->nice_name, nullptr);
             if (name != nullptr) {
-                if (strncmp(name, "com.xiaomi.mslgrdp", 18) == 0 ||
-                    strncmp(name, "com.xiaomi.wpslauncher", 22) == 0) {
+                if (strncmp(name, "com.xiaomi.mslgrdp", 18) == 0) {
                     target = true;
-                    LOGI("Matched target process: %s", name);
+                    g_is_mslg_rdp = true;
+                    LOGI("Matched MSLgRdp process: %s", name);
+                } else if (strncmp(name, "com.xiaomi.wpslauncher", 22) == 0) {
+                    target = true;
+                    g_is_wps_launcher = true;
+                    LOGI("Matched WpsLauncher process: %s", name);
                 }
                 env_->ReleaseStringUTFChars(args->nice_name, name);
             }
@@ -245,6 +745,7 @@ public:
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs * /*args*/) override {
         if (!is_target_) return;
+
         JNINativeMethod methods[] = {
             {"native_set", "(Ljava/lang/String;Ljava/lang/String;)V",
              reinterpret_cast<void *>(hooked_native_set)},
@@ -260,8 +761,6 @@ public:
         orig_native_get = reinterpret_cast<jstring (*)(JNIEnv *, jclass, jstring, jstring)>(methods[1].fnPtr);
         orig_native_get_int = reinterpret_cast<jint (*)(JNIEnv *, jclass, jstring, jint)>(methods[2].fnPtr);
         orig_native_get_bool = reinterpret_cast<jboolean (*)(JNIEnv *, jclass, jstring, jboolean)>(methods[3].fnPtr);
-        LOGI("Hooked SystemProperties native_{set,get,get_int,get_boolean} (%p,%p,%p,%p)",
-             (void *)orig_native_set, (void *)orig_native_get, (void *)orig_native_get_int, (void *)orig_native_get_bool);
 
         JNINativeMethod fsMethods[] = {
             {"list0", "(Ljava/io/File;)[Ljava/lang/String;",
@@ -269,8 +768,17 @@ public:
         };
         api_->hookJniNativeMethods(env_, "java/io/UnixFileSystem", fsMethods, 1);
         orig_unix_list0 = reinterpret_cast<jobjectArray (*)(JNIEnv *, jobject, jobject)>(fsMethods[0].fnPtr);
-        LOGI("Hooked UnixFileSystem.list0 (%p) for Android 17 scoped-storage NPE guard",
-             (void *)orig_unix_list0);
+
+        if (g_is_mslg_rdp) {
+            JNINativeMethod rtMethods[] = {
+                {"nativeLoad", "(Ljava/lang/String;Ljava/lang/ClassLoader;Ljava/lang/Class;)Ljava/lang/String;",
+                 reinterpret_cast<void *>(hooked_runtime_native_load)},
+            };
+            api_->hookJniNativeMethods(env_, "java/lang/Runtime", rtMethods, 1);
+            orig_runtime_native_load = reinterpret_cast<jstring (*)(JNIEnv *, jclass, jstring, jobject, jclass)>(rtMethods[0].fnPtr);
+            LOGI("Hooked Runtime.nativeLoad (%p) for dynamic PC Frame multi-window resize",
+                 (void *)orig_runtime_native_load);
+        }
     }
 
     void preServerSpecialize(zygisk::ServerSpecializeArgs * /*args*/) override {

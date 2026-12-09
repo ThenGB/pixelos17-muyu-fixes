@@ -50,6 +50,14 @@ log() {
         pm grant "$pkg" android.permission.READ_MEDIA_AUDIO 2>/dev/null || true
     done
 
+    # 3b. Enable Android 17 native multi-window (Split-Screen + Desktop Windowing + Portrait)
+    # for WPS Office PC without modifying/re-signing WpsLauncher.apk
+    am compat enable FORCE_RESIZE_APP com.xiaomi.wpslauncher 2>/dev/null || true
+    am compat enable OVERRIDE_ENABLE_COMPAT_IGNORE_REQUESTED_ORIENTATION com.xiaomi.wpslauncher 2>/dev/null || true
+    am compat enable OVERRIDE_ANY_ORIENTATION_TO_USER com.xiaomi.wpslauncher 2>/dev/null || true
+    rm -f /dev/msl/rdp/.mw_size 2>/dev/null || true
+    log "enabled Android 17 multi-window compat overrides for com.xiaomi.wpslauncher"
+
     # 4. Extract rootfs-26.04.02.tgz one-time into /data/vendor/rootfs
     mkdir -p "$ROOTFS" "$ROOTFS/tablet" "$ROOTFS/Android" "$ROOTFS/docker_storage" \
              "$ROOTFS/opt/kingsoft" "$ROOTFS/opt/apps" "$ROOTFS/opt/zwcad2025" \

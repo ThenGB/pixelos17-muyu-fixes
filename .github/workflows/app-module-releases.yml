@@ -37,10 +37,12 @@ jobs:
       - name: Set up Android SDK
         if: steps.release.outputs.build == 'true'
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018'
+          log-accepted-android-sdk-licenses: false
       - name: Build KernelSU ZIPs
         if: steps.release.outputs.build == 'true'
         run: |
-          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018'
           tools="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
           ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar" \
           D8="$ANDROID_HOME/build-tools/35.0.0/d8" \

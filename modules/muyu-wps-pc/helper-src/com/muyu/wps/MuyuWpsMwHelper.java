@@ -8,6 +8,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
 import android.graphics.Rect;
 import android.os.Bundle;
 import android.os.Handler;
@@ -40,7 +41,9 @@ public final class MuyuWpsMwHelper {
     private static volatile boolean sInstalled = false;
     private static final Handler sHandler = new Handler(Looper.getMainLooper());
     private static final WeakHashMap<Activity, View.OnLayoutChangeListener> sListeners = new WeakHashMap<>();
-    private static Method sSysPropSet = null;
+    private static Method sSysPropSet;
+    private static Method sSysPropGet;
+    private static WpsDesktopWindow sDesktopWindow;
 
     private static int sLastSentW = 0;
     private static int sLastSentH = 0;
@@ -74,6 +77,8 @@ public final class MuyuWpsMwHelper {
             Class<?> spCls = Class.forName("android.os.SystemProperties");
             sSysPropSet = spCls.getDeclaredMethod("set", String.class, String.class);
             sSysPropSet.setAccessible(true);
+            sSysPropGet = spCls.getDeclaredMethod("get", String.class, String.class);
+            sSysPropGet.setAccessible(true);
 
             app.registerActivityLifecycleCallbacks(new LifecycleCallbacks());
             installLaunchMonitor(atCls);
@@ -96,8 +101,10 @@ public final class MuyuWpsMwHelper {
                         Context context, Intent intent, Bundle options) {
                     ComponentName component = intent.getComponent();
                     if (!(context instanceof Activity) || component == null
-                            || !WELCOME.equals(context.getClass().getName())
-                            || !LINUX.equals(component.getClassName())) return null;
+                            || !LINUX.equals(component.getClassName())
+                            || !context.getPackageName().equals(component.getPackageName())) return null;
+                    String source = context.getClass().getName();
+                    if (!WELCOME.equals(source) && !LINUX.equals(source)) return null;
 
                     Activity welcome = (Activity) context;
                     // Welcome creates a separate document task and removes its own task.
@@ -119,12 +126,20 @@ public final class MuyuWpsMwHelper {
         }
     }
 
-    private static Rect getDesktopBounds(Activity activity) {
+    static Rect getDesktopBounds(Activity activity) {
         if (!activity.isInMultiWindowMode()) return null;
         try {
-            // WindowMetrics is available before the Welcome decor attaches.
             Object metrics = WindowManager.class.getMethod("getCurrentWindowMetrics")
                     .invoke(activity.getWindowManager());
+            Rect bounds = (Rect) metrics.getClass().getMethod("getBounds").invoke(metrics);
+            try {
+                Object config = Configuration.class.getField("windowConfiguration")
+                        .get(activity.getResources().getConfiguration());
+                int mode = (int) config.getClass().getMethod("getWindowingMode").invoke(config);
+                return mode == WINDOWING_MODE_FREEFORM ? bounds : null;
+            } catch (ReflectiveOperationException ignored) {
+                // The caption is a fallback on ROMs that hide WindowConfiguration.
+            }
             Object insets = metrics.getClass().getMethod("getWindowInsets").invoke(metrics);
             Class<?> types = Class.forName("android.view.WindowInsets$Type");
             int caption = (int) types.getMethod("captionBar").invoke(null);
@@ -132,7 +147,7 @@ public final class MuyuWpsMwHelper {
                     .invoke(insets, caption);
             if (inset.getClass().getField("top").getInt(inset) == 0) return null;
 
-            return (Rect) metrics.getClass().getMethod("getBounds").invoke(metrics);
+            return bounds;
         } catch (ReflectiveOperationException | RuntimeException e) {
             Log.w(TAG, "Cannot read the desktop bounds", e);
             return null;
@@ -233,7 +248,7 @@ public final class MuyuWpsMwHelper {
     private static void publishSize(int w, int h) {
         String size = w + "x" + h;
         try {
-            sSysPropSet.invoke(null, "sys.mslg.mw_size", size);
+            publishWindowProperty("sys.mslg.mw_size", size);
             sLastSentW = w;
             sLastSentH = h;
             sLastWriteMs = SystemClock.uptimeMillis();
@@ -241,6 +256,14 @@ public final class MuyuWpsMwHelper {
         } catch (ReflectiveOperationException | RuntimeException e) {
             Log.w(TAG, "Failed publishing multi-window size " + size, e);
         }
+    }
+
+    static void publishWindowProperty(String name, String value) throws ReflectiveOperationException {
+        sSysPropSet.invoke(null, name, value);
+    }
+
+    static String readWindowProperty(String name) throws ReflectiveOperationException {
+        return (String) sSysPropGet.invoke(null, name, "");
     }
 
     private static void attachToActivity(final Activity activity) {
@@ -317,10 +340,19 @@ public final class MuyuWpsMwHelper {
         @Override
         public void onActivityResumed(Activity activity) {
             attachToActivity(activity);
+            if (isLinuxVirtualActivity(activity)) {
+                if (sDesktopWindow != null) sDesktopWindow.stop();
+                sDesktopWindow = WpsDesktopWindow.watch(activity, sHandler);
+            }
         }
 
         @Override
-        public void onActivityPaused(Activity activity) {}
+        public void onActivityPaused(Activity activity) {
+            if (sDesktopWindow != null && sDesktopWindow.activity == activity) {
+                sDesktopWindow.stop();
+                sDesktopWindow = null;
+            }
+        }
 
         @Override
         public void onActivityStopped(Activity activity) {}

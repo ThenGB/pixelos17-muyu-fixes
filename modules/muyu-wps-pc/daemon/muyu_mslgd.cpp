@@ -29,6 +29,8 @@ static const char *kMslgLabel = "u:object_r:mslg_file:s0";
 
 static pid_t g_mslg_pid = -1;
 static uid_t g_app_uid = 7100;
+static uid_t g_wps_uid = 0;
+static char g_desktop_state[12] = "unknown";
 
 static constexpr int kMaxMwSubs = 16;
 static int g_mw_subs[kMaxMwSubs];
@@ -231,6 +233,7 @@ static void stop_mslgd() {
     usleep(100000);
     reap_children();
     g_mslg_pid = -1;
+    strcpy(g_desktop_state, "unknown");
 
     unlink(kRdpSock);
     run_cmd("rm -rf /dev/shm/weston* /dev/shm/pulse* /data/vendor/rootfs/tmp/.X11-unix/* /data/vendor/rootfs/mnt/mslg/runtime-dir/* 2>/dev/null");
@@ -298,9 +301,69 @@ static void start_mslgd() {
         }
         snprintf(cmd, sizeof(cmd), "/system/bin/chcon -R %s /dev/shm /dev/msl/rdp 2>/dev/null", kMslgLabel);
         run_cmd(cmd);
+        // The monitor runs as the container user, with read access to Xwayland.
+        if (fork() == 0) {
+            execl("/system/bin/chroot", "chroot", kRootfs, "/usr/bin/setpriv",
+                  "--reuid=7100", "--regid=1023", "--clear-groups", "/usr/bin/python3",
+                  "/etc/muyu-wps-desktop-window.py", nullptr);
+            _exit(127);
+        }
     } else {
         LOGW("fork() failed: %s", strerror(errno));
     }
+}
+
+static bool is_visible_freeform_wps_task(int task_id) {
+    FILE *tasks = popen("/system/bin/am stack list", "r");
+    if (tasks == nullptr) return false;
+
+    bool match = false;
+    bool freeform = false;
+    char line[4096];
+    while (fgets(line, sizeof(line), tasks) != nullptr) {
+        if (strncmp(line, "RootTask ", 9) == 0) freeform = false;
+        if (strstr(line, "mWindowingMode=freeform") != nullptr) freeform = true;
+
+        int id = -1;
+        char component[256];
+        if (freeform && sscanf(line, " taskId=%d: %255s", &id, component) == 2
+                && id == task_id && strstr(line, " visible=true ") != nullptr
+                && strcmp(component, "com.xiaomi.wpslauncher/"
+                           "com.xiaomi.mslglibrary.presentation.LinuxVirtualActivity") == 0) {
+            match = true;
+        }
+    }
+    pclose(tasks);
+    return match;
+}
+
+static bool resize_wps_task(int client, const char *value) {
+    struct ucred peer = {};
+    socklen_t peer_size = sizeof(peer);
+    if (g_wps_uid == 0 || getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) != 0
+            || peer.uid != g_wps_uid) return false;
+
+    int task, left, top, right, bottom, end = 0;
+    if (sscanf(value, "%8d,%5d,%5d,%5d,%5d%n", &task, &left, &top, &right, &bottom, &end) != 5
+            || value[end] != '\0' || task <= 0 || left < 0 || top < 0
+            || right > 8192 || bottom > 8192 || right - left < 320 || bottom - top < 240) return false;
+
+    // Keep WindowManager calls off the daemon's socket loop. Layout callbacks can
+    // publish another work-area update while Android applies these bounds.
+    pid_t child = fork();
+    if (child != 0) return child > 0;
+    close(client);
+    if (!is_visible_freeform_wps_task(task)) _exit(1);
+
+    char args[5][16];
+    snprintf(args[0], sizeof(args[0]), "%d", task);
+    snprintf(args[1], sizeof(args[1]), "%d", left);
+    snprintf(args[2], sizeof(args[2]), "%d", top);
+    snprintf(args[3], sizeof(args[3]), "%d", right);
+    snprintf(args[4], sizeof(args[4]), "%d", bottom);
+    LOGI("Resize Android WPS desktop task %d to %d,%d-%d,%d", task, left, top, right, bottom);
+    execl("/system/bin/am", "am", "task", "resize", args[0], args[1], args[2], args[3], args[4], nullptr);
+    _exit(127);
 }
 
 static void handle_prop(const char *key, const char *val) {
@@ -356,7 +419,11 @@ int main(int argc, char **argv) {
     if (argc >= 2) {
         g_app_uid = static_cast<uid_t>(atoi(argv[1]));
     }
-    LOGI("muyu_mslgd starting (app_uid=%u)", g_app_uid);
+    if (argc >= 3) {
+        unsigned uid = static_cast<unsigned>(strtoul(argv[2], nullptr, 10));
+        if (uid >= 10000 && uid <= 19999) g_wps_uid = static_cast<uid_t>(uid);
+    }
+    LOGI("muyu_mslgd starting (app_uid=%u, wps_uid=%u)", g_app_uid, g_wps_uid);
 
     signal(SIGPIPE, SIG_IGN);
 
@@ -416,6 +483,8 @@ int main(int argc, char **argv) {
                 char val[PROP_VALUE_MAX] = {0};
                 if (strcmp(buf + 4, "sys.mslg.mw_size") == 0) {
                     strncpy(val, g_mw_size, sizeof(val) - 1);
+                } else if (strcmp(buf + 4, "sys.mslg.desktop_state") == 0) {
+                    strncpy(val, g_desktop_state, sizeof(val) - 1);
                 } else {
                     get_prop(buf + 4, val, sizeof(val));
                 }
@@ -425,12 +494,26 @@ int main(int argc, char **argv) {
             } else {
                 const char *payload = (strncmp(buf, "SET ", 4) == 0) ? (buf + 4) : buf;
                 char *eq = const_cast<char *>(strchr(payload, '='));
+                bool ok = true;
                 if (eq != nullptr) {
                     *eq = '\0';
-                    handle_prop(payload, eq + 1);
+                    if (strcmp(payload, "sys.mslg.desktop_bounds") == 0) {
+                        ok = resize_wps_task(cli, eq + 1);
+                    } else if (strcmp(payload, "sys.mslg.desktop_state") == 0) {
+                        struct ucred peer = {};
+                        socklen_t len = sizeof(peer);
+                        const char *value = eq + 1;
+                        ok = getsockopt(cli, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0
+                                && peer.uid == g_app_uid
+                                && (strcmp(value, "maximized") == 0 || strcmp(value, "restored") == 0
+                                    || strcmp(value, "unknown") == 0);
+                        if (ok) strcpy(g_desktop_state, value);
+                    } else {
+                        handle_prop(payload, eq + 1);
+                    }
                 }
-                const char *ok = "OK\n";
-                (void)write(cli, ok, 3);
+                const char *reply = ok ? "OK\n" : "ERR\n";
+                (void)write(cli, reply, strlen(reply));
             }
         }
         if (!keep_open) {

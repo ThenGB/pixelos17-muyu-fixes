@@ -2,12 +2,9 @@ package com.muyu.micanvas.palm;
 
 import android.app.Activity;
 import android.app.Application;
-import android.content.Context;
-import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.util.Log;
 import android.view.ActionMode;
 import android.view.KeyEvent;
@@ -35,9 +32,11 @@ public final class CanvasPalmGuard {
     private static final float PALM_MAJOR = 235f;
     private static final float PALM_MINOR = 185f;
     private static final float MIN_PAIR_DISTANCE = 40f;
-    private static final long SINGLE_DELAY_MS = 140;
+    private static final long PAN_DELAY_MS = 55;
     private static final long CHORD_WINDOW_MS = 220;
-    private static final long POST_STROKE_MS = 850;
+    private static final long TAP_DURATION_MS = 300;
+    private static final float TAP_SLOP = 38f;
+    private static final long POST_STROKE_MS = 420;
 
     private static final AtomicBoolean sInstalled = new AtomicBoolean(false);
     private static final Handler sMain = new Handler(Looper.getMainLooper());
@@ -61,7 +60,7 @@ public final class CanvasPalmGuard {
                         @Override public void onActivityDestroyed(Activity a) {}
                     });
                     attachExistingActivities();
-                    Log.i(TAG, "CanvasPalmGuard v3.0 installed in " + app.getPackageName());
+                    Log.i(TAG, "CanvasPalmGuard v3.1 installed in " + app.getPackageName());
                 } catch (Throwable t) {
                     Log.e(TAG, "CanvasPalmGuard install failed", t);
                 }
@@ -100,10 +99,36 @@ public final class CanvasPalmGuard {
         if (win == null) return;
         Window.Callback cur = win.getCallback();
         if (cur == null || cur instanceof PalmWindowCallback) return;
-        SharedPreferences prefs = act.getSharedPreferences("creation_shpref", Context.MODE_PRIVATE);
-        win.setCallback(new PalmWindowCallback(cur, () -> prefs.getBoolean("isOnlyPenWrite", true),
-                win::getDecorView));
-        Log.i(TAG, "Attached CanvasPalmGuard v3.0 to " + cn);
+        int undoId = act.getResources().getIdentifier("note_undo_container", "id", act.getPackageName());
+        win.setCallback(new PalmWindowCallback(cur, win::getDecorView,
+                () -> undoId != 0 && invokeUndo(win.findViewById(undoId))));
+        Log.i(TAG, "Attached CanvasPalmGuard v3.1 to " + cn);
+    }
+
+    private static boolean invokeUndo(View view) {
+        if (view == null || view.getVisibility() != View.VISIBLE) return false;
+        if (view.isClickable()) {
+            if (view.isEnabled()) view.performClick();
+            return true;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                if (invokeUndo(group.getChildAt(i))) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean moved(MotionEvent start, MotionEvent current) {
+        for (int i = 0; i < current.getPointerCount(); i++) {
+            int old = start.findPointerIndex(current.getPointerId(i));
+            if (old < 0) continue;
+            float dx = current.getX(i) - start.getX(old);
+            float dy = current.getY(i) - start.getY(old);
+            if (dx * dx + dy * dy > TAP_SLOP * TAP_SLOP) return true;
+        }
+        return false;
     }
 
     private static boolean isPen(MotionEvent event, int index) {
@@ -167,14 +192,17 @@ public final class CanvasPalmGuard {
     }
 
     static final class PalmWindowCallback implements Window.Callback {
-        private enum Touch { IDLE, PENDING, SINGLE, CHORD, CONTROL, DROP }
+        private enum Touch { IDLE, PENDING, TWO_FINGER_TAP, SINGLE, CHORD, CONTROL, DROP }
 
         private final Window.Callback base;
-        private final BooleanSupplier penOnly;
         private final Supplier<View> decor;
+        private final BooleanSupplier undo;
         private Touch touch = Touch.IDLE;
         private MotionEvent firstFinger;
+        private MotionEvent twoFingerDown;
+        private MotionEvent twoFingerLift;
         private MotionEvent lastForwarded;
+        private boolean firstFingerMoved;
         private boolean penDown;
         private boolean penHovering;
         private int penDevice;
@@ -182,18 +210,10 @@ public final class CanvasPalmGuard {
         private long penDownTime;
         private long protectUntil;
 
-        private final Runnable forwardSingle = this::forwardSingleIfAllowed;
-
-        private void forwardSingleIfAllowed() {
-            if (touch == Touch.PENDING && !blocksSingle(SystemClock.uptimeMillis()) && !penOnly.getAsBoolean()) {
-                forwardFirst(Touch.SINGLE);
-            }
-        }
-
-        PalmWindowCallback(Window.Callback base, BooleanSupplier penOnly, Supplier<View> decor) {
+        PalmWindowCallback(Window.Callback base, Supplier<View> decor, BooleanSupplier undo) {
             this.base = base;
-            this.penOnly = penOnly;
             this.decor = decor;
+            this.undo = undo;
         }
 
         private boolean blocksSingle(long time) {
@@ -201,16 +221,28 @@ public final class CanvasPalmGuard {
         }
 
         private void resetTouch(Touch next) {
-            sMain.removeCallbacks(forwardSingle);
             if (firstFinger != null) {
                 firstFinger.recycle();
                 firstFinger = null;
             }
+            recycleChord();
             if (lastForwarded != null) {
                 lastForwarded.recycle();
                 lastForwarded = null;
             }
+            firstFingerMoved = false;
             touch = next;
+        }
+
+        private void recycleChord() {
+            if (twoFingerDown != null) {
+                twoFingerDown.recycle();
+                twoFingerDown = null;
+            }
+            if (twoFingerLift != null) {
+                twoFingerLift.recycle();
+                twoFingerLift = null;
+            }
         }
 
         private void cancelTouch() {
@@ -228,7 +260,6 @@ public final class CanvasPalmGuard {
         }
 
         private void forwardFirst(Touch next) {
-            sMain.removeCallbacks(forwardSingle);
             MotionEvent down = firstFinger;
             firstFinger = null;
             touch = next;
@@ -237,6 +268,43 @@ public final class CanvasPalmGuard {
             } finally {
                 down.recycle();
             }
+        }
+
+        private void resumeNativeChord() {
+            forwardFirst(Touch.CHORD);
+            forwardTouch(twoFingerDown);
+            if (twoFingerLift != null) forwardTouch(twoFingerLift);
+            recycleChord();
+        }
+
+        private boolean routeTwoFingerTap(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_POINTER_UP:
+                    if (!moved(twoFingerDown, event)
+                            && event.getEventTime() - firstFinger.getEventTime() <= TAP_DURATION_MS) {
+                        twoFingerLift = MotionEvent.obtainNoHistory(event);
+                        return true;
+                    }
+                    break;
+                case MotionEvent.ACTION_UP:
+                    if (twoFingerLift != null && !moved(twoFingerDown, event)
+                            && event.getEventTime() - firstFinger.getEventTime() <= TAP_DURATION_MS
+                            && undo.getAsBoolean()) {
+                        resetTouch(Touch.IDLE);
+                        return true;
+                    }
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (!moved(twoFingerDown, event)
+                            && event.getEventTime() - firstFinger.getEventTime() <= TAP_DURATION_MS) {
+                        return true;
+                    }
+                    break;
+                default:
+                    break;
+            }
+            resumeNativeChord();
+            return false;
         }
 
         @Override
@@ -319,7 +387,6 @@ public final class CanvasPalmGuard {
                 } else {
                     touch = Touch.PENDING;
                     firstFinger = MotionEvent.obtainNoHistory(event);
-                    sMain.postDelayed(forwardSingle, SINGLE_DELAY_MS);
                 }
                 return true;
             }
@@ -334,36 +401,44 @@ public final class CanvasPalmGuard {
                 if (ended) resetTouch(Touch.IDLE);
                 return true;
             }
-            if ((touch == Touch.SINGLE || touch == Touch.CHORD)
-                    && action == MotionEvent.ACTION_POINTER_DOWN && !isFingerChord(event)) {
+            if (action == MotionEvent.ACTION_POINTER_DOWN
+                    && touch != Touch.CONTROL && !isFingerChord(event)) {
                 cancelTouch();
                 return true;
             }
 
+            if (touch == Touch.TWO_FINGER_TAP && routeTwoFingerTap(event)) return true;
+
             if (touch == Touch.PENDING) {
                 long elapsed = event.getEventTime() - firstFinger.getEventTime();
+                boolean stylusPriority = blocksSingle(event.getEventTime());
                 if (action == MotionEvent.ACTION_POINTER_DOWN) {
-                    if (elapsed > CHORD_WINDOW_MS || !isFingerChord(event)) {
+                    if (elapsed > CHORD_WINDOW_MS && stylusPriority) {
                         resetTouch(Touch.DROP);
                         return true;
                     }
-                    // No pre-chord MOVE reaches Canvas. It would pan or ink before undo.
+                    if (elapsed <= CHORD_WINDOW_MS && !firstFingerMoved
+                            && !moved(firstFinger, event)) {
+                        twoFingerDown = MotionEvent.obtainNoHistory(event);
+                        touch = Touch.TWO_FINGER_TAP;
+                        return true;
+                    }
                     forwardFirst(Touch.CHORD);
+                } else if (action == MotionEvent.ACTION_MOVE) {
+                    firstFingerMoved |= moved(firstFinger, event);
+                    if (stylusPriority || !firstFingerMoved || elapsed < PAN_DELAY_MS) return true;
+                    forwardFirst(Touch.SINGLE);
                 } else if (action == MotionEvent.ACTION_UP) {
-                    float dx = event.getX() - firstFinger.getX();
-                    float dy = event.getY() - firstFinger.getY();
-                    if (!blocksSingle(event.getEventTime()) && elapsed <= SINGLE_DELAY_MS
-                            && dx * dx + dy * dy <= 24f * 24f) {
-                        forwardFirst(Touch.SINGLE);
-                    } else {
+                    if (stylusPriority || elapsed > TAP_DURATION_MS
+                            || firstFingerMoved || moved(firstFinger, event)) {
                         resetTouch(Touch.IDLE);
                         return true;
                     }
+                    forwardFirst(Touch.SINGLE);
                 } else {
                     return true;
                 }
-            } else if (touch == Touch.SINGLE && action == MotionEvent.ACTION_POINTER_DOWN
-                    && isFingerChord(event)) {
+            } else if (touch == Touch.SINGLE && action == MotionEvent.ACTION_POINTER_DOWN) {
                 touch = Touch.CHORD;
             }
 

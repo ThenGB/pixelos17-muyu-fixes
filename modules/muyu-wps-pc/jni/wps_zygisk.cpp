@@ -569,8 +569,9 @@ static bool propctl_rpc(const char *req, char *out_buf, size_t out_sz) {
         return false;
     }
     struct timeval tv;
-    tv.tv_sec = 8;
-    tv.tv_usec = 0;
+    const bool desktop_state = strcmp(req, "GET sys.mslg.desktop_state\n") == 0;
+    tv.tv_sec = desktop_state ? 0 : 8;
+    tv.tv_usec = desktop_state ? 100000 : 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -654,7 +655,9 @@ static jstring hooked_native_get(JNIEnv *env, jclass clazz, jstring jkey, jstrin
             if (is_mslg_prop(key)) {
                 char val[256];
                 if (get_prop_from_daemon(key, val, sizeof(val))) {
-                    LOGI("GET %s -> '%s'", key, val);
+                    if (strcmp(key, "sys.mslg.desktop_state") != 0) {
+                        LOGI("GET %s -> '%s'", key, val);
+                    }
                     env->ReleaseStringUTFChars(jkey, key);
                     if (val[0] == '\0' && jdef != nullptr) {
                         return jdef;

@@ -189,8 +189,10 @@ log() {
     setprop sys.mslg.restart 0
     setprop sys.mslg.isalive false
 
-    # 8. Launch zero-CPU event-driven root control daemon
+    # 8. Launch the root control daemon and its unprivileged Xwayland monitor.
+    install -m 0644 "$MODDIR/files/desktop_window_state.py" "$ROOTFS/etc/muyu-wps-desktop-window.py"
     pkill -x muyu_mslgd 2>/dev/null || true
-    "$MODDIR/bin/muyu_mslgd" "$MSLG_UID" >>"$LOG" 2>&1 &
+    WPS_UID=$(pm list packages --user 0 -U com.xiaomi.wpslauncher | sed -n 's/^package:com\.xiaomi\.wpslauncher uid:\([0-9]*\)$/\1/p')
+    "$MODDIR/bin/muyu_mslgd" "$MSLG_UID" "${WPS_UID:-0}" >>"$LOG" 2>&1 &
     log "muyu_mslgd launched (uid=$MSLG_UID)"
 ) &

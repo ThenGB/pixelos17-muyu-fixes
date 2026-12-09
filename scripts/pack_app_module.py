@@ -11,7 +11,7 @@ def pack(base, source, build, output):
         path.name: path for path in source.iterdir()
         if path.is_file() and (path.suffix in {".prop", ".sh", ".rule"})
     }
-    for folder in ("system",):
+    for folder in ("system", "files"):
         for path in (source / folder).rglob("*"):
             if path.is_file():
                 files[path.relative_to(source).as_posix()] = path

@@ -14,6 +14,8 @@ import java.util.List;
 public final class CanvasPalmGuardTest {
     private final List<String> forwarded = new ArrayList<>();
     private final CanvasPalmGuard.PalmWindowCallback guard;
+    private int undos;
+    private float displacement;
     private final long now = SystemClock.uptimeMillis();
 
     private CanvasPalmGuardTest() {
@@ -27,7 +29,10 @@ public final class CanvasPalmGuardTest {
                     }
                     return method.getReturnType() == boolean.class ? Boolean.TRUE : null;
                 });
-        guard = new CanvasPalmGuard.PalmWindowCallback(target, () -> true, () -> null);
+        guard = new CanvasPalmGuard.PalmWindowCallback(target, () -> null, () -> {
+            undos++;
+            return true;
+        });
     }
 
     private void send(long down, long offset, int action, int flags, float major, int... tools) {
@@ -39,7 +44,7 @@ public final class CanvasPalmGuardTest {
             props[i].toolType = tools[i];
             coords[i] = new MotionEvent.PointerCoords();
             coords[i].x = (i + 1) * 85;
-            coords[i].y = 500 + offset;
+            coords[i].y = 500 + displacement;
             coords[i].touchMajor = major;
             coords[i].touchMinor = major / 2;
         }
@@ -70,6 +75,13 @@ public final class CanvasPalmGuardTest {
         int secondDown = MotionEvent.ACTION_POINTER_DOWN | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
         int secondUp = MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
 
+        send(0, 0, MotionEvent.ACTION_DOWN, 0, 70, finger);
+        displacement = 90;
+        send(0, 90, MotionEvent.ACTION_MOVE, 0, 70, finger);
+        send(0, 190, MotionEvent.ACTION_UP, 0, 70, finger);
+        expect("0:1:1", "2:1:1", "1:1:1");
+        displacement = 0;
+
         send(0, 0, MotionEvent.ACTION_HOVER_ENTER, 0, 0, pen);
         send(0, 10, MotionEvent.ACTION_DOWN, 0, 70, finger);
         send(0, 80, MotionEvent.ACTION_MOVE, 0, 70, finger);
@@ -84,7 +96,8 @@ public final class CanvasPalmGuardTest {
         send(250, 410, secondDown, 0, 75, finger, finger);
         send(250, 425, secondUp, 0, 75, finger, finger);
         send(250, 430, MotionEvent.ACTION_UP, 0, 75, finger);
-        expect("0:1:1", "5:2:1", "6:2:1", "1:1:1");
+        expect();
+        if (undos != 1) throw new AssertionError("Two-finger tap must call undo exactly once");
 
         send(500, 500, MotionEvent.ACTION_DOWN, 0, 90, finger);
         send(500, 520, secondDown, 0, 90, finger, pen);
@@ -96,18 +109,33 @@ public final class CanvasPalmGuardTest {
         send(600, 615, secondDown, 0, 65, finger, finger);
         send(600, 630, secondUp, 0x20, 65, finger, finger);
         send(600, 645, MotionEvent.ACTION_UP, 0, 65, finger);
-        expect("0:1:1", "5:2:1", "3:2:1");
+        expect();
+        if (undos != 1) throw new AssertionError("A cancelled pointer must not call undo");
 
         send(700, 700, MotionEvent.ACTION_DOWN, 0, 280, finger);
         send(700, 725, secondDown, 0, 80, finger, finger);
         send(700, 740, secondUp, 0, 80, finger, finger);
         send(700, 752, MotionEvent.ACTION_UP, 0, 80, finger);
         expect();
+
+        send(780, 780, MotionEvent.ACTION_DOWN, 0, 65, finger);
+        send(780, 800, secondDown, 0, 65, finger, finger);
+        displacement = 60;
+        send(780, 835, MotionEvent.ACTION_MOVE, 0, 65, finger, finger);
+        send(780, 850, secondUp, 0, 65, finger, finger);
+        send(780, 870, MotionEvent.ACTION_UP, 0, 65, finger);
+        expect("0:1:1", "5:2:1", "2:2:1", "6:2:1", "1:1:1");
+        if (undos != 1) throw new AssertionError("Two-finger navigation must not call undo");
     }
 
     public static void main(String[] args) {
         Looper.prepareMainLooper();
-        new CanvasPalmGuardTest().run();
+        try {
+            new CanvasPalmGuardTest().run();
+        } catch (AssertionError failure) {
+            failure.printStackTrace(System.err);
+            System.exit(1);
+        }
         System.out.println("CanvasPalmGuard Android gesture regression tests passed");
     }
 }

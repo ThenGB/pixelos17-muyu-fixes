@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.muyu.micloudperms"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
+
+    <!-- HyperOS framework permissions required by com.miui.creation <-> com.miui.cloudservice <-> com.xiaomi.account -->
+    <permission android:name="com.xiaomi.permission.CLOUD_MANAGER" android:protectionLevel="normal" />
+    <permission android:name="com.xiaomi.permission.READ_WRITE_MICLOUD_SETTINGS" android:protectionLevel="normal" />
+    <permission android:name="com.xiaomi.permission.MICLOUD" android:protectionLevel="normal" />
+    <permission android:name="com.xiaomi.permission.DATA_UPDATE" android:protectionLevel="normal" />
+    <permission android:name="com.xiaomi.permission.ACCESS_SECURITY_DEVICE_CREDENTIAL" android:protectionLevel="normal" />
+    <permission android:name="com.xiaomi.permission.ACTIVATE_SIM" android:protectionLevel="normal" />
+    <permission android:name="com.xiaomi.permission.SEND_PUSH" android:protectionLevel="normal" />
+    <permission android:name="com.xiaomi.permission.ACCESS_WIFI" android:protectionLevel="normal" />
+    <permission android:name="com.xiaomi.passport.permission.PASSPORT_UI_CONTROLLER_SERVICE" android:protectionLevel="normal" />
+    <permission android:name="miui.permission.USE_INTERNAL_GENERAL_API" android:protectionLevel="normal" />
+    <permission android:name="miui.permission.EXTRA_NETWORK" android:protectionLevel="normal" />
+    <permission android:name="com.miui.securitycenter.permission.SYSTEM_PERMISSION_DECLARE" android:protectionLevel="normal" />
+    <permission android:name="com.miui.permission.REGION_SAMPLING" android:protectionLevel="normal" />
+    <permission android:name="com.miui.cloudservice.permission.FIND_DEVICE" android:protectionLevel="normal" />
+
+    <application
+        android:label="Muyu MiCloud Permissions"
+        android:hasCode="false"
+        android:allowBackup="false" />
+</manifest>

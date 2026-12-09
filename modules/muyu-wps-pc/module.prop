@@ -1,6 +1,6 @@
 id=muyu_wps_pc
 name=Muyu Official Xiaomi WPS Office PC Level (HyperOS 4 Port)
-version=v1.0.0
-versionCode=100
+version=v1.0.1
+versionCode=101
 author=ThenGB
-description=Official Xiaomi WPS Office PC v5.0.5 (WPS 12.1.2.22554 Professional ARM64) + PC Frame (MSLgRdp v3.0.2) + MSLG Linux container from muyu OS4.0.4.0.XOYCNXM via pure Zygisk & KernelSU for PixelOS 17 (muyu).
+description=Official Xiaomi WPS Office PC v5.0.5 (WPS 12.1.2.22554 Professional ARM64) + PC Frame (MSLgRdp v3.0.2) + MSLG Linux container with Android 17 UnixFileSystem.list0 scoped-storage NPE fix via pure Zygisk & KernelSU for PixelOS 17 (muyu).

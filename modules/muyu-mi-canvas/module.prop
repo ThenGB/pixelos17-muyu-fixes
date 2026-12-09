@@ -1,6 +1,6 @@
 id=muyu_mi_canvas
 name=Muyu Official Xiaomi Mi Canvas (HyperOS 4 Port)
-version=v1.2.0
-versionCode=1200
+version=v1.2.1
+versionCode=1210
 author=ThenGB
 description=Official Xiaomi Mi Canvas v4.1.8 (com.miui.creation) with CanvasPalmGuard v2.0 (65ms buffered palm classifier + instant 2-finger tap-to-undo fast-path + UI-widget pass-through) & AOSP 17 MiCloud/FindDevice sync crash fix for PixelOS 17 (muyu).

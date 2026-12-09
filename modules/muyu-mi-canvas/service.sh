@@ -30,8 +30,15 @@ TARGET_VC=418
     [ -z "$CUR_VC" ] && CUR_VC=0
     echo "$(date '+%F %T') service: current versionCode=$CUR_VC target=$TARGET_VC" >> "$LOG"
 
-    if [ "$CUR_VC" -lt "$TARGET_VC" ] && [ -f "$APK" ]; then
-        echo "$(date '+%F %T') service: installing official Mi Canvas APK..." >> "$LOG"
+    NEED_REINSTALL=0
+    if [ "$CUR_VC" -lt "$TARGET_VC" ]; then
+        NEED_REINSTALL=1
+    elif pm path com.muyu.micloudperms >/dev/null 2>&1 && dumpsys package com.miui.creation 2>/dev/null | grep -q 'CLOUD_MANAGER: granted=false'; then
+        NEED_REINSTALL=1
+    fi
+
+    if [ "$NEED_REINSTALL" -eq 1 ] && [ -f "$APK" ]; then
+        echo "$(date '+%F %T') service: installing/refreshing official Mi Canvas APK..." >> "$LOG"
         OUT=$(pm install -r -g "$APK" 2>&1)
         echo "$(date '+%F %T') service: pm install -> $OUT" >> "$LOG"
     fi

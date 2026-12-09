@@ -21,6 +21,44 @@ static void (*orig_native_set)(JNIEnv *, jclass, jstring, jstring) = nullptr;
 static jstring (*orig_native_get)(JNIEnv *, jclass, jstring, jstring) = nullptr;
 static jint (*orig_native_get_int)(JNIEnv *, jclass, jstring, jint) = nullptr;
 static jboolean (*orig_native_get_bool)(JNIEnv *, jclass, jstring, jboolean) = nullptr;
+static jobjectArray (*orig_unix_list0)(JNIEnv *, jobject, jobject) = nullptr;
+
+static jobjectArray hooked_unix_list0(JNIEnv *env, jobject thiz, jobject jfile) {
+    jobjectArray res = orig_unix_list0 ? orig_unix_list0(env, thiz, jfile) : nullptr;
+    if (res != nullptr || jfile == nullptr) {
+        return res;
+    }
+    // On Android 11–17 AOSP, File.listFiles() on /storage/emulated/0/Android/data or /Android/obb
+    // returns null even with MANAGE_EXTERNAL_STORAGE. MSLgRdp's Utils.traverseFolder5 crashes with
+    // NPE when listFiles() returns null. Return an empty String[0] for restricted external dirs!
+    jclass fileCls = env->FindClass("java/io/File");
+    if (!fileCls) return nullptr;
+    jmethodID getPathMid = env->GetMethodID(fileCls, "getPath", "()Ljava/lang/String;");
+    jmethodID isDirMid = env->GetMethodID(fileCls, "isDirectory", "()Z");
+    if (!getPathMid || !isDirMid) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
+    jboolean isDir = env->CallBooleanMethod(jfile, isDirMid);
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return nullptr; }
+    if (!isDir) return nullptr;
+
+    jstring jpath = (jstring)env->CallObjectMethod(jfile, getPathMid);
+    if (env->ExceptionCheck() || !jpath) { if (env->ExceptionCheck()) env->ExceptionClear(); return nullptr; }
+    const char *path = env->GetStringUTFChars(jpath, nullptr);
+    bool isExtStorage = false;
+    if (path != nullptr) {
+        isExtStorage = (strncmp(path, "/storage/", 9) == 0 ||
+                        strncmp(path, "/sdcard", 7) == 0 ||
+                        strncmp(path, "/mnt/", 5) == 0);
+        env->ReleaseStringUTFChars(jpath, path);
+    }
+    if (!isExtStorage) return nullptr;
+
+    jclass strCls = env->FindClass("java/lang/String");
+    if (!strCls) return nullptr;
+    return env->NewObjectArray(0, strCls, nullptr);
+}
 
 static bool is_mslg_prop(const char *key) {
     if (!key) return false;
@@ -224,6 +262,15 @@ public:
         orig_native_get_bool = reinterpret_cast<jboolean (*)(JNIEnv *, jclass, jstring, jboolean)>(methods[3].fnPtr);
         LOGI("Hooked SystemProperties native_{set,get,get_int,get_boolean} (%p,%p,%p,%p)",
              (void *)orig_native_set, (void *)orig_native_get, (void *)orig_native_get_int, (void *)orig_native_get_bool);
+
+        JNINativeMethod fsMethods[] = {
+            {"list0", "(Ljava/io/File;)[Ljava/lang/String;",
+             reinterpret_cast<void *>(hooked_unix_list0)},
+        };
+        api_->hookJniNativeMethods(env_, "java/io/UnixFileSystem", fsMethods, 1);
+        orig_unix_list0 = reinterpret_cast<jobjectArray (*)(JNIEnv *, jobject, jobject)>(fsMethods[0].fnPtr);
+        LOGI("Hooked UnixFileSystem.list0 (%p) for Android 17 scoped-storage NPE guard",
+             (void *)orig_unix_list0);
     }
 
     void preServerSpecialize(zygisk::ServerSpecializeArgs * /*args*/) override {

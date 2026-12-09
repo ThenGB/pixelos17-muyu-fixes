@@ -29,7 +29,6 @@ static const char *kMslgLabel = "u:object_r:mslg_file:s0";
 
 static pid_t g_mslg_pid = -1;
 static uid_t g_app_uid = 7100;
-static uid_t g_wps_uid = 0;
 static char g_desktop_state[12] = "unknown";
 
 static constexpr int kMaxMwSubs = 16;
@@ -313,56 +312,150 @@ static void start_mslgd() {
     }
 }
 
-static bool is_visible_freeform_wps_task(int task_id) {
-    FILE *tasks = popen("/system/bin/am stack list", "r");
-    if (tasks == nullptr) return false;
+struct Bounds {
+    int left, top, right, bottom;
 
-    bool match = false;
-    bool freeform = false;
-    char line[4096];
-    while (fgets(line, sizeof(line), tasks) != nullptr) {
-        if (strncmp(line, "RootTask ", 9) == 0) freeform = false;
-        if (strstr(line, "mWindowingMode=freeform") != nullptr) freeform = true;
+    int width() const { return right - left; }
+    int height() const { return bottom - top; }
+};
 
-        int id = -1;
-        char component[256];
-        if (freeform && sscanf(line, " taskId=%d: %255s", &id, component) == 2
-                && id == task_id && strstr(line, " visible=true ") != nullptr
-                && strcmp(component, "com.xiaomi.wpslauncher/"
-                           "com.xiaomi.mslglibrary.presentation.LinuxVirtualActivity") == 0) {
-            match = true;
-        }
-    }
-    pclose(tasks);
-    return match;
+static bool parse_bounds(const char *text, Bounds *out) {
+    return text != nullptr && sscanf(text, "[%d,%d][%d,%d]",
+            &out->left, &out->top, &out->right, &out->bottom) == 4
+            && out->width() >= 320 && out->height() >= 240;
 }
 
-static bool resize_wps_task(int client, const char *value) {
-    struct ucred peer = {};
-    socklen_t peer_size = sizeof(peer);
-    if (g_wps_uid == 0 || getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) != 0
-            || peer.uid != g_wps_uid) return false;
+static int find_wps_desktop_task(Bounds *current, Bounds *work_area) {
+    FILE *tasks = popen("/system/bin/cmd activity stack list 2>&1", "r");
+    if (tasks == nullptr) return -1;
 
-    int task, left, top, right, bottom, end = 0;
-    if (sscanf(value, "%8d,%5d,%5d,%5d,%5d%n", &task, &left, &top, &right, &bottom, &end) != 5
-            || value[end] != '\0' || task <= 0 || left < 0 || top < 0
-            || right > 8192 || bottom > 8192 || right - left < 320 || bottom - top < 240) return false;
+    int selected = -1;
+    bool primary_display = false;
+    bool freeform = false;
+    Bounds desk = {};
+    char line[4096];
+    while (fgets(line, sizeof(line), tasks) != nullptr) {
+        const char *bounds = strstr(line, "bounds=");
+        if (bounds != nullptr) bounds += strlen("bounds=");
+        if (strncmp(line, "RootTask ", 9) == 0) {
+            freeform = false;
+            primary_display = strstr(line, " displayId=0 ") != nullptr && parse_bounds(bounds, &desk);
+            continue;
+        }
+        if (strstr(line, "mWindowingMode=freeform") != nullptr) freeform = true;
 
-    // Keep WindowManager calls off the daemon's socket loop. Layout callbacks can
-    // publish another work-area update while Android applies these bounds.
-    pid_t child = fork();
-    if (child != 0) return child > 0;
-    close(client);
-    if (!is_visible_freeform_wps_task(task)) _exit(1);
+        int id;
+        char component[256];
+        if (primary_display && freeform && sscanf(line, " taskId=%d: %255s", &id, component) == 2
+                && strstr(line, " visible=true ") != nullptr
+                && strcmp(component, "com.xiaomi.wpslauncher/"
+                           "com.xiaomi.mslglibrary.presentation.LinuxVirtualActivity") == 0
+                && parse_bounds(bounds, current)) {
+            if (selected != -1) {
+                selected = -1;
+                break; // No unambiguous task when multiple WPS workspaces are visible.
+            }
+            selected = id;
+            *work_area = desk;
+        }
+    }
+    int status = pclose(tasks);
+    if (status != 0) {
+        LOGW("Android task query failed (wait status=%d)", status);
+        return -1;
+    }
+    return selected;
+}
+
+static void exclude_system_bars(Bounds *work_area) {
+    FILE *display = popen("/system/bin/dumpsys window displays 2>&1", "r");
+    if (display == nullptr) return;
+    char line[4096];
+    while (fgets(line, sizeof(line), display) != nullptr) {
+        const char *frame = strstr(line, " frame=[");
+        if (frame == nullptr || strstr(line, " visible=true") == nullptr) continue;
+        if (strstr(line, " type=statusBars ") == nullptr && strstr(line, " type=navigationBars ") == nullptr) {
+            continue;
+        }
+        Bounds bar;
+        if (sscanf(frame, " frame=[%d,%d][%d,%d]", &bar.left, &bar.top, &bar.right, &bar.bottom) != 4) {
+            continue;
+        }
+        if (strstr(line, " sideHint=TOP") != nullptr && bar.top <= work_area->top
+                && bar.bottom > work_area->top && bar.bottom < work_area->bottom) {
+            work_area->top = bar.bottom;
+        }
+        if (strstr(line, " sideHint=BOTTOM") != nullptr && bar.bottom >= work_area->bottom
+                && bar.top < work_area->bottom && bar.top > work_area->top) {
+            work_area->bottom = bar.top;
+        }
+    }
+    pclose(display);
+}
+
+static void resize_wps_desktop(bool maximize) {
+    if (fork() != 0) return;
+
+    Bounds current, target;
+    int task = find_wps_desktop_task(&current, &target);
+    for (int attempt = 0; task < 0 && attempt < 3; ++attempt) {
+        usleep(120000);
+        task = find_wps_desktop_task(&current, &target);
+    }
+    if (task < 0) {
+        LOGI("No unique visible WPS freeform task for desktop state change");
+        _exit(0);
+    }
+    exclude_system_bars(&target);
+    constexpr const char *saved_file = "/dev/.muyu_wps_restore_bounds";
+    if (maximize) {
+        int fd = open(saved_file, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        FILE *saved = fd >= 0 ? fdopen(fd, "w") : nullptr;
+        if (fd >= 0 && saved == nullptr) close(fd);
+        if (saved != nullptr) {
+            fprintf(saved, "%d %d %d %d %d\n", task,
+                    current.left, current.top, current.right, current.bottom);
+            fclose(saved);
+        }
+    } else {
+        Bounds restore;
+        int old_task;
+        FILE *saved = fopen(saved_file, "r");
+        bool valid = saved != nullptr && fscanf(saved, "%d %d %d %d %d", &old_task,
+                &restore.left, &restore.top, &restore.right, &restore.bottom) == 5
+                && old_task == task && restore.left >= target.left && restore.top >= target.top
+                && restore.right <= target.right && restore.bottom <= target.bottom
+                && restore.width() >= 320 && restore.height() >= 240;
+        if (saved != nullptr) fclose(saved);
+        if (valid) {
+            target = restore;
+        } else {
+            int horizontal = target.width() / 8;
+            int vertical = target.height() / 8;
+            target.left += horizontal;
+            target.right -= horizontal;
+            target.top += vertical;
+            target.bottom -= vertical;
+        }
+    }
 
     char args[5][16];
     snprintf(args[0], sizeof(args[0]), "%d", task);
-    snprintf(args[1], sizeof(args[1]), "%d", left);
-    snprintf(args[2], sizeof(args[2]), "%d", top);
-    snprintf(args[3], sizeof(args[3]), "%d", right);
-    snprintf(args[4], sizeof(args[4]), "%d", bottom);
-    LOGI("Resize Android WPS desktop task %d to %d,%d-%d,%d", task, left, top, right, bottom);
-    execl("/system/bin/am", "am", "task", "resize", args[0], args[1], args[2], args[3], args[4], nullptr);
+    snprintf(args[1], sizeof(args[1]), "%d", target.left);
+    snprintf(args[2], sizeof(args[2]), "%d", target.top);
+    snprintf(args[3], sizeof(args[3]), "%d", target.right);
+    snprintf(args[4], sizeof(args[4]), "%d", target.bottom);
+    LOGI("%s Android WPS desktop task %d to %d,%d-%d,%d", maximize ? "Maximize" : "Restore",
+         task, target.left, target.top, target.right, target.bottom);
+    // system_server must be able to use the shell-command file descriptors.
+    // The daemon's log in /data/adb is inaccessible to that process.
+    int nullfd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (nullfd < 0) _exit(1);
+    dup2(nullfd, STDOUT_FILENO);
+    dup2(nullfd, STDERR_FILENO);
+    close(nullfd);
+    execl("/system/bin/cmd", "cmd", "activity", "task", "resize",
+          args[0], args[1], args[2], args[3], args[4], nullptr);
     _exit(127);
 }
 
@@ -419,11 +512,7 @@ int main(int argc, char **argv) {
     if (argc >= 2) {
         g_app_uid = static_cast<uid_t>(atoi(argv[1]));
     }
-    if (argc >= 3) {
-        unsigned uid = static_cast<unsigned>(strtoul(argv[2], nullptr, 10));
-        if (uid >= 10000 && uid <= 19999) g_wps_uid = static_cast<uid_t>(uid);
-    }
-    LOGI("muyu_mslgd starting (app_uid=%u, wps_uid=%u)", g_app_uid, g_wps_uid);
+    LOGI("muyu_mslgd starting (app_uid=%u)", g_app_uid);
 
     signal(SIGPIPE, SIG_IGN);
 
@@ -497,9 +586,7 @@ int main(int argc, char **argv) {
                 bool ok = true;
                 if (eq != nullptr) {
                     *eq = '\0';
-                    if (strcmp(payload, "sys.mslg.desktop_bounds") == 0) {
-                        ok = resize_wps_task(cli, eq + 1);
-                    } else if (strcmp(payload, "sys.mslg.desktop_state") == 0) {
+                    if (strcmp(payload, "sys.mslg.desktop_state") == 0) {
                         struct ucred peer = {};
                         socklen_t len = sizeof(peer);
                         const char *value = eq + 1;
@@ -507,7 +594,13 @@ int main(int argc, char **argv) {
                                 && peer.uid == g_app_uid
                                 && (strcmp(value, "maximized") == 0 || strcmp(value, "restored") == 0
                                     || strcmp(value, "unknown") == 0);
-                        if (ok) strcpy(g_desktop_state, value);
+                        if (ok && strcmp(value, "unknown") != 0
+                                && strcmp(g_desktop_state, value) != 0) {
+                            bool transition = strcmp(g_desktop_state, "unknown") != 0;
+                            LOGI("WPS X11 desktop state %s -> %s", g_desktop_state, value);
+                            strcpy(g_desktop_state, value);
+                            if (transition) resize_wps_desktop(strcmp(value, "maximized") == 0);
+                        }
                     } else {
                         handle_prop(payload, eq + 1);
                     }

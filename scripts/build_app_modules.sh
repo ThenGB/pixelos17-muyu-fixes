@@ -43,6 +43,7 @@ build_module() {
         *) echo "Unknown module: $name" >&2; return 1 ;;
     esac
 
+    rm -rf "$work/classes" "$work/dex"
     mkdir -p "$work/classes" "$work/dex" "$work/zygisk"
     local -a java_files classes
     mapfile -t java_files < <(find "$source/$java_dir" -name '*.java' | sort)

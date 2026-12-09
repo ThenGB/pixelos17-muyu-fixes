@@ -42,8 +42,6 @@ public final class MuyuWpsMwHelper {
     private static final Handler sHandler = new Handler(Looper.getMainLooper());
     private static final WeakHashMap<Activity, View.OnLayoutChangeListener> sListeners = new WeakHashMap<>();
     private static Method sSysPropSet;
-    private static Method sSysPropGet;
-    private static WpsDesktopWindow sDesktopWindow;
 
     private static int sLastSentW = 0;
     private static int sLastSentH = 0;
@@ -77,8 +75,6 @@ public final class MuyuWpsMwHelper {
             Class<?> spCls = Class.forName("android.os.SystemProperties");
             sSysPropSet = spCls.getDeclaredMethod("set", String.class, String.class);
             sSysPropSet.setAccessible(true);
-            sSysPropGet = spCls.getDeclaredMethod("get", String.class, String.class);
-            sSysPropGet.setAccessible(true);
 
             app.registerActivityLifecycleCallbacks(new LifecycleCallbacks());
             installLaunchMonitor(atCls);
@@ -248,7 +244,7 @@ public final class MuyuWpsMwHelper {
     private static void publishSize(int w, int h) {
         String size = w + "x" + h;
         try {
-            publishWindowProperty("sys.mslg.mw_size", size);
+            sSysPropSet.invoke(null, "sys.mslg.mw_size", size);
             sLastSentW = w;
             sLastSentH = h;
             sLastWriteMs = SystemClock.uptimeMillis();
@@ -256,14 +252,6 @@ public final class MuyuWpsMwHelper {
         } catch (ReflectiveOperationException | RuntimeException e) {
             Log.w(TAG, "Failed publishing multi-window size " + size, e);
         }
-    }
-
-    static void publishWindowProperty(String name, String value) throws ReflectiveOperationException {
-        sSysPropSet.invoke(null, name, value);
-    }
-
-    static String readWindowProperty(String name) throws ReflectiveOperationException {
-        return (String) sSysPropGet.invoke(null, name, "");
     }
 
     private static void attachToActivity(final Activity activity) {
@@ -340,19 +328,10 @@ public final class MuyuWpsMwHelper {
         @Override
         public void onActivityResumed(Activity activity) {
             attachToActivity(activity);
-            if (isLinuxVirtualActivity(activity)) {
-                if (sDesktopWindow != null) sDesktopWindow.stop();
-                sDesktopWindow = WpsDesktopWindow.watch(activity, sHandler);
-            }
         }
 
         @Override
-        public void onActivityPaused(Activity activity) {
-            if (sDesktopWindow != null && sDesktopWindow.activity == activity) {
-                sDesktopWindow.stop();
-                sDesktopWindow = null;
-            }
-        }
+        public void onActivityPaused(Activity activity) {}
 
         @Override
         public void onActivityStopped(Activity activity) {}

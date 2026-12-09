@@ -33,6 +33,8 @@ select_input = bind("XSelectInput", Integer, Window, c.c_long)
 connection_number = bind("XConnectionNumber", Integer)
 pending = bind("XPending", Integer)
 next_event = bind("XNextEvent", Integer, Pointer)
+move_resize = bind("XMoveResizeWindow", Integer, Window, Integer, Integer, UInt, UInt)
+flush = bind("XFlush", Integer)
 SUBSTRUCTURE_NOTIFY = 1 << 19
 PROPERTY_CHANGE = 1 << 22
 get_geometry = bind("XGetGeometry", Integer, Window, c.POINTER(Window),
@@ -79,7 +81,7 @@ def area(display, window):
 
 def main_window(display, root, keys):
     best = 0
-    state = None
+    selected = None
     # Weston reparents Xwayland client windows under one frame.
     for frame in children(display, root):
         select_input(display, frame, SUBSTRUCTURE_NOTIFY)
@@ -94,8 +96,9 @@ def main_window(display, root, keys):
             size = area(display, window)
             if size > best:
                 best = size
-                state = read_property(display, window, keys["_NET_WM_STATE"]) or []
-    return state
+                flags = read_property(display, window, keys["_NET_WM_STATE"]) or []
+                selected = (window, flags)
+    return selected
 
 
 def publish(state):
@@ -107,6 +110,29 @@ def publish(state):
             return client.recv(16).startswith(b"OK")
     except OSError:
         return False
+
+
+def subscribe():
+    client = socket.socket(socket.AF_UNIX)
+    client.settimeout(0.5)
+    try:
+        client.connect("/dev/msl/rdp/.propctl")
+        client.sendall(b"SUB_MW\n")
+        return client
+    except OSError:
+        client.close()
+        return None
+
+
+def fit_restored_window(display, window, viewport):
+    try:
+        width, height = (int(part) for part in viewport.split(b"x"))
+    except ValueError:
+        return
+    if 320 <= width <= 8192 and 240 <= height <= 8192:
+        # RAIL includes the one-pixel Xwayland border on each side.
+        move_resize(display, window, 0, 0, width - 2, height - 2)
+        flush(display)
 
 
 def main():
@@ -127,16 +153,44 @@ def main():
     fd = connection_number(display)
     event = (c.c_long * 24)()
     previous = None
+    subscription = None
+    viewport = b""
+    buffer = b""
+    fitted = None
     while True:
-        flags = main_window(display, root, keys)
+        selected = main_window(display, root, keys)
         state = "unknown"
-        if flags is not None:
+        if selected is not None:
+            window, flags = selected
             state = "maximized" if all(keys[name] in flags for name in names[-2:]) else "restored"
         if state != previous and publish(state):
             previous = state
-        # Keep a slow retry for frames that are recreated or a restarting daemon.
-        if not pending(display):
-            select.select([fd], [], [], 2)
+        if state == "restored" and viewport:
+            target = (window, viewport)
+            if fitted != target:
+                fit_restored_window(display, *target)
+                fitted = target
+        else:
+            fitted = None
+
+        if subscription is None:
+            subscription = subscribe()
+        sockets = [fd] if subscription is None else [fd, subscription]
+        ready = [] if pending(display) else select.select(sockets, [], [], 2)[0]
+        if subscription is not None and subscription in ready:
+            try:
+                data = subscription.recv(256)
+            except OSError:
+                data = b""
+            if data:
+                buffer += data
+                *updates, buffer = buffer.split(b"\n")
+                if updates:
+                    viewport = updates[-1]
+            else:
+                subscription.close()
+                subscription = None
+                buffer = b""
         while pending(display):
             next_event(display, c.byref(event))
 

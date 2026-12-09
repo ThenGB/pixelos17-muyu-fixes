@@ -32,22 +32,26 @@ sleep 2
   pm grant com.muyu.focuspen android.permission.BLUETOOTH_SCAN >/dev/null 2>&1 || true
 ) &
 
-# Enable Android InputFlinger ML Palm Rejection and tune ROM XiaomiPen palm timeout (600ms -> 1200ms)
+# Enable Android InputFlinger ML Palm Rejection and tune ROM XiaomiPen palm lockout to 220ms
+# (Keeping 220ms blocks palm noise during active strokes without locking out immediate 2-finger tap-to-undo!)
 device_config put input_native_boot palm_rejection_enabled true >/dev/null 2>&1 || true
 PALM_XML="/data/user_de/0/org.lineageos.pen/shared_prefs/palm_rejection.xml"
-if [ -d "/data/user_de/0/org.lineageos.pen" ] && [ ! -f "$PALM_XML" ]; then
-  mkdir -p /data/user_de/0/org.lineageos.pen/shared_prefs
-  cat > "$PALM_XML" <<'EOF'
+if [ -d "/data/user_de/0/org.lineageos.pen" ]; then
+  if [ ! -f "$PALM_XML" ] || grep -q 'value="1200"' "$PALM_XML" 2>/dev/null; then
+    mkdir -p /data/user_de/0/org.lineageos.pen/shared_prefs
+    cat > "$PALM_XML" <<'EOF'
 <?xml version='1.0' encoding='utf-8' standalone='yes' ?>
 <map>
     <boolean name="palm_rejection_enabled" value="true" />
-    <int name="palm_rejection_timeout_ms" value="1200" />
+    <int name="palm_rejection_timeout_ms" value="220" />
 </map>
 EOF
-  PEN_UID="$(stat -c %u:%g /data/user_de/0/org.lineageos.pen 2>/dev/null || echo '10162:10162')"
-  chown -R "$PEN_UID" /data/user_de/0/org.lineageos.pen/shared_prefs 2>/dev/null || true
-  chmod 660 "$PALM_XML" 2>/dev/null || true
-  restorecon -R /data/user_de/0/org.lineageos.pen/shared_prefs 2>/dev/null || true
+    PEN_UID="$(stat -c %u:%g /data/user_de/0/org.lineageos.pen 2>/dev/null || echo '10162:10162')"
+    chown -R "$PEN_UID" /data/user_de/0/org.lineageos.pen/shared_prefs 2>/dev/null || true
+    chmod 660 "$PALM_XML" 2>/dev/null || true
+    restorecon -R /data/user_de/0/org.lineageos.pen/shared_prefs 2>/dev/null || true
+    am force-stop org.lineageos.pen >/dev/null 2>&1 || true
+  fi
 fi
 
 # Stop stock dumb mouse-pointer daemon so our HyperOS Laser/Spotlight/Highlighter/Button daemon owns Focus Pen events

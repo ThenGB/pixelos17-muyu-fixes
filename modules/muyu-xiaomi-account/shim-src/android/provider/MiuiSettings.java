@@ -36,4 +36,34 @@ public class MiuiSettings {
             }
         }
     }
+
+    public static class Secure {
+        public static boolean hasCommonPassword(Context context) {
+            return false;
+        }
+
+        public static boolean isSecureSpace(ContentResolver resolver) {
+            return false;
+        }
+    }
+
+    public static class Telephony {
+        public static boolean getEnabledVoiceService(ContentResolver resolver) {
+            return false;
+        }
+    }
+
+    public static class VirtualSim {
+        public static boolean isVirtualSimEnabled(Context context) {
+            return false;
+        }
+
+        public static int getVirtualSimSlotId(Context context) {
+            return -1;
+        }
+
+        public static int getVirtualSimType(Context context) {
+            return 0;
+        }
+    }
 }

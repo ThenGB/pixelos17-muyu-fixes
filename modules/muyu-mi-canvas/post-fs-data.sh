@@ -17,7 +17,7 @@ if [ ! -f /system_ext/etc/permissions/micloud-sdk.xml ]; then
     fi
 fi
 
-if [ ! -f /system_ext/framework/micloud-sdk.jar ]; then
+if [ -d "$MODDIR/system/system_ext/framework" ]; then
     if mount -t overlay overlay -o "lowerdir=$MODDIR/system/system_ext/framework:/system_ext/framework" /system_ext/framework 2>>"$LOG"; then
         echo "$(date '+%F %T') post-fs-data: overlay mounted /system_ext/framework" >> "$LOG"
     else

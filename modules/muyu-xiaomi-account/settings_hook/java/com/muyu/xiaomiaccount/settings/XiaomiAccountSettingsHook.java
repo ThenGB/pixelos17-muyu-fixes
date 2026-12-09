@@ -11,6 +11,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
@@ -33,16 +34,17 @@ import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Pure-Zygisk Android Settings Integration for Xiaomi Account (HyperOS-style).
- * Injects a dedicated "Xiaomi Account" tab at the top of Settings (TopLevelSettings)
- * and inside Passwords & accounts (AccountDashboardFragment), showing live login status
- * from Android AccountManager ("com.xiaomi") and launching the official Xiaomi Account
- * login / account management UI.
+ * Pure-Zygisk Android 17 Material 3 Expressive Settings Integration for Xiaomi Account.
+ * Injects a pixel-aligned HomepagePreference card at the top of Settings (TopLevelSettings)
+ * inside an untitled Expressive PreferenceCategory matching the exact 40dp icon badge,
+ * rounded container geometry, and padding of PixelOS 17 Settings, plus an entry inside
+ * Passwords & accounts / Accounts and backup.
  */
 public final class XiaomiAccountSettingsHook {
     private static final String TAG = "MuyuXiaomiAccountUI";
     private static final String PKG_ACCOUNT = "com.xiaomi.account";
     private static final String ACCOUNT_TYPE = "com.xiaomi";
+    private static final String KEY_TOP_CAT = "muyu_xiaomi_account_top_cat";
     private static final String KEY_TOP = "muyu_xiaomi_account_top";
     private static final String KEY_CAT = "muyu_xiaomi_account_category";
     private static final String KEY_ACC = "muyu_xiaomi_account_entry";
@@ -51,7 +53,8 @@ public final class XiaomiAccountSettingsHook {
     private static final Handler sMain = new Handler(Looper.getMainLooper());
     private static final Set<Activity> sResumed =
             Collections.newSetFromMap(new WeakHashMap<Activity, Boolean>());
-    private static volatile Drawable sCachedIcon = null;
+    private static volatile Drawable sCachedTopIcon = null;
+    private static volatile Drawable sCachedSmallIcon = null;
 
     private static final Runnable sPoll = new Runnable() {
         @Override
@@ -74,7 +77,10 @@ public final class XiaomiAccountSettingsHook {
                 try {
                     app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
                         @Override public void onActivityCreated(Activity a, Bundle b) {}
-                        @Override public void onActivityStarted(Activity a) {}
+                        @Override public void onActivityStarted(Activity a) {
+                            sResumed.add(a);
+                            refreshVisibleFragments();
+                        }
                         @Override
                         public void onActivityResumed(Activity a) {
                             sResumed.add(a);
@@ -93,7 +99,7 @@ public final class XiaomiAccountSettingsHook {
                     });
                     collectExistingResumed();
                     if (!sResumed.isEmpty()) sMain.postDelayed(sPoll, 350L);
-                    Log.i(TAG, "XiaomiAccountSettingsHook installed in " + app.getPackageName());
+                    Log.i(TAG, "XiaomiAccountSettingsHook v1.1.0 installed in " + app.getPackageName());
                 } catch (Throwable t) {
                     Log.e(TAG, "Install failed", t);
                 }
@@ -167,37 +173,51 @@ public final class XiaomiAccountSettingsHook {
             Account acc = getXiaomiAccount(act);
             String[] ts = buildTitleAndSummary(act, acc);
 
-            // Compute minimum existing order so Xiaomi Account sits right at the very top (HyperOS-style)
-            int minOrder = -1000;
-            try {
-                Integer cntObj = (Integer) callNoArg(screen, "getPreferenceCount");
-                int cnt = cntObj != null ? cntObj : 0;
-                for (int i = 0; i < cnt; i++) {
-                    Object child = callOneArg(screen, "getPreference", int.class, i);
-                    if (child == null) continue;
-                    String ck = (String) callNoArg(child, "getKey");
-                    if (KEY_TOP.equals(ck)) continue;
-                    Integer ord = (Integer) callNoArg(child, "getOrder");
-                    if (ord != null && ord < minOrder) minOrder = ord;
+            // Remove any legacy bare root-level entry if present
+            Object legacy = callOneArg(screen, "findPreference", CharSequence.class, KEY_TOP);
+            if (legacy != null) {
+                Object parent = callNoArg(legacy, "getParent");
+                if (parent == screen) {
+                    Method rem = findMethodByArity(screen.getClass(), "removePreference", 1);
+                    if (rem != null) rem.invoke(screen, legacy);
                 }
-            } catch (Throwable ignored) {}
-            int targetOrder = minOrder - 50;
+            }
 
-            Object entry = callOneArg(screen, "findPreference", CharSequence.class, KEY_TOP);
+            // Place Xiaomi Account in its own Expressive untitled PreferenceCategory right above
+            // top_level_account_category (order=-140) so SettingsPreferenceGroupAdapter renders
+            // a standalone rounded Material 3 Expressive pill card matching Google Account below it!
+            Object topCat = callOneArg(screen, "findPreference", CharSequence.class, KEY_TOP_CAT);
+            if (topCat == null) {
+                Class<?> catCls = cl.loadClass("androidx.preference.PreferenceCategory");
+                topCat = newPref(catCls, prefCtx);
+                callOneArg(topCat, "setKey", String.class, KEY_TOP_CAT);
+                callOneArg(topCat, "setOrder", int.class, -145);
+                callOneArg(topCat, "setIconSpaceReserved", boolean.class, false);
+                int catLayout = resolveExpressiveUntitledCatLayout(prefCtx, screen);
+                if (catLayout != 0) {
+                    callOneArg(topCat, "setLayoutResource", int.class, catLayout);
+                }
+                Method add = findMethodByArity(screen.getClass(), "addPreference", 1);
+                if (add != null) add.invoke(screen, topCat);
+            }
+
+            Object entry = callOneArg(topCat, "findPreference", CharSequence.class, KEY_TOP);
             if (entry == null) {
-                Class<?> prefCls = cl.loadClass("androidx.preference.Preference");
+                Class<?> prefCls = loadHomepagePrefClass(cl);
                 entry = newPref(prefCls, prefCtx);
                 callOneArg(entry, "setKey", String.class, KEY_TOP);
-                callOneArg(entry, "setOrder", int.class, targetOrder);
+                callOneArg(entry, "setOrder", int.class, -10);
+                int itemLayout = resolveHomepagePrefLayout(prefCtx, screen);
+                if (itemLayout != 0) {
+                    callOneArg(entry, "setLayoutResource", int.class, itemLayout);
+                }
                 callOneArg(entry, "setIconSpaceReserved", boolean.class, true);
-                Drawable icon = getXiaomiIcon(prefCtx);
+                Drawable icon = getXiaomiTopIcon(prefCtx);
                 if (icon != null) callOneArg(entry, "setIcon", Drawable.class, icon);
                 attachClick(cl, act, entry);
-                Method add = findMethodByArity(screen.getClass(), "addPreference", 1);
-                if (add != null) add.invoke(screen, entry);
-                Log.i(TAG, "Injected Xiaomi Account tab into TopLevelSettings at order=" + targetOrder);
-            } else {
-                callOneArg(entry, "setOrder", int.class, targetOrder);
+                Method add = findMethodByArity(topCat.getClass(), "addPreference", 1);
+                if (add != null) add.invoke(topCat, entry);
+                Log.i(TAG, "Injected Expressive Xiaomi Account card into TopLevelSettings");
             }
             callOneArg(entry, "setTitle", CharSequence.class, ts[0]);
             callOneArg(entry, "setSummary", CharSequence.class, ts[1]);
@@ -236,7 +256,7 @@ public final class XiaomiAccountSettingsHook {
                 callOneArg(entry, "setKey", String.class, KEY_ACC);
                 callOneArg(entry, "setOrder", int.class, 1);
                 callOneArg(entry, "setIconSpaceReserved", boolean.class, true);
-                Drawable icon = getXiaomiIcon(prefCtx);
+                Drawable icon = getXiaomiSmallIcon(prefCtx);
                 if (icon != null) callOneArg(entry, "setIcon", Drawable.class, icon);
                 attachClick(cl, act, entry);
                 Method add = findMethodByArity(cat.getClass(), "addPreference", 1);
@@ -247,6 +267,49 @@ public final class XiaomiAccountSettingsHook {
             callOneArg(entry, "setSummary", CharSequence.class, ts[1]);
         } catch (Throwable t) {
             Log.w(TAG, "injectAccountsPage error", t);
+        }
+    }
+
+    private static Class<?> loadHomepagePrefClass(ClassLoader cl) throws Exception {
+        try {
+            return cl.loadClass("com.android.settings.widget.HomepagePreference");
+        } catch (Throwable ignored) {
+            return cl.loadClass("androidx.preference.Preference");
+        }
+    }
+
+    private static int resolveExpressiveUntitledCatLayout(Context ctx, Object screen) {
+        try {
+            Object connCat = callOneArg(screen, "findPreference", CharSequence.class, "top_level_connectivity_category");
+            if (connCat != null) {
+                Integer lr = (Integer) callNoArg(connCat, "getLayoutResource");
+                if (lr != null && lr != 0) return lr;
+            }
+            int id = ctx.getResources().getIdentifier(
+                    "settingslib_expressive_untitled_preference_category", "layout", "com.android.settings");
+            if (id != 0) return id;
+            return ctx.getResources().getIdentifier(
+                    "settingslib_untitled_preference_category", "layout", "com.android.settings");
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static int resolveHomepagePrefLayout(Context ctx, Object screen) {
+        try {
+            Object ref = callOneArg(screen, "findPreference", CharSequence.class, "top_level_connected_devices");
+            if (ref == null) ref = callOneArg(screen, "findPreference", CharSequence.class, "top_level_network");
+            if (ref != null) {
+                Integer lr = (Integer) callNoArg(ref, "getLayoutResource");
+                if (lr != null && lr != 0) return lr;
+            }
+            int id = ctx.getResources().getIdentifier(
+                    "homepage_preference_expressive", "layout", "com.android.settings");
+            if (id != 0) return id;
+            return ctx.getResources().getIdentifier(
+                    "homepage_preference", "layout", "com.android.settings");
+        } catch (Throwable ignored) {
+            return 0;
         }
     }
 
@@ -294,26 +357,58 @@ public final class XiaomiAccountSettingsHook {
         }
     }
 
-    private static Drawable getXiaomiIcon(Context ctx) {
-        if (sCachedIcon != null) return sCachedIcon;
+    private static Drawable getXiaomiTopIcon(Context ctx) {
+        if (sCachedTopIcon != null) return sCachedTopIcon;
+        int sz = resolveTileIconPx(ctx, 40);
+        sCachedTopIcon = renderXiaomiIcon(ctx, sz);
+        return sCachedTopIcon;
+    }
+
+    private static Drawable getXiaomiSmallIcon(Context ctx) {
+        if (sCachedSmallIcon != null) return sCachedSmallIcon;
+        int sz = Math.round(28f * ctx.getResources().getDisplayMetrics().density);
+        sCachedSmallIcon = renderXiaomiIcon(ctx, Math.max(48, sz));
+        return sCachedSmallIcon;
+    }
+
+    private static int resolveTileIconPx(Context ctx, int fallbackDp) {
         try {
-            int sz = Math.max(72, Math.round(32f * ctx.getResources().getDisplayMetrics().density));
+            int dimId = ctx.getResources().getIdentifier("dashboard_tile_image_size", "dimen", "com.android.settings");
+            if (dimId != 0) {
+                int px = ctx.getResources().getDimensionPixelSize(dimId);
+                if (px > 0) return px;
+            }
+        } catch (Throwable ignored) {}
+        return Math.max(80, Math.round(fallbackDp * ctx.getResources().getDisplayMetrics().density));
+    }
+
+    private static Drawable renderXiaomiIcon(Context ctx, int sz) {
+        try {
             Bitmap bmp = Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888);
             Canvas c = new Canvas(bmp);
             Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
 
-            // Xiaomi Brand Orange circle
+            // Clip everything cleanly to the 40dp Expressive circular badge
+            Path clip = new Path();
+            clip.addCircle(sz * 0.5f, sz * 0.5f, sz * 0.495f, Path.Direction.CW);
+            c.save();
+            c.clipPath(clip);
+
+            // Xiaomi Brand Orange circular badge
             p.setColor(Color.parseColor("#FF6900"));
-            c.drawCircle(sz * 0.5f, sz * 0.5f, sz * 0.48f, p);
+            c.drawCircle(sz * 0.5f, sz * 0.5f, sz * 0.495f, p);
 
-            // Clean white user silhouette (head + shoulders)
+            // Clean centered white person silhouette (head + rounded shoulders)
             p.setColor(Color.WHITE);
-            c.drawCircle(sz * 0.5f, sz * 0.36f, sz * 0.16f, p);
-            RectF body = new RectF(sz * 0.23f, sz * 0.56f, sz * 0.77f, sz * 0.92f);
-            c.drawArc(body, 180f, 180f, true, p);
+            c.drawCircle(sz * 0.5f, sz * 0.37f, sz * 0.155f, p);
+            RectF body = new RectF(sz * 0.22f, sz * 0.57f, sz * 0.78f, sz * 0.96f);
+            c.drawOval(body, p);
 
-            sCachedIcon = new BitmapDrawable(ctx.getResources(), bmp);
-            return sCachedIcon;
+            c.restore();
+
+            BitmapDrawable bd = new BitmapDrawable(ctx.getResources(), bmp);
+            bd.setBounds(0, 0, sz, sz);
+            return bd;
         } catch (Throwable t) {
             return null;
         }

@@ -6,8 +6,8 @@ echo "$(date '+%F %T') post-fs-data: begin" > "$LOG"
 
 chcon -R u:object_r:system_file:s0 "$MODDIR/system" 2>/dev/null
 
-# 1. Ensure micloud-sdk.jar is available (standalone or alongside muyu_mi_canvas)
-if [ ! -f /system_ext/framework/micloud-sdk.jar ] && [ -d "$MODDIR/system/system_ext/framework" ]; then
+# 1. Always overlay our latest micloud-sdk.jar (includes MiuiIntent + MiuiSettings AOSP compat shims)
+if [ -d "$MODDIR/system/system_ext/framework" ]; then
     if mount -t overlay overlay -o "lowerdir=$MODDIR/system/system_ext/framework:/system_ext/framework" /system_ext/framework 2>>"$LOG"; then
         echo "$(date '+%F %T') post-fs-data: overlay mounted /system_ext/framework" >> "$LOG"
     else

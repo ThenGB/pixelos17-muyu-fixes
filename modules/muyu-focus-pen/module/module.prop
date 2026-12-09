@@ -1,6 +1,6 @@
 id=muyu_focus_pen
 name=Muyu Xiaomi Focus Pen Suite (HyperOS Laser, Smart Charging & Settings)
-version=v1.2.0
-versionCode=1200
+version=v1.2.1
+versionCode=1210
 author=ThenGB
-description=Complete HyperOS-style Xiaomi Focus Pen experience for Xiaomi Pad 7 Pro (muyu) PixelOS 17: Native InputFlinger ML Palm Rejection + tuned stylus palm timeout, Adaptive 144Hz zero-latency VRR handoff, hardware Smart Charging thresholds, Laser/Spotlight/Highlighter overlay, HyperOS default customizable buttons + interactive Partial Screenshot, BLE GATT Firmware & Xiaomi OTA check, Material You OSD, QS Tile & native Settings integration via pure Zygisk.
+description=Complete HyperOS-style Xiaomi Focus Pen experience for Xiaomi Pad 7 Pro (muyu) PixelOS 17: Native embedded Android Settings sub-screen (zero external app switch), Material 3 Expressive TopLevel alignment, InputFlinger ML Palm Rejection, Adaptive 144Hz VRR, Smart Charging, Laser/Spotlight/Highlighter, HyperOS Buttons + Partial Screenshot, BLE GATT Firmware/OTA, OSD & QS Tile via pure Zygisk.

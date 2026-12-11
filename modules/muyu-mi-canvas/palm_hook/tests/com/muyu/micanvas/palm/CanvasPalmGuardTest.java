@@ -16,6 +16,7 @@ public final class CanvasPalmGuardTest {
     private final CanvasPalmGuard.PalmWindowCallback guard;
     private int undos;
     private float displacement;
+    private float spacing = 85;
     private final long now = SystemClock.uptimeMillis();
 
     private CanvasPalmGuardTest() {
@@ -32,7 +33,7 @@ public final class CanvasPalmGuardTest {
         guard = new CanvasPalmGuard.PalmWindowCallback(target, () -> null, () -> {
             undos++;
             return true;
-        });
+        }, 18f);
     }
 
     private void send(long down, long offset, int action, int flags, float major, int... tools) {
@@ -43,7 +44,7 @@ public final class CanvasPalmGuardTest {
             props[i].id = i;
             props[i].toolType = tools[i];
             coords[i] = new MotionEvent.PointerCoords();
-            coords[i].x = (i + 1) * 85;
+            coords[i].x = 85 + i * spacing;
             coords[i].y = 500 + displacement;
             coords[i].touchMajor = major;
             coords[i].touchMinor = major / 2;
@@ -128,10 +129,81 @@ public final class CanvasPalmGuardTest {
         if (undos != 1) throw new AssertionError("Two-finger navigation must not call undo");
     }
 
+    private void quickPan() {
+        int finger = MotionEvent.TOOL_TYPE_FINGER;
+        send(0, 0, MotionEvent.ACTION_DOWN, 0, 70, finger);
+        displacement = 90;
+        send(0, 32, MotionEvent.ACTION_MOVE, 0, 70, finger);
+        send(0, 48, MotionEvent.ACTION_UP, 0, 70, finger);
+        expect("0:1:1", "2:1:1", "1:1:1");
+    }
+
+    private void panAfterPen() {
+        int pen = MotionEvent.TOOL_TYPE_STYLUS;
+        int finger = MotionEvent.TOOL_TYPE_FINGER;
+        send(0, 0, MotionEvent.ACTION_HOVER_ENTER, 0, 0, pen);
+        send(10, 10, MotionEvent.ACTION_DOWN, 0, 0, pen);
+        send(10, 40, MotionEvent.ACTION_UP, 0, 0, pen);
+        expect("0:1:2", "1:1:2");
+
+        // Some drivers consume the hover sequence when it becomes a stroke.
+        send(275, 275, MotionEvent.ACTION_DOWN, 0, 70, finger);
+        displacement = 90;
+        send(275, 325, MotionEvent.ACTION_MOVE, 0, 70, finger);
+        send(275, 365, MotionEvent.ACTION_UP, 0, 70, finger);
+        expect("0:1:1", "2:1:1", "1:1:1");
+    }
+
+    private void closeFingerTap() {
+        int finger = MotionEvent.TOOL_TYPE_FINGER;
+        spacing = 31;
+        int second = 1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT;
+        send(0, 0, MotionEvent.ACTION_DOWN, 0, 65, finger);
+        send(0, 45, MotionEvent.ACTION_POINTER_DOWN | second, 0, 65, finger, finger);
+        send(0, 80, MotionEvent.ACTION_POINTER_UP | second, 0, 65, finger, finger);
+        send(0, 95, MotionEvent.ACTION_UP, 0, 65, finger);
+        expect();
+        if (undos != 1) throw new AssertionError("Two valid nearby fingertips must call undo");
+    }
+
+    private void restingPalmKeepsPenPriority() {
+        int pen = MotionEvent.TOOL_TYPE_STYLUS;
+        int finger = MotionEvent.TOOL_TYPE_FINGER;
+        send(0, 0, MotionEvent.ACTION_DOWN, 0, 0, pen);
+        send(0, 40, MotionEvent.ACTION_UP, 0, 0, pen);
+        expect("0:1:2", "1:1:2");
+
+        send(60, 60, MotionEvent.ACTION_DOWN, 0, 80, finger);
+        displacement = 90;
+        send(60, 280, MotionEvent.ACTION_MOVE, 0, 80, finger);
+        send(60, 320, MotionEvent.ACTION_UP, 0, 80, finger);
+        expect();
+    }
+
+    private void hoveringPenBlocksFalseChordDrag() {
+        int pen = MotionEvent.TOOL_TYPE_STYLUS;
+        int finger = MotionEvent.TOOL_TYPE_FINGER;
+        int second = 1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT;
+        send(0, 0, MotionEvent.ACTION_HOVER_ENTER, 0, 0, pen);
+        send(10, 10, MotionEvent.ACTION_DOWN, 0, 65, finger);
+        send(10, 40, MotionEvent.ACTION_POINTER_DOWN | second, 0, 65, finger, finger);
+        displacement = 95;
+        send(10, 60, MotionEvent.ACTION_MOVE, 0, 65, finger, finger);
+        send(10, 80, MotionEvent.ACTION_POINTER_UP | second, 0, 65, finger, finger);
+        send(10, 95, MotionEvent.ACTION_UP, 0, 65, finger);
+        expect();
+        if (undos != 0) throw new AssertionError("A moving chord must not call undo");
+    }
+
     public static void main(String[] args) {
         Looper.prepareMainLooper();
         try {
             new CanvasPalmGuardTest().run();
+            new CanvasPalmGuardTest().quickPan();
+            new CanvasPalmGuardTest().panAfterPen();
+            new CanvasPalmGuardTest().closeFingerTap();
+            new CanvasPalmGuardTest().restingPalmKeepsPenPriority();
+            new CanvasPalmGuardTest().hoveringPenBlocksFalseChordDrag();
         } catch (AssertionError failure) {
             failure.printStackTrace(System.err);
             System.exit(1);

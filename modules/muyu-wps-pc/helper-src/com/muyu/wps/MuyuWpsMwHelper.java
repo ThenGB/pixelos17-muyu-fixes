@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.app.Application;
 import android.app.ActivityOptions;
 import android.app.Instrumentation;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
@@ -34,9 +33,7 @@ import java.util.WeakHashMap;
 public final class MuyuWpsMwHelper {
     private static final String TAG = "MuyuWpsMwHelper";
     private static final long RESIZE_INTERVAL_MS = 55L;
-    private static final String WELCOME = "com.xiaomi.wpslauncher.Welcome";
-    private static final String LINUX = "com.xiaomi.mslglibrary.presentation.LinuxVirtualActivity";
-    private static final int WINDOWING_MODE_FREEFORM = 5;
+    private static final int WINDOWING_MODE_FREEFORM = WpsDesktopLaunch.FREEFORM;
 
     private static volatile boolean sInstalled = false;
     private static final Handler sHandler = new Handler(Looper.getMainLooper());
@@ -95,25 +92,25 @@ public final class MuyuWpsMwHelper {
             instrumentation.addMonitor(new Instrumentation.ActivityMonitor() {
                 public Instrumentation.ActivityResult onStartActivity(
                         Context context, Intent intent, Bundle options) {
-                    ComponentName component = intent.getComponent();
-                    if (!(context instanceof Activity) || component == null
-                            || !LINUX.equals(component.getClassName())
-                            || !context.getPackageName().equals(component.getPackageName())) return null;
-                    String source = context.getClass().getName();
-                    if (!WELCOME.equals(source) && !LINUX.equals(source)) return null;
-
-                    Activity welcome = (Activity) context;
-                    // Welcome creates a separate document task and removes its own task.
-                    // Carry the freeform placement across that handoff.
-                    ActivityOptions handoff = ActivityOptions.makeCustomAnimation(welcome, 0, 0);
-                    Rect bounds = getDesktopBounds(welcome);
-                    if (bounds != null) {
-                        handoff.setLaunchBounds(bounds);
-                        options.putInt("android.activity.windowingMode", WINDOWING_MODE_FREEFORM);
-                        Log.i(TAG, "Preserved desktop placement for WPS launch");
+                    if (!(context instanceof Activity) || options == null || intent.getComponent() == null
+                            || !WpsDesktopLaunch.PACKAGE.equals(intent.getComponent().getPackageName())) {
+                        return null;
                     }
-                    options.putAll(handoff.toBundle());
-                    Log.i(TAG, "Prepared Android launch handoff to the WPS workspace");
+                    Activity source = (Activity) context;
+                    String sourceClass = source.getClass().getName();
+                    String targetClass = intent.getComponent().getClassName();
+                    if (!WpsDesktopLaunch.WORKSPACE.equals(targetClass)
+                            && !WpsDesktopLaunch.DIALOG.equals(targetClass)) return null;
+
+                    Rect bounds = getDesktopBounds(source);
+                    if (WpsDesktopLaunch.prepare(sourceClass, intent, bounds, options)) {
+                        options.putAll(ActivityOptions.makeCustomAnimation(source, 0, 0).toBundle());
+                        Log.i(TAG, "Prepared PC Frame desktop launch for " + targetClass);
+                    } else if (bounds == null && WpsDesktopLaunch.WELCOME.equals(sourceClass)
+                            && WpsDesktopLaunch.WORKSPACE.equals(targetClass)) {
+                        // Welcome exits after starting the workspace, so avoid a second launcher animation.
+                        options.putAll(ActivityOptions.makeCustomAnimation(source, 0, 0).toBundle());
+                    }
                     return null;
                 }
             });
@@ -151,11 +148,11 @@ public final class MuyuWpsMwHelper {
     }
 
     private static boolean isLinuxVirtualActivity(Activity activity) {
-        return LINUX.equals(activity.getClass().getName());
+        return WpsDesktopLaunch.WORKSPACE.equals(activity.getClass().getName());
     }
 
     private static boolean isWpsDialogActivity(Activity a) {
-        return a != null && a.getClass().getName().endsWith(".WPSDialogActivity");
+        return a != null && WpsDesktopLaunch.DIALOG.equals(a.getClass().getName());
     }
 
     private static View findTargetView(Activity activity) {

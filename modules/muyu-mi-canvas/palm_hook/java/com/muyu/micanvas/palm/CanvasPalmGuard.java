@@ -14,6 +14,7 @@ import android.view.MotionEvent;
 import android.view.SearchEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewConfiguration;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
@@ -31,12 +32,9 @@ public final class CanvasPalmGuard {
     private static final int FLAG_CANCELED = 0x20; // MotionEvent.FLAG_CANCELED
     private static final float PALM_MAJOR = 235f;
     private static final float PALM_MINOR = 185f;
-    private static final float MIN_PAIR_DISTANCE = 40f;
-    private static final long PAN_DELAY_MS = 55;
     private static final long CHORD_WINDOW_MS = 220;
     private static final long TAP_DURATION_MS = 300;
-    private static final float TAP_SLOP = 38f;
-    private static final long POST_STROKE_MS = 420;
+    private static final long PEN_SETTLE_MS = 160;
 
     private static final AtomicBoolean sInstalled = new AtomicBoolean(false);
     private static final Handler sMain = new Handler(Looper.getMainLooper());
@@ -60,7 +58,7 @@ public final class CanvasPalmGuard {
                         @Override public void onActivityDestroyed(Activity a) {}
                     });
                     attachExistingActivities();
-                    Log.i(TAG, "CanvasPalmGuard v3.1 installed in " + app.getPackageName());
+                    Log.i(TAG, "CanvasPalmGuard v3.2 installed in " + app.getPackageName());
                 } catch (Throwable t) {
                     Log.e(TAG, "CanvasPalmGuard install failed", t);
                 }
@@ -100,17 +98,17 @@ public final class CanvasPalmGuard {
         Window.Callback cur = win.getCallback();
         if (cur == null || cur instanceof PalmWindowCallback) return;
         int undoId = act.getResources().getIdentifier("note_undo_container", "id", act.getPackageName());
+        float touchSlop = ViewConfiguration.get(act).getScaledTouchSlop();
         win.setCallback(new PalmWindowCallback(cur, win::getDecorView,
-                () -> undoId != 0 && invokeUndo(win.findViewById(undoId))));
-        Log.i(TAG, "Attached CanvasPalmGuard v3.1 to " + cn);
+                () -> undoId != 0 && invokeUndo(win.findViewById(undoId)), touchSlop));
+        Log.i(TAG, "Attached CanvasPalmGuard v3.2 to " + cn);
     }
 
     private static boolean invokeUndo(View view) {
-        if (view == null || view.getVisibility() != View.VISIBLE) return false;
-        if (view.isClickable()) {
-            if (view.isEnabled()) view.performClick();
-            return true;
+        if (view == null || view.getVisibility() != View.VISIBLE || !view.isEnabled()) {
+            return false;
         }
+        if (view.isClickable() && view.performClick()) return true;
         if (view instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) view;
             for (int i = 0; i < group.getChildCount(); i++) {
@@ -120,15 +118,26 @@ public final class CanvasPalmGuard {
         return false;
     }
 
-    private static boolean moved(MotionEvent start, MotionEvent current) {
+    private static boolean moved(MotionEvent start, MotionEvent current, float slop) {
+        float limit = slop * slop;
         for (int i = 0; i < current.getPointerCount(); i++) {
             int old = start.findPointerIndex(current.getPointerId(i));
             if (old < 0) continue;
-            float dx = current.getX(i) - start.getX(old);
-            float dy = current.getY(i) - start.getY(old);
-            if (dx * dx + dy * dy > TAP_SLOP * TAP_SLOP) return true;
+            float x = start.getX(old);
+            float y = start.getY(old);
+            for (int h = 0; h < current.getHistorySize(); h++) {
+                if (distanceSquared(x, y, current.getHistoricalX(i, h),
+                        current.getHistoricalY(i, h)) > limit) return true;
+            }
+            if (distanceSquared(x, y, current.getX(i), current.getY(i)) > limit) return true;
         }
         return false;
+    }
+
+    private static float distanceSquared(float x1, float y1, float x2, float y2) {
+        float dx = x1 - x2;
+        float dy = y1 - y2;
+        return dx * dx + dy * dy;
     }
 
     private static boolean isPen(MotionEvent event, int index) {
@@ -152,11 +161,6 @@ public final class CanvasPalmGuard {
         if (count < 2 || count > 3) return false;
         for (int i = 0; i < count; i++) {
             if (event.getToolType(i) != MotionEvent.TOOL_TYPE_FINGER) return false;
-            for (int j = 0; j < i; j++) {
-                float dx = event.getX(i) - event.getX(j);
-                float dy = event.getY(i) - event.getY(j);
-                if (dx * dx + dy * dy < MIN_PAIR_DISTANCE * MIN_PAIR_DISTANCE) return false;
-            }
         }
         return true;
     }
@@ -184,11 +188,29 @@ public final class CanvasPalmGuard {
         MotionEvent.PointerProperties properties = new MotionEvent.PointerProperties();
         MotionEvent.PointerCoords coords = new MotionEvent.PointerCoords();
         event.getPointerProperties(index, properties);
-        event.getPointerCoords(index, coords);
-        return MotionEvent.obtain(downTime, event.getEventTime(), action, 1,
-                new MotionEvent.PointerProperties[]{properties}, new MotionEvent.PointerCoords[]{coords},
+        int history = action == MotionEvent.ACTION_MOVE ? event.getHistorySize() : 0;
+        readPenCoords(event, index, 0, history, coords);
+        MotionEvent.PointerCoords[] sample = {coords};
+        long firstTime = history == 0 ? event.getEventTime() : event.getHistoricalEventTime(0);
+        MotionEvent pen = MotionEvent.obtain(downTime, firstTime, action, 1,
+                new MotionEvent.PointerProperties[]{properties}, sample,
                 event.getMetaState(), event.getButtonState(), event.getXPrecision(), event.getYPrecision(),
                 event.getDeviceId(), event.getEdgeFlags(), event.getSource(), event.getFlags());
+        for (int h = 1; h <= history; h++) {
+            readPenCoords(event, index, h, history, coords);
+            long time = h == history ? event.getEventTime() : event.getHistoricalEventTime(h);
+            pen.addBatch(time, sample, event.getMetaState());
+        }
+        return pen;
+    }
+
+    private static void readPenCoords(MotionEvent event, int index, int sample, int history,
+            MotionEvent.PointerCoords coords) {
+        if (sample < history) {
+            event.getHistoricalPointerCoords(index, sample, coords);
+        } else {
+            event.getPointerCoords(index, coords);
+        }
     }
 
     static final class PalmWindowCallback implements Window.Callback {
@@ -197,12 +219,15 @@ public final class CanvasPalmGuard {
         private final Window.Callback base;
         private final Supplier<View> decor;
         private final BooleanSupplier undo;
+        private final float panSlop;
+        private final float tapSlop;
         private Touch touch = Touch.IDLE;
         private MotionEvent firstFinger;
         private MotionEvent twoFingerDown;
         private MotionEvent twoFingerLift;
         private MotionEvent lastForwarded;
         private boolean firstFingerMoved;
+        private boolean penPriorityAtDown;
         private boolean penDown;
         private boolean penHovering;
         private int penDevice;
@@ -210,13 +235,16 @@ public final class CanvasPalmGuard {
         private long penDownTime;
         private long protectUntil;
 
-        PalmWindowCallback(Window.Callback base, Supplier<View> decor, BooleanSupplier undo) {
+        PalmWindowCallback(Window.Callback base, Supplier<View> decor, BooleanSupplier undo,
+                float touchSlop) {
             this.base = base;
             this.decor = decor;
             this.undo = undo;
+            panSlop = touchSlop;
+            tapSlop = touchSlop * 2f;
         }
 
-        private boolean blocksSingle(long time) {
+        private boolean penHasPriority(long time) {
             return penDown || penHovering || time < protectUntil;
         }
 
@@ -231,6 +259,7 @@ public final class CanvasPalmGuard {
                 lastForwarded = null;
             }
             firstFingerMoved = false;
+            penPriorityAtDown = false;
             touch = next;
         }
 
@@ -280,14 +309,14 @@ public final class CanvasPalmGuard {
         private boolean routeTwoFingerTap(MotionEvent event) {
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_POINTER_UP:
-                    if (!moved(twoFingerDown, event)
+                    if (!moved(twoFingerDown, event, tapSlop)
                             && event.getEventTime() - firstFinger.getEventTime() <= TAP_DURATION_MS) {
                         twoFingerLift = MotionEvent.obtainNoHistory(event);
                         return true;
                     }
                     break;
                 case MotionEvent.ACTION_UP:
-                    if (twoFingerLift != null && !moved(twoFingerDown, event)
+                    if (twoFingerLift != null && !moved(twoFingerDown, event, tapSlop)
                             && event.getEventTime() - firstFinger.getEventTime() <= TAP_DURATION_MS
                             && undo.getAsBoolean()) {
                         resetTouch(Touch.IDLE);
@@ -295,13 +324,17 @@ public final class CanvasPalmGuard {
                     }
                     break;
                 case MotionEvent.ACTION_MOVE:
-                    if (!moved(twoFingerDown, event)
+                    if (!moved(twoFingerDown, event, tapSlop)
                             && event.getEventTime() - firstFinger.getEventTime() <= TAP_DURATION_MS) {
                         return true;
                     }
                     break;
                 default:
                     break;
+            }
+            if (penPriorityAtDown || penHasPriority(event.getEventTime())) {
+                resetTouch(event.getActionMasked() == MotionEvent.ACTION_UP ? Touch.IDLE : Touch.DROP);
+                return true;
             }
             resumeNativeChord();
             return false;
@@ -316,7 +349,7 @@ public final class CanvasPalmGuard {
                     if (touch == Touch.SINGLE) cancelTouch();
                 } else if (action == MotionEvent.ACTION_HOVER_EXIT) {
                     penHovering = false;
-                    protectUntil = event.getEventTime() + POST_STROKE_MS;
+                    protectUntil = event.getEventTime() + PEN_SETTLE_MS;
                 }
             }
             return base.dispatchGenericMotionEvent(event);
@@ -329,6 +362,7 @@ public final class CanvasPalmGuard {
             if (index < 0 || !isPen(event, index)) return false;
             if (!penDown && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN)) {
                 cancelTouch();
+                penHovering = false;
                 penDown = true;
                 penDevice = event.getDeviceId();
                 penPointer = event.getPointerId(index);
@@ -351,7 +385,7 @@ public final class CanvasPalmGuard {
             }
             if (penAction == MotionEvent.ACTION_UP || penAction == MotionEvent.ACTION_CANCEL) {
                 penDown = false;
-                protectUntil = event.getEventTime() + POST_STROKE_MS;
+                protectUntil = event.getEventTime() + PEN_SETTLE_MS;
             }
             if (event.getPointerCount() == 1 && action == penAction && event.getDownTime() == penDownTime) {
                 base.dispatchTouchEvent(event);
@@ -386,6 +420,7 @@ public final class CanvasPalmGuard {
                     forwardTouch(event);
                 } else {
                     touch = Touch.PENDING;
+                    penPriorityAtDown = penHasPriority(event.getEventTime());
                     firstFinger = MotionEvent.obtainNoHistory(event);
                 }
                 return true;
@@ -411,26 +446,27 @@ public final class CanvasPalmGuard {
 
             if (touch == Touch.PENDING) {
                 long elapsed = event.getEventTime() - firstFinger.getEventTime();
-                boolean stylusPriority = blocksSingle(event.getEventTime());
+                boolean stylusPriority = penPriorityAtDown || penHasPriority(event.getEventTime());
                 if (action == MotionEvent.ACTION_POINTER_DOWN) {
-                    if (elapsed > CHORD_WINDOW_MS && stylusPriority) {
-                        resetTouch(Touch.DROP);
-                        return true;
-                    }
-                    if (elapsed <= CHORD_WINDOW_MS && !firstFingerMoved
-                            && !moved(firstFinger, event)) {
+                    if (elapsed <= CHORD_WINDOW_MS && !firstFingerMoved && !moved(firstFinger, event, tapSlop)
+                            && distanceSquared(event.getX(0), event.getY(0), event.getX(1), event.getY(1))
+                                    >= panSlop * panSlop) {
                         twoFingerDown = MotionEvent.obtainNoHistory(event);
                         touch = Touch.TWO_FINGER_TAP;
                         return true;
                     }
+                    if (stylusPriority) {
+                        resetTouch(Touch.DROP);
+                        return true;
+                    }
                     forwardFirst(Touch.CHORD);
                 } else if (action == MotionEvent.ACTION_MOVE) {
-                    firstFingerMoved |= moved(firstFinger, event);
-                    if (stylusPriority || !firstFingerMoved || elapsed < PAN_DELAY_MS) return true;
+                    firstFingerMoved |= moved(firstFinger, event, tapSlop);
+                    if (stylusPriority || !moved(firstFinger, event, panSlop)) return true;
                     forwardFirst(Touch.SINGLE);
                 } else if (action == MotionEvent.ACTION_UP) {
                     if (stylusPriority || elapsed > TAP_DURATION_MS
-                            || firstFingerMoved || moved(firstFinger, event)) {
+                            || firstFingerMoved || moved(firstFinger, event, tapSlop)) {
                         resetTouch(Touch.IDLE);
                         return true;
                     }
@@ -461,7 +497,7 @@ public final class CanvasPalmGuard {
         @Override public void onContentChanged() { base.onContentChanged(); }
         @Override public void onWindowFocusChanged(boolean hasFocus) {
             if (!hasFocus) {
-                resetTouch(Touch.IDLE);
+                cancelTouch();
                 penDown = false;
                 penHovering = false;
             }

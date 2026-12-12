@@ -376,12 +376,16 @@ static int hooked_parse_cmd(void *settings, int argc, char **argv, int allowUnkn
         return orig_parse_cmd ? orig_parse_cmd(settings, argc, argv, allowUnknown) : -1;
     }
 
-    char **new_argv = reinterpret_cast<char **>(calloc(static_cast<size_t>(argc), sizeof(char *)));
+    char **new_argv = reinterpret_cast<char **>(calloc(static_cast<size_t>(argc) + 2, sizeof(char *)));
     char size_arg[64] = {0};
+    char scale_desktop_arg[32] = "/scale-desktop:175";
+    char scale_arg[32] = "/scale:180";
+    bool has_scale_desktop = false;
     if (!new_argv) {
         return orig_parse_cmd(settings, argc, argv, allowUnknown);
     }
 
+    int new_argc = argc;
     for (int i = 0; i < argc; ++i) {
         new_argv[i] = argv[i];
         if (argv[i] != nullptr && strncmp(argv[i], "/size:", 6) == 0) {
@@ -398,10 +402,28 @@ static int hooked_parse_cmd(void *settings, int argc, char **argv, int allowUnkn
                 LOGI("Expanded Weston virtual output %s -> %s (covers landscape/portrait/multi-window)",
                      argv[i], size_arg);
             }
+        } else if (argv[i] != nullptr && strncmp(argv[i], "/scale-desktop:", 15) == 0) {
+            has_scale_desktop = true;
+            int sc = atoi(argv[i] + 15);
+            if (sc > 175) {
+                new_argv[i] = scale_desktop_arg;
+                LOGI("Optimized WPS PC desktop scale %s -> %s (prevents Home/Recent horizontal clipping)",
+                     argv[i], scale_desktop_arg);
+            }
+        } else if (argv[i] != nullptr && strncmp(argv[i], "/scale:", 7) == 0) {
+            int sc = atoi(argv[i] + 7);
+            if (sc > 180) {
+                new_argv[i] = scale_arg;
+                LOGI("Optimized WPS PC scale %s -> %s", argv[i], scale_arg);
+            }
         }
     }
+    if (!has_scale_desktop) {
+        new_argv[new_argc++] = scale_desktop_arg;
+        LOGI("Injected WPS PC desktop scale %s (prevents 250%% Home/Recent clipping)", scale_desktop_arg);
+    }
 
-    int rc = orig_parse_cmd(settings, argc, new_argv, allowUnknown);
+    int rc = orig_parse_cmd(settings, new_argc, new_argv, allowUnknown);
     free(new_argv);
     return rc;
 }

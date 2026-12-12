@@ -114,8 +114,17 @@ final class PcFrameDesktopState implements Runnable {
         main.post(this);
     }
 
-    void stop() {
+    void pause() {
         if (!started) return;
+        started = false;
+        main.removeCallbacks(this);
+    }
+
+    void stop() {
+        if (!started) {
+            unregister();
+            return;
+        }
         started = false;
         main.removeCallbacks(this);
         unregister();
@@ -394,8 +403,6 @@ final class PcFrameDesktopState implements Runnable {
                 ? MuyuWpsMwHelper.getDesktopBounds(activity) : null;
         if (desktop != null) {
             sample(desktop);
-        } else {
-            unregister();
         }
         if (started) main.postDelayed(this, SAMPLE_INTERVAL_MS);
     }

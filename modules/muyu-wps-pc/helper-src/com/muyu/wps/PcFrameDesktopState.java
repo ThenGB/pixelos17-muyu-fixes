@@ -133,10 +133,67 @@ final class PcFrameDesktopState implements Runnable {
         return ownsViewport;
     }
 
+    private final Object moveLock = new Object();
+    private int pendingMoveDx;
+    private int pendingMoveDy;
+    private boolean moveScheduled;
+
+    boolean isModalWindow() {
+        try {
+            Object info = surfaceInfo.get(activity);
+            if (info == null) return false;
+            return surfaceInfo.getType().getField("j").getBoolean(info);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     void requestMoveBy(final int dx, final int dy) {
         if (dx == 0 && dy == 0) return;
-        final String cmd = "MOVE " + taskId + " " + dx + " " + dy + "\n";
-        IO.execute(() -> exchange(cmd));
+        boolean startNow = false;
+        synchronized (moveLock) {
+            pendingMoveDx += dx;
+            pendingMoveDy += dy;
+            if (!moveScheduled) {
+                moveScheduled = true;
+                startNow = true;
+            }
+        }
+        if (startNow) {
+            IO.execute(this::drainMoves);
+        }
+    }
+
+    private void drainMoves() {
+        while (true) {
+            int dx;
+            int dy;
+            synchronized (moveLock) {
+                dx = pendingMoveDx;
+                dy = pendingMoveDy;
+                if (dx == 0 && dy == 0) {
+                    moveScheduled = false;
+                    return;
+                }
+                pendingMoveDx = 0;
+                pendingMoveDy = 0;
+            }
+            String reply = exchange("MOVE " + taskId + " " + dx + " " + dy + "\n");
+            if ("BUSY".equals(reply)) {
+                synchronized (moveLock) {
+                    pendingMoveDx += dx;
+                    pendingMoveDy += dy;
+                }
+                try {
+                    Thread.sleep(25L);
+                } catch (InterruptedException ignored) {
+                    synchronized (moveLock) {
+                        moveScheduled = false;
+                    }
+                    return;
+                }
+            }
+        }
     }
 
     @Override

@@ -733,7 +733,7 @@ static const char *handle_desktop_move(int client, const char *args) {
     DesktopWindowState *entry = find_desktop_window(task);
     if (entry != nullptr && entry->move_worker > 0
             && waitpid(entry->move_worker, nullptr, WNOHANG) == 0) {
-        return "OK\n";
+        return "BUSY\n";
     }
     pid_t worker = fork();
     if (worker < 0) return "ERR\n";
@@ -745,6 +745,16 @@ static const char *handle_desktop_move(int client, const char *args) {
         int h = current.height();
         int nl = current.left + dx;
         int nt = current.top + dy;
+        if (w >= work_area.width() - 32 && h >= work_area.height() - 32) {
+            int rw = (work_area.width() * 3) / 4;
+            int rh = (work_area.height() * 3) / 4;
+            if (rw >= 640 && rh >= 400) {
+                w = rw;
+                h = rh;
+                nl = work_area.left + (work_area.width() - w) / 2 + dx;
+                nt = work_area.top + (dy > 0 ? dy : 0);
+            }
+        }
         if (nl < work_area.left) nl = work_area.left;
         if (nt < work_area.top) nt = work_area.top;
         if (nl + w > work_area.right) nl = work_area.right - w;

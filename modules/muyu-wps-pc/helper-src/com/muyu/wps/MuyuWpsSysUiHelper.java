@@ -347,7 +347,7 @@ public final class MuyuWpsSysUiHelper {
                     int taskId = existing.keyAt(i);
                     Object decor = existing.valueAt(i);
                     wrapped.putRaw(taskId, decor);
-                    wrapped.handleWpsDecor(decor);
+                    wrapped.handleWpsDecor(taskId, decor);
                 }
                 mapField.set(decorVm, wrapped);
                 Log.i(TAG, "Wrapped mWindowDecorByTaskId (" + existing.size()
@@ -410,14 +410,14 @@ public final class MuyuWpsSysUiHelper {
         @Override
         public void put(int key, Object value) {
             super.put(key, value);
-            handleWpsDecor(value);
+            handleWpsDecor(key, value);
         }
 
         @Override
         public Object get(int key) {
             Object value = super.get(key);
             if (value != null) {
-                handleWpsDecor(value);
+                handleWpsDecor(key, value);
             }
             return value;
         }
@@ -426,7 +426,7 @@ public final class MuyuWpsSysUiHelper {
         public Object get(int key, Object valueIfKeyNotFound) {
             Object value = super.get(key, valueIfKeyNotFound);
             if (value != null && value != valueIfKeyNotFound) {
-                handleWpsDecor(value);
+                handleWpsDecor(key, value);
             }
             return value;
         }
@@ -441,6 +441,7 @@ public final class MuyuWpsSysUiHelper {
                 try {
                     int n = size();
                     for (int i = 0; i < n; i++) {
+                        final int taskId = keyAt(i);
                         Object wrapper = valueAt(i);
                         if (wrapper == null) continue;
                         Object defaultDecor = unwrapDefaultDecoration(wrapper);
@@ -453,10 +454,9 @@ public final class MuyuWpsSysUiHelper {
                         int mode = getTaskWindowingMode(info);
                         if (mode == WINDOWING_MODE_FULLSCREEN) {
                             String clsName = comp.getClassName();
-                            if (desktopTasksController != null
+                            if (taskId > 0 && desktopTasksController != null
                                     && !WPS_WELCOME.equals(clsName)
-                                    && sAutoMovedTaskIds.add(info.id)) {
-                                final int taskId = info.id;
+                                    && sAutoMovedTaskIds.add(taskId)) {
                                 fallbackHandler.post(() -> moveTaskToDesktop(desktopTasksController, taskId, clsName));
                             }
                         } else if (mode == WINDOWING_MODE_FREEFORM && hasActiveCaptionController(defaultDecor)) {
@@ -479,7 +479,7 @@ public final class MuyuWpsSysUiHelper {
             fallbackHandler.postDelayed(guardRunnable, 300L);
         }
 
-        void handleWpsDecor(final Object wrapper) {
+        void handleWpsDecor(final int taskId, final Object wrapper) {
             if (wrapper == null) return;
             try {
                 final Object defaultDecor = unwrapDefaultDecoration(wrapper);
@@ -495,10 +495,9 @@ public final class MuyuWpsSysUiHelper {
                 int mode = getTaskWindowingMode(info);
                 if (mode == WINDOWING_MODE_FULLSCREEN) {
                     String clsName = comp.getClassName();
-                    if (desktopTasksController != null
+                    if (taskId > 0 && desktopTasksController != null
                             && !WPS_WELCOME.equals(clsName)
-                            && sAutoMovedTaskIds.add(info.id)) {
-                        final int taskId = info.id;
+                            && sAutoMovedTaskIds.add(taskId)) {
                         fallbackHandler.post(() -> moveTaskToDesktop(desktopTasksController, taskId, clsName));
                     }
                     return;

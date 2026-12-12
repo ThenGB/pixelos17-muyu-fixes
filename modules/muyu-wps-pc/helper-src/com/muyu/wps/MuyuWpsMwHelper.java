@@ -14,14 +14,19 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.util.WeakHashMap;
 
 /**
@@ -42,6 +47,7 @@ public final class MuyuWpsMwHelper {
     private static final WeakHashMap<Activity, View.OnLayoutChangeListener> sListeners = new WeakHashMap<>();
     private static final WeakHashMap<Activity, PcFrameDesktopState> sDesktopStates = new WeakHashMap<>();
     private static final WeakHashMap<Activity, Long> sLastDragMoveMs = new WeakHashMap<>();
+    private static final WeakHashMap<Activity, Boolean> sDragCallbacks = new WeakHashMap<>();
     private static volatile WeakReference<Activity> sLastResumedActivity = new WeakReference<>(null);
     private static Method sSysPropSet;
 
@@ -112,6 +118,16 @@ public final class MuyuWpsMwHelper {
                             && !WpsDesktopLaunch.DIALOG.equals(targetClass)) return null;
 
                     Rect bounds = getDesktopBounds(source);
+                    if (bounds == null && WpsDesktopLaunch.WELCOME.equals(sourceClass)
+                            && WpsDesktopLaunch.WORKSPACE.equals(targetClass)) {
+                        // Launching from Home (outside Desktop Mode): let MuyuWpsSysUiHelper
+                        // activate PixelOS Desktop Mode via DesktopTasksController cleanly.
+                        if (options != null) {
+                            options.putAll(ActivityOptions.makeCustomAnimation(source, 0, 0).toBundle());
+                        }
+                        Log.i(TAG, "Deferring Welcome -> Workspace desktop entry to MuyuWpsSysUiHelper");
+                        return null;
+                    }
                     if (bounds == null) {
                         bounds = defaultFreeformBounds(source);
                     }
@@ -378,6 +394,7 @@ public final class MuyuWpsMwHelper {
         if (isMain) {
             PcFrameDesktopState desktop = PcFrameDesktopState.attach(activity, target, sHandler);
             if (desktop != null) sDesktopStates.put(activity, desktop);
+            installTitleBarDragProxy(activity);
         }
 
         if (isMain && target.getWidth() >= 320 && target.getHeight() >= 240) {
@@ -391,6 +408,151 @@ public final class MuyuWpsMwHelper {
                     }
                 }
             });
+        }
+    }
+
+    private static void installTitleBarDragProxy(final Activity activity) {
+        if (sDragCallbacks.containsKey(activity)) return;
+        try {
+            final Window window = activity.getWindow();
+            if (window == null) return;
+            final Window.Callback orig = window.getCallback();
+            if (orig == null) return;
+            final float density = activity.getResources().getDisplayMetrics().density;
+            final int touchSlop = Math.max(12, ViewConfiguration.get(activity).getScaledTouchSlop());
+
+            InvocationHandler handler = new InvocationHandler() {
+                private boolean tracking = false;
+                private boolean dragging = false;
+                private float downRawX = 0f;
+                private float downRawY = 0f;
+                private float lastRawX = 0f;
+                private float lastRawY = 0f;
+                private int accumDx = 0;
+                private int accumDy = 0;
+                private long lastFlushMs = 0L;
+
+                private boolean isInDragZone(MotionEvent ev, int viewW, boolean modal) {
+                    float x = ev.getX();
+                    float y = ev.getY();
+                    float topStrip = 22f * density;
+                    float barHeight = 46f * density;
+                    if (y < 0f || y > barHeight) return false;
+                    if (modal) {
+                        return x >= 16f * density && x <= viewW - 72f * density;
+                    }
+                    float leftKeep = 60f * density;
+                    float rightKeep = 155f * density;
+                    if (x < leftKeep || x > viewW - rightKeep) return false;
+                    if (y <= topStrip) return true;
+                    return x >= viewW * 0.42f;
+                }
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                    if ("dispatchTouchEvent".equals(method.getName())
+                            && args != null && args.length == 1 && args[0] instanceof MotionEvent) {
+                        MotionEvent ev = (MotionEvent) args[0];
+                        Rect deskBounds = getDesktopBounds(activity);
+                        PcFrameDesktopState desktop = sDesktopStates.get(activity);
+                        if (deskBounds != null && desktop != null) {
+                            int action = ev.getActionMasked();
+                            if (action == MotionEvent.ACTION_DOWN && ev.getPointerCount() == 1) {
+                                View decor = window.getDecorView();
+                                int vw = decor != null ? decor.getWidth() : deskBounds.width();
+                                boolean modal = desktop.isModalWindow();
+                                if (isInDragZone(ev, vw, modal)) {
+                                    tracking = true;
+                                    dragging = false;
+                                    downRawX = ev.getRawX();
+                                    downRawY = ev.getRawY();
+                                    lastRawX = downRawX;
+                                    lastRawY = downRawY;
+                                    accumDx = 0;
+                                    accumDy = 0;
+                                    lastFlushMs = SystemClock.uptimeMillis();
+                                } else {
+                                    tracking = false;
+                                    dragging = false;
+                                }
+                            } else if (tracking && action == MotionEvent.ACTION_MOVE) {
+                                float rx = ev.getRawX();
+                                float ry = ev.getRawY();
+                                if (!dragging) {
+                                    float distX = rx - downRawX;
+                                    float distY = ry - downRawY;
+                                    if (distX * distX + distY * distY >= (float) (touchSlop * touchSlop)) {
+                                        dragging = true;
+                                        MotionEvent cancel = MotionEvent.obtain(ev);
+                                        cancel.setAction(MotionEvent.ACTION_CANCEL);
+                                        try {
+                                            method.invoke(orig, cancel);
+                                        } finally {
+                                            cancel.recycle();
+                                        }
+                                        accumDx += Math.round(rx - downRawX);
+                                        accumDy += Math.round(ry - downRawY);
+                                        lastRawX = rx;
+                                        lastRawY = ry;
+                                        desktop.requestMoveBy(accumDx, accumDy);
+                                        accumDx = 0;
+                                        accumDy = 0;
+                                        lastFlushMs = SystemClock.uptimeMillis();
+                                        return Boolean.TRUE;
+                                    }
+                                } else {
+                                    accumDx += Math.round(rx - lastRawX);
+                                    accumDy += Math.round(ry - lastRawY);
+                                    lastRawX = rx;
+                                    lastRawY = ry;
+                                    long now = SystemClock.uptimeMillis();
+                                    if (now - lastFlushMs >= 28L || Math.abs(accumDx) >= 24 || Math.abs(accumDy) >= 24) {
+                                        if (accumDx != 0 || accumDy != 0) {
+                                            desktop.requestMoveBy(accumDx, accumDy);
+                                            accumDx = 0;
+                                            accumDy = 0;
+                                            lastFlushMs = now;
+                                        }
+                                    }
+                                    return Boolean.TRUE;
+                                }
+                            } else if (tracking && (action == MotionEvent.ACTION_UP
+                                    || action == MotionEvent.ACTION_CANCEL
+                                    || action == MotionEvent.ACTION_POINTER_DOWN)) {
+                                boolean wasDragging = dragging;
+                                tracking = false;
+                                dragging = false;
+                                if (wasDragging) {
+                                    if (action == MotionEvent.ACTION_UP) {
+                                        accumDx += Math.round(ev.getRawX() - lastRawX);
+                                        accumDy += Math.round(ev.getRawY() - lastRawY);
+                                    }
+                                    if (accumDx != 0 || accumDy != 0) {
+                                        desktop.requestMoveBy(accumDx, accumDy);
+                                        accumDx = 0;
+                                        accumDy = 0;
+                                    }
+                                    return Boolean.TRUE;
+                                }
+                            }
+                        } else {
+                            tracking = false;
+                            dragging = false;
+                        }
+                    }
+                    return method.invoke(orig, args);
+                }
+            };
+
+            Window.Callback proxy = (Window.Callback) Proxy.newProxyInstance(
+                    Window.Callback.class.getClassLoader(),
+                    new Class<?>[]{Window.Callback.class},
+                    handler);
+            window.setCallback(proxy);
+            sDragCallbacks.put(activity, Boolean.TRUE);
+            Log.i(TAG, "Installed title-bar drag proxy on task " + activity.getTaskId());
+        } catch (Throwable e) {
+            Log.w(TAG, "installTitleBarDragProxy failed: " + e);
         }
     }
 
@@ -438,6 +600,7 @@ public final class MuyuWpsMwHelper {
             PcFrameDesktopState desktop = sDesktopStates.remove(activity);
             if (desktop != null) desktop.stop();
             sLastDragMoveMs.remove(activity);
+            sDragCallbacks.remove(activity);
             if (isLinuxVirtualActivity(activity)) sHandler.removeCallbacks(sFlushRunnable);
         }
     }

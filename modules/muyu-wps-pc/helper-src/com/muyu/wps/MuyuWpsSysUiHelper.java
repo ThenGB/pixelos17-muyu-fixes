@@ -46,6 +46,8 @@ public final class MuyuWpsSysUiHelper {
     private static final int WINDOWING_MODE_FREEFORM = 5;
     private static final long AUTO_MOVE_COOLDOWN_MS = 2000L;
     private static final ConcurrentHashMap<Integer, Long> sLastAutoMoveMs = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, Object> sLastRemoveInsetsWct = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, Long> sLastReapplyMs = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, Long> sLastClampMs = new ConcurrentHashMap<>();
     private static final int MAX_BFS_NODES = 15000;
     private static final int MAX_BFS_DEPTH = 14;
@@ -438,6 +440,20 @@ public final class MuyuWpsSysUiHelper {
         }
 
         @Override
+        public void delete(int key) {
+            super.delete(key);
+            sLastRemoveInsetsWct.remove(key);
+            sLastReapplyMs.remove(key);
+        }
+
+        @Override
+        public void remove(int key) {
+            super.remove(key);
+            sLastRemoveInsetsWct.remove(key);
+            sLastReapplyMs.remove(key);
+        }
+
+        @Override
         public void put(int key, Object value) {
             super.put(key, value);
             handleWpsDecor(key, value);
@@ -493,7 +509,7 @@ public final class MuyuWpsSysUiHelper {
                                 Handler h = getDecorHandler(defaultDecor);
                                 if (h == null) h = fallbackHandler;
                                 final Object decorRef = defaultDecor;
-                                h.post(() -> suppressCaption(decorRef, taskOrganizer));
+                                final Handler targetH = h; targetH.post(() -> suppressCaption(taskId, decorRef, taskOrganizer, targetH));
                             }
                         }
                     }
@@ -539,12 +555,14 @@ public final class MuyuWpsSysUiHelper {
                     // right BEFORE DefaultWindowDecoration.relayout() recreates captionController!
                     Handler h = getDecorHandler(defaultDecor);
                     if (h == null) h = fallbackHandler;
-                    final Runnable suppress = () -> suppressCaption(defaultDecor, taskOrganizer);
+                    final Handler targetHandler = h;
+                    final Runnable suppress = () -> suppressCaption(taskId, defaultDecor, taskOrganizer, targetHandler);
                     // Always post so suppression runs immediately AFTER DefaultWindowDecoration.relayout()
                     // finishes on the same handler tick (preventing 1-frame caption bar flicker).
-                    h.post(suppress);
-                    h.postDelayed(suppress, 16L);
-                    h.postDelayed(suppress, 80L);
+                    targetHandler.post(suppress);
+                    targetHandler.postDelayed(suppress, 16L);
+                    targetHandler.postDelayed(suppress, 80L);
+                    scheduleRemoveInsetsReapply(taskId, taskOrganizer, targetHandler, 120L);
                 }
             } catch (Throwable ignored) {}
         }
@@ -715,7 +733,44 @@ public final class MuyuWpsSysUiHelper {
         sCachedTxClose = txCls.getMethod("close");
     }
 
+    private static void applyWct(Object taskOrganizer, Object wct) {
+        if (taskOrganizer == null || wct == null) return;
+        try {
+            Class<?> orgCls = taskOrganizer.getClass();
+            if (sCachedOrgCls != orgCls) {
+                Method applyWct = findMethod(orgCls, "applyTransaction", sCachedWctCls);
+                if (applyWct != null) applyWct.setAccessible(true);
+                sCachedApplyTransactionMethod = applyWct;
+                sCachedOrgCls = orgCls;
+            }
+            if (sCachedApplyTransactionMethod != null) {
+                sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void scheduleRemoveInsetsReapply(final int taskId, final Object taskOrganizer,
+                                                    final Handler handler, final long delayMs) {
+        final Object savedWct = sLastRemoveInsetsWct.get(taskId);
+        if (savedWct == null || handler == null) return;
+        long now = System.currentTimeMillis();
+        Long prev = sLastReapplyMs.get(taskId);
+        if (prev != null && now - prev < 100L) return;
+        sLastReapplyMs.put(taskId, now);
+        handler.postDelayed(() -> applyWct(taskOrganizer, savedWct), delayMs);
+    }
+
     private static void suppressCaption(Object defaultDecor, Object taskOrganizer) {
+        ActivityManager.RunningTaskInfo info = getDecorTaskInfo(defaultDecor);
+        int taskId = info != null ? info.id : -1;
+        Handler h = getDecorHandler(defaultDecor);
+        suppressCaption(taskId, defaultDecor, taskOrganizer, h);
+        if (taskId >= 0) {
+            scheduleRemoveInsetsReapply(taskId, taskOrganizer, h, 120L);
+        }
+    }
+
+    private static void suppressCaption(int taskId, Object defaultDecor, Object taskOrganizer, Handler handler) {
         try {
             if (!hasActiveCaptionController(defaultDecor)) return;
             if (!isWpsFreeformDecoration(defaultDecor)) return;
@@ -739,18 +794,18 @@ public final class MuyuWpsSysUiHelper {
             }
             Object released = releaseMid.invoke(defaultDecor, wct, tx);
             if (Boolean.TRUE.equals(released)) {
-                Class<?> orgCls = taskOrganizer.getClass();
-                if (sCachedOrgCls != orgCls) {
-                    Method applyWct = findMethod(orgCls, "applyTransaction", sCachedWctCls);
-                    if (applyWct != null) applyWct.setAccessible(true);
-                    sCachedApplyTransactionMethod = applyWct;
-                    sCachedOrgCls = orgCls;
-                }
-                if (sCachedApplyTransactionMethod != null) {
-                    sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
-                }
+                sLastRemoveInsetsWct.put(taskId, wct);
+                applyWct(taskOrganizer, wct);
                 sCachedTxApply.invoke(tx);
-                Log.i(TAG, "Suppressed duplicate SystemUI caption bar for WPS freeform task");
+                // Re-apply the removeInsetsSource WCT after Transitions/SyncTransactionQueue finishes
+                // applying DesktopModeWindowDecorViewModel's own relayout WCT, preventing a stale
+                // 104px FORCE_CONSUMING_OPAQUE_CAPTION_BAR inset (black bar at top of WPS).
+                if (handler != null) {
+                    handler.postDelayed(() -> applyWct(taskOrganizer, wct), 120L);
+                    handler.postDelayed(() -> applyWct(taskOrganizer, wct), 350L);
+                    handler.postDelayed(() -> applyWct(taskOrganizer, wct), 750L);
+                }
+                Log.i(TAG, "Suppressed duplicate SystemUI caption bar for WPS freeform task " + taskId);
             }
             sCachedTxClose.invoke(tx);
         } catch (Throwable e) {

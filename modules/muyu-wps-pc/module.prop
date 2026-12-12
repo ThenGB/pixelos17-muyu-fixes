@@ -1,7 +1,7 @@
 id=muyu_wps_pc
 name=Muyu Official Xiaomi WPS Office PC Level (HyperOS 4 Port)
-version=v1.3.7
-versionCode=137
+version=v1.3.8
+versionCode=138
 author=ThenGB
 description=Official WPS Office PC v5.0.5 and PC Frame for PixelOS 17 muyu with native desktop launch handoff, owned dialogs and resize routed to the matching PC Frame window.
 updateJson=https://raw.githubusercontent.com/ThenGB/pixelos17-muyu-fixes/module-updates/muyu_wps_pc.json

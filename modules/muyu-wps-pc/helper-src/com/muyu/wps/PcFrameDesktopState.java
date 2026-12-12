@@ -109,13 +109,16 @@ final class PcFrameDesktopState implements Runnable {
             Class<?> info = surfaceInfo.getType();
             boolean isPopWindow = info.getField("g").getBoolean(candidate);
             boolean isModal = info.getField("j").getBoolean(candidate);
-            if (isModal) return false;
 
             int w = railWidth.getInt(candidate);
             int h = railHeight.getInt(candidate);
-            // Separate all non-modal windows and pop-ups (including early-launch 0x0 metadata
-            // or compact >= 240x180 pop-ups) into their own Android freeform task.
-            return (w == 0 && h == 0) || (w >= 240 && h >= 180);
+            // Separate all top-level windows and pop-ups (including modal dialogs like Login/Settings
+            // and early-launch 0x0 metadata or compact >= 240x180 pop-ups) into their own Android
+            // freeform task so they never stack inside the parent task.
+            boolean result = (w == 0 && h == 0) || (w >= 240 && h >= 180);
+            Log.i(TAG, "isIndependentWindow(" + candidateId + "): pop=" + isPopWindow
+                    + " modal=" + isModal + " size=" + w + "x" + h + " -> " + result);
+            return result;
         } catch (ReflectiveOperationException | RuntimeException e) {
             Log.w(TAG, "PC Frame launch metadata unavailable", e);
             return false;

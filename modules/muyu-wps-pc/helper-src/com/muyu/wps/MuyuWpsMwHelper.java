@@ -112,25 +112,30 @@ public final class MuyuWpsMwHelper {
                             && !WpsDesktopLaunch.DIALOG.equals(targetClass)) return null;
 
                     Rect bounds = getDesktopBounds(source);
-                    if (bounds == null && WpsDesktopLaunch.WELCOME.equals(sourceClass)
-                            && WpsDesktopLaunch.WORKSPACE.equals(targetClass)) {
+                    if (bounds == null) {
                         bounds = defaultFreeformBounds(source);
                     }
                     PcFrameDesktopState desktop = findDesktopState(source);
                     int winId = intent.getIntExtra("window_id", -1);
-                    boolean independent = winId > 0
-                            && desktop != null && desktop.isIndependentWindow(winId);
+                    boolean independent = false;
+                    if (winId > 0) {
+                        if (desktop != null) {
+                            independent = desktop.isIndependentWindow(winId);
+                        } else if (WpsDesktopLaunch.DIALOG.equals(targetClass)) {
+                            independent = true;
+                        }
+                    }
+                    int origFlags = intent.getFlags();
                     if (WpsDesktopLaunch.prepare(sourceClass, intent, bounds, options, independent)) {
                         if (options != null) {
                             options.putAll(ActivityOptions.makeCustomAnimation(source, 0, 0).toBundle());
                         }
-                        Log.i(TAG, "Prepared PC Frame desktop launch for " + intent.getComponent().getClassName()
-                                + (independent ? " (independent window)" : ""));
-                    } else if (bounds == null && options != null
-                            && WpsDesktopLaunch.WELCOME.equals(sourceClass)
-                            && WpsDesktopLaunch.WORKSPACE.equals(targetClass)) {
-                        // Welcome exits after starting the workspace, so avoid a second launcher animation.
-                        options.putAll(ActivityOptions.makeCustomAnimation(source, 0, 0).toBundle());
+                        Log.i(TAG, "Prepared PC Frame desktop launch: " + sourceClass + " -> "
+                                + intent.getComponent().getClassName()
+                                + " winId=" + winId + " independent=" + independent
+                                + " flags=0x" + Integer.toHexString(origFlags)
+                                + "->0x" + Integer.toHexString(intent.getFlags())
+                                + " opts=" + (options != null));
                     }
                     return null;
                 }

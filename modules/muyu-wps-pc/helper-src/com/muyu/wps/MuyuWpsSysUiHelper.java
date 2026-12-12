@@ -17,6 +17,7 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -28,9 +29,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class MuyuWpsSysUiHelper {
     private static final String TAG = "MuyuWpsSysUi";
     private static final String WPS_PACKAGE = "com.xiaomi.wpslauncher";
+    private static final String WPS_WELCOME = "com.xiaomi.wpslauncher.Welcome";
     private static final String DECOR_VM_CLASS =
             "com.android.wm.shell.windowdecor.DesktopModeWindowDecorViewModel";
+    private static final int WINDOWING_MODE_FULLSCREEN = 1;
     private static final int WINDOWING_MODE_FREEFORM = 5;
+    private static final Set<Integer> sAutoMovedTaskIds =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final int MAX_BFS_NODES = 15000;
     private static final int MAX_BFS_DEPTH = 14;
 
@@ -318,6 +323,16 @@ public final class MuyuWpsSysUiHelper {
         final Object taskOrganizer = organizerField.get(decorVm);
         if (taskOrganizer == null) return false;
 
+        Object dtc = null;
+        Field dtcField = findField(decorVm.getClass(), "mDesktopTasksController");
+        if (dtcField != null) {
+            try {
+                dtcField.setAccessible(true);
+                dtc = dtcField.get(decorVm);
+            } catch (Throwable ignored) {}
+        }
+        final Object desktopTasksController = dtc;
+
         final Handler shellHandler = findShellHandler(decorVm);
         final Runnable installTask = () -> {
             try {
@@ -326,15 +341,17 @@ public final class MuyuWpsSysUiHelper {
                     return;
                 }
                 SparseArray<Object> existing = (SparseArray<Object>) raw;
-                WpsCaptionSparseArray wrapped = new WpsCaptionSparseArray(taskOrganizer, shellHandler);
+                WpsCaptionSparseArray wrapped = new WpsCaptionSparseArray(
+                        taskOrganizer, desktopTasksController, shellHandler);
                 for (int i = 0; i < existing.size(); i++) {
                     int taskId = existing.keyAt(i);
                     Object decor = existing.valueAt(i);
                     wrapped.putRaw(taskId, decor);
-                    wrapped.scheduleSuppressIfWps(decor);
+                    wrapped.handleWpsDecor(decor);
                 }
                 mapField.set(decorVm, wrapped);
-                Log.i(TAG, "Wrapped mWindowDecorByTaskId (" + existing.size() + " existing tasks)");
+                Log.i(TAG, "Wrapped mWindowDecorByTaskId (" + existing.size()
+                        + " existing tasks, desktopCtrl=" + (desktopTasksController != null) + ")");
             } catch (Throwable e) {
                 Log.w(TAG, "Failed wrapping mWindowDecorByTaskId: " + e);
             }
@@ -376,11 +393,13 @@ public final class MuyuWpsSysUiHelper {
 
     private static final class WpsCaptionSparseArray extends SparseArray<Object> {
         private final Object taskOrganizer;
+        private final Object desktopTasksController;
         private final Handler fallbackHandler;
 
-        WpsCaptionSparseArray(Object taskOrganizer, Handler fallbackHandler) {
+        WpsCaptionSparseArray(Object taskOrganizer, Object desktopTasksController, Handler fallbackHandler) {
             super();
             this.taskOrganizer = taskOrganizer;
+            this.desktopTasksController = desktopTasksController;
             this.fallbackHandler = fallbackHandler;
         }
 
@@ -391,14 +410,14 @@ public final class MuyuWpsSysUiHelper {
         @Override
         public void put(int key, Object value) {
             super.put(key, value);
-            scheduleSuppressIfWps(value);
+            handleWpsDecor(value);
         }
 
         @Override
         public Object get(int key) {
             Object value = super.get(key);
             if (value != null) {
-                scheduleSuppressIfWps(value);
+                handleWpsDecor(value);
             }
             return value;
         }
@@ -407,23 +426,40 @@ public final class MuyuWpsSysUiHelper {
         public Object get(int key, Object valueIfKeyNotFound) {
             Object value = super.get(key, valueIfKeyNotFound);
             if (value != null && value != valueIfKeyNotFound) {
-                scheduleSuppressIfWps(value);
+                handleWpsDecor(value);
             }
             return value;
         }
 
-        void scheduleSuppressIfWps(final Object wrapper) {
+        void handleWpsDecor(final Object wrapper) {
             if (wrapper == null) return;
             try {
                 final Object defaultDecor = unwrapDefaultDecoration(wrapper);
                 if (defaultDecor == null) return;
-                // Fast-path: if captionController is already null, skip all further work and Handler churn
-                if (!hasActiveCaptionController(defaultDecor)) return;
-                if (!isWpsFreeformDecoration(defaultDecor)) return;
+                ActivityManager.RunningTaskInfo info = getDecorTaskInfo(defaultDecor);
+                if (info == null) return;
 
-                Handler h = getDecorHandler(defaultDecor);
-                if (h == null) h = fallbackHandler;
-                h.post(() -> suppressCaption(defaultDecor, taskOrganizer));
+                ComponentName comp = info.topActivity != null ? info.topActivity : info.baseActivity;
+                if (comp == null || !WPS_PACKAGE.equals(comp.getPackageName())) {
+                    return;
+                }
+                int mode = getTaskWindowingMode(info);
+                if (mode == WINDOWING_MODE_FULLSCREEN) {
+                    String clsName = comp.getClassName();
+                    if (desktopTasksController != null
+                            && !WPS_WELCOME.equals(clsName)
+                            && sAutoMovedTaskIds.add(info.id)) {
+                        final int taskId = info.id;
+                        fallbackHandler.post(() -> moveTaskToDesktop(desktopTasksController, taskId, clsName));
+                    }
+                    return;
+                }
+                if (mode == WINDOWING_MODE_FREEFORM) {
+                    if (!hasActiveCaptionController(defaultDecor)) return;
+                    Handler h = getDecorHandler(defaultDecor);
+                    if (h == null) h = fallbackHandler;
+                    h.post(() -> suppressCaption(defaultDecor, taskOrganizer));
+                }
             } catch (Throwable ignored) {}
         }
     }
@@ -444,6 +480,8 @@ public final class MuyuWpsSysUiHelper {
     private static volatile Constructor<?> sCachedTxCtor;
     private static volatile Method sCachedTxApply;
     private static volatile Method sCachedTxClose;
+    private static volatile Method sCachedMoveToDeskMethod;
+    private static volatile Object sCachedTransitionSource;
 
     private static void ensureDecorFieldsCached(Class<?> decorCls) {
         if (sCachedDecorCls == decorCls) return;
@@ -502,28 +540,76 @@ public final class MuyuWpsSysUiHelper {
         return null;
     }
 
-    private static boolean isWpsFreeformDecoration(Object defaultDecor) {
+    private static ActivityManager.RunningTaskInfo getDecorTaskInfo(Object defaultDecor) {
         try {
             ensureDecorFieldsCached(defaultDecor.getClass());
             Field taskInfoField = sCachedTaskInfoField;
-            if (taskInfoField == null) return false;
+            if (taskInfoField == null) return null;
             Object raw = taskInfoField.get(defaultDecor);
-            if (!(raw instanceof ActivityManager.RunningTaskInfo)) return false;
-            ActivityManager.RunningTaskInfo info = (ActivityManager.RunningTaskInfo) raw;
+            return (raw instanceof ActivityManager.RunningTaskInfo)
+                    ? (ActivityManager.RunningTaskInfo) raw : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
 
-            ComponentName comp = info.topActivity != null ? info.topActivity : info.baseActivity;
-            if (comp == null || !WPS_PACKAGE.equals(comp.getPackageName())) {
-                return false;
-            }
+    private static int getTaskWindowingMode(ActivityManager.RunningTaskInfo info) {
+        try {
             Method getWindowingMode = sCachedGetWindowingModeMethod;
             if (getWindowingMode == null) {
                 getWindowingMode = info.getClass().getMethod("getWindowingMode");
                 sCachedGetWindowingModeMethod = getWindowingMode;
             }
-            int mode = (Integer) getWindowingMode.invoke(info);
-            return mode == WINDOWING_MODE_FREEFORM;
+            return (Integer) getWindowingMode.invoke(info);
         } catch (Throwable ignored) {
-            return false;
+            return 0;
+        }
+    }
+
+    private static boolean isWpsFreeformDecoration(Object defaultDecor) {
+        ActivityManager.RunningTaskInfo info = getDecorTaskInfo(defaultDecor);
+        if (info == null) return false;
+        ComponentName comp = info.topActivity != null ? info.topActivity : info.baseActivity;
+        if (comp == null || !WPS_PACKAGE.equals(comp.getPackageName())) return false;
+        return getTaskWindowingMode(info) == WINDOWING_MODE_FREEFORM;
+    }
+
+    private static void moveTaskToDesktop(Object dtc, int taskId, String clsName) {
+        try {
+            ensureTxHandlesCached();
+            Method moveMid = sCachedMoveToDeskMethod;
+            if (moveMid == null) {
+                for (Method m : dtc.getClass().getDeclaredMethods()) {
+                    if ("moveTaskToDefaultDeskAndActivate".equals(m.getName())
+                            && m.getParameterTypes().length == 6) {
+                        m.setAccessible(true);
+                        moveMid = m;
+                        sCachedMoveToDeskMethod = m;
+                        break;
+                    }
+                }
+            }
+            if (moveMid == null) {
+                Log.w(TAG, "moveTaskToDefaultDeskAndActivate not found on " + dtc.getClass().getName());
+                return;
+            }
+            Object source = sCachedTransitionSource;
+            if (source == null) {
+                Class<?> srcCls = moveMid.getParameterTypes()[2];
+                for (String enumName : new String[]{"APP_HANDLE_MENU_BUTTON", "UNKNOWN"}) {
+                    try {
+                        Field f = srcCls.getField(enumName);
+                        source = f.get(null);
+                        if (source != null) break;
+                    } catch (Throwable ignored) {}
+                }
+                sCachedTransitionSource = source;
+            }
+            Object wct = sCachedWctCtor.newInstance();
+            Object res = moveMid.invoke(dtc, taskId, wct, source, null, null, null);
+            Log.i(TAG, "Auto-moved WPS task " + taskId + " (" + clsName + ") into Desktop freeform -> " + res);
+        } catch (Throwable e) {
+            Log.w(TAG, "moveTaskToDesktop failed for task " + taskId + ": " + e);
         }
     }
 

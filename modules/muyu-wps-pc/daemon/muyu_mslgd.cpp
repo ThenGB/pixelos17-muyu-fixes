@@ -478,6 +478,7 @@ static void start_mslgd() {
         // and front-page cards fit cleanly inside freeform windows without horizontal clipping.
         setenv("WPS_FORCED_DPI", "168", 1);
         setenv("QT_FONT_DPI", "168", 1);
+        setenv("QTWEBENGINE_CHROMIUM_FLAGS", "--force-device-scale-factor=1.75", 1);
         setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
         gid_t sup_gids[] = {1023, 3003, 9997, 7100};
         setgroups(4, sup_gids);
@@ -494,6 +495,24 @@ static void start_mslgd() {
                 snprintf(cmd, sizeof(cmd), "/system/bin/chcon %s %s 2>/dev/null", kMslgLabel, kRdpSock);
                 run_cmd(cmd);
                 LOGI("rdp_socket ready after %d ms!", i * 100);
+            // Sync X11 RESOURCE_MANAGER Xft.dpi to 168 (175%) once Xwayland/rdprail-shell initializes
+            // so embedded CEF/Chromium dialogs (Welcome Login) match WPS_FORCED_DPI=168.
+            pid_t dpi_pid = fork();
+            if (dpi_pid == 0) {
+                setsid();
+                if (setgid(7100) == 0 && setuid(7100) == 0) {
+                    const char *cmd =
+                        "for t in 1 2 3 4 5 6 7 8 9 10; do "
+                        "  [ -S /tmp/.X11-unix/X0 ] && break; sleep 0.3; "
+                        "done; "
+                        "for d in 0.2 1.0 1.5; do "
+                        "  sleep $d; printf 'Xft.dpi:\t168\n' | DISPLAY=:0 /usr/bin/xrdb -merge >/dev/null 2>&1; "
+                        "done";
+                    execl("/vendor/bin/chroot", "chroot", kRootfs, "/bin/sh", "-c", cmd, nullptr);
+                    execl("/system/bin/chroot", "chroot", kRootfs, "/bin/sh", "-c", cmd, nullptr);
+                }
+                _exit(0);
+            }
                 break;
             }
             usleep(100000);

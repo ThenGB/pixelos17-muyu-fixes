@@ -50,6 +50,7 @@ public final class MuyuWpsMwHelper {
     private static final WeakHashMap<Activity, PcFrameDesktopState> sDesktopStates = new WeakHashMap<>();
     private static final WeakHashMap<Activity, Long> sLastDragMoveMs = new WeakHashMap<>();
     private static final WeakHashMap<Activity, Boolean> sDragCallbacks = new WeakHashMap<>();
+    private static final WeakHashMap<Activity, Runnable> sRevealRunnables = new WeakHashMap<>();
     private static volatile WeakReference<Activity> sLastResumedActivity = new WeakReference<>(null);
     private static Method sSysPropSet;
 
@@ -237,6 +238,40 @@ public final class MuyuWpsMwHelper {
             if (v != null) return v;
         }
         return activity.findViewById(android.R.id.content);
+    }
+
+    /**
+     * Suppresses the transient fullscreen/maximized first frame during cold launch from Home
+     * while MuyuWpsSysUiHelper moves the task into PixelOS Desktop freeform, then reveals it
+     * immediately once freeform bounds arrive (with a 650ms safety timeout).
+     */
+    private static void syncFreeformReveal(final Activity activity) {
+        try {
+            Window w = activity.getWindow();
+            if (w == null) return;
+            final View decor = w.getDecorView();
+            if (decor == null) return;
+            if (getDesktopBounds(activity) != null) {
+                Runnable pending = sRevealRunnables.remove(activity);
+                if (pending != null) sHandler.removeCallbacks(pending);
+                if (decor.getAlpha() < 1f) {
+                    decor.setAlpha(1f);
+                }
+            } else if (!sRevealRunnables.containsKey(activity) && isLinuxVirtualActivity(activity)) {
+                decor.setAlpha(0f);
+                Runnable fallback = new Runnable() {
+                    @Override
+                    public void run() {
+                        sRevealRunnables.remove(activity);
+                        try {
+                            if (decor.getAlpha() < 1f) decor.setAlpha(1f);
+                        } catch (Throwable ignored) {}
+                    }
+                };
+                sRevealRunnables.put(activity, fallback);
+                sHandler.postDelayed(fallback, 650L);
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static void adjustChromeForMultiWindow(Activity activity) {
@@ -436,6 +471,7 @@ public final class MuyuWpsMwHelper {
             public void onLayoutChange(View v, int left, int top, int right, int bottom,
                                        int oldLeft, int oldTop, int oldRight, int oldBottom) {
                 adjustChromeForMultiWindow(activity);
+                syncFreeformReveal(activity);
                 PcFrameDesktopState desk = sDesktopStates.get(activity);
                 if (desk != null) desk.start();
                 forwardTitleDragToTask(activity, v);
@@ -453,6 +489,7 @@ public final class MuyuWpsMwHelper {
             desktop.start();
         }
         installTitleBarDragProxy(activity);
+        syncFreeformReveal(activity);
 
         if (target.getWidth() >= 320 && target.getHeight() >= 240) {
             scheduleWorkspaceResize(activity, target);
@@ -670,6 +707,8 @@ public final class MuyuWpsMwHelper {
             if (desktop != null) desktop.stop();
             sLastDragMoveMs.remove(activity);
             sDragCallbacks.remove(activity);
+            Runnable rev = sRevealRunnables.remove(activity);
+            if (rev != null) sHandler.removeCallbacks(rev);
             if (isLinuxVirtualActivity(activity)) sHandler.removeCallbacks(sFlushRunnable);
         }
     }

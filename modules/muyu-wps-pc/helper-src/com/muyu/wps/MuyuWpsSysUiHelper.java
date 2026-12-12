@@ -424,6 +424,19 @@ public final class MuyuWpsSysUiHelper {
             return super.get(key);
         }
 
+        Object valueAtRaw(int index) {
+            return super.valueAt(index);
+        }
+
+        @Override
+        public Object valueAt(int index) {
+            Object value = super.valueAt(index);
+            if (value != null) {
+                handleWpsDecor(keyAt(index), value);
+            }
+            return value;
+        }
+
         @Override
         public void put(int key, Object value) {
             super.put(key, value);
@@ -460,7 +473,7 @@ public final class MuyuWpsSysUiHelper {
                     int n = size();
                     for (int i = 0; i < n; i++) {
                         final int taskId = keyAt(i);
-                        Object wrapper = valueAt(i);
+                        Object wrapper = valueAtRaw(i);
                         if (wrapper == null) continue;
                         Object defaultDecor = unwrapDefaultDecoration(wrapper);
                         if (defaultDecor == null) continue;
@@ -822,7 +835,7 @@ public final class MuyuWpsSysUiHelper {
             sLastAutoMoveMs.clear();
         }
         sLastAutoMoveMs.put(taskId, now);
-        fallbackHandler.post(() -> {
+        fallbackHandler.postAtFrontOfQueue(() -> {
             boolean ok = moveTaskToDesktop(desktopTasksController, taskId, clsName);
             if (!ok) {
                 // Allow rapid retry (150ms) when WMShell was mid-transition instead of waiting 2s.

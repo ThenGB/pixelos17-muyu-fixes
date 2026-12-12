@@ -433,6 +433,12 @@ final class PcFrameDesktopState implements Runnable {
 
             int width = host.getWidth() & ~1;
             int height = host.getHeight() & ~1;
+            // While SystemUI's duplicate caption bar inset (~104px) is still clearing, host height
+            // is transiently shorter than desktop bounds; skip snapping so dialogs (e.g. Sign In)
+            // are never shrunk by 104px vertically and clipped.
+            if (desktop.height() - height >= 40) {
+                return;
+            }
             int rl = railLeft.getInt(info);
             int rt = railTop.getInt(info);
             int rw = railWidth.getInt(info);

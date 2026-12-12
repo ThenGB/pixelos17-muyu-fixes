@@ -500,17 +500,22 @@ static void start_mslgd() {
             pid_t dpi_pid = fork();
             if (dpi_pid == 0) {
                 setsid();
-                if (setgid(7100) == 0 && setuid(7100) == 0) {
-                    const char *cmd =
-                        "for t in 1 2 3 4 5 6 7 8 9 10; do "
-                        "  [ -S /tmp/.X11-unix/X0 ] && break; sleep 0.3; "
-                        "done; "
-                        "for d in 0.2 1.0 1.5; do "
-                        "  sleep $d; printf 'Xft.dpi:\t168\n' | DISPLAY=:0 /usr/bin/xrdb -merge >/dev/null 2>&1; "
-                        "done";
-                    execl("/vendor/bin/chroot", "chroot", kRootfs, "/bin/sh", "-c", cmd, nullptr);
-                    execl("/system/bin/chroot", "chroot", kRootfs, "/bin/sh", "-c", cmd, nullptr);
-                }
+                setenv("HOME", "/home/xiaomi", 1);
+                setenv("DISPLAY", ":0", 1);
+                setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin", 1);
+                const char *dpi_cmd =
+                    "i=0; while [ $i -lt 100 ]; do "
+                    "  [ -S /tmp/.X11-unix/X0 ] && break; sleep 0.15; i=$((i+1)); "
+                    "done; "
+                    "for d in 0.1 0.3 0.6 1.0 1.5 2.0; do "
+                    "  sleep $d; printf 'Xft.dpi:\t168\n' | /usr/bin/xrdb -merge >/dev/null 2>&1; "
+                    "done";
+                execl("/vendor/bin/chroot", "chroot", kRootfs, "/usr/bin/setpriv",
+                      "--reuid=7100", "--regid=1023", "--clear-groups",
+                      "/bin/sh", "-c", dpi_cmd, nullptr);
+                execl("/system/bin/chroot", "chroot", kRootfs, "/usr/bin/setpriv",
+                      "--reuid=7100", "--regid=1023", "--clear-groups",
+                      "/bin/sh", "-c", dpi_cmd, nullptr);
                 _exit(0);
             }
                 break;

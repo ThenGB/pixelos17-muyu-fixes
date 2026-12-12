@@ -30,7 +30,7 @@ public final class WpsDesktopLaunchTest {
     private static void run() {
         Intent document = launch(WORKSPACE, 1001, NEW_WINDOW);
         Bundle options = new Bundle();
-        check(WpsDesktopLaunch.prepare(WORKSPACE, document, WINDOW, options),
+        check(WpsDesktopLaunch.prepare(WORKSPACE, document, WINDOW, options, false),
                 "A new PC Frame document must be handed off");
         check(options.getInt(WINDOWING_MODE) == FREEFORM, "A new document must stay freeform");
         check(options.getParcelable(LAUNCH_BOUNDS) == null,
@@ -40,27 +40,37 @@ public final class WpsDesktopLaunchTest {
 
         options.clear();
         Intent dialog = launch(DIALOG, 1002, 0);
-        check(WpsDesktopLaunch.prepare(WORKSPACE, dialog, WINDOW, options), "A dialog must be handed off");
+        check(WpsDesktopLaunch.prepare(WORKSPACE, dialog, WINDOW, options, false), "A dialog must be handed off");
         check(options.getInt(WINDOWING_MODE) == 0 && (dialog.getFlags() & NEW_WINDOW) == 0,
                 "A dialog must inherit its owner's task");
         check((dialog.getFlags() & Intent.FLAG_ACTIVITY_NO_ANIMATION) != 0,
                 "WPS must own the dialog presentation");
 
         options.clear();
+        Intent detached = launch(DIALOG, 1003, 0);
+        check(WpsDesktopLaunch.prepare(WORKSPACE, detached, WINDOW, options, true),
+                "A detached document must open as an Android workspace even when Xiaomi chose a dialog");
+        check(WORKSPACE.equals(detached.getComponent().getClassName())
+                        && (detached.getFlags() & NEW_WINDOW) == NEW_WINDOW
+                        && detached.getIntExtra("window_id", -1) == 1003,
+                "The detached document must retain its RAIL id in a new task");
+        check(options.getInt(WINDOWING_MODE) == FREEFORM && options.getParcelable(LAUNCH_BOUNDS) == null,
+                "WMShell must place the detached document");
+        options.clear();
         Intent startup = launch(WORKSPACE, -1, NEW_WINDOW);
-        check(WpsDesktopLaunch.prepare(WELCOME, startup, WINDOW, options), "The initial workspace must be handed off");
+        check(WpsDesktopLaunch.prepare(WELCOME, startup, WINDOW, options, false), "The initial workspace must be handed off");
         check(WINDOW.equals(options.getParcelable(LAUNCH_BOUNDS)) && options.getInt(WINDOWING_MODE) == FREEFORM,
                 "The initial workspace must inherit its desktop bounds");
 
         options.clear();
         options.putInt(WINDOWING_MODE, 1);
-        check(!WpsDesktopLaunch.prepare(WORKSPACE, document, WINDOW, options),
+        check(!WpsDesktopLaunch.prepare(WORKSPACE, document, WINDOW, options, false),
                 "An explicit fullscreen request must retain its options");
         check(options.getInt(WINDOWING_MODE) == 1, "An explicit fullscreen request was overwritten");
-        check(!WpsDesktopLaunch.prepare(WORKSPACE, document, null, new Bundle()),
+        check(!WpsDesktopLaunch.prepare(WORKSPACE, document, null, new Bundle(), false),
                 "The desktop handoff must be limited to freeform");
         check(!WpsDesktopLaunch.prepare(WORKSPACE,
-                new Intent().setComponent(new ComponentName("example.other", WORKSPACE)), WINDOW, new Bundle()),
+                new Intent().setComponent(new ComponentName("example.other", WORKSPACE)), WINDOW, new Bundle(), false),
                 "A foreign component must be untouched");
     }
 

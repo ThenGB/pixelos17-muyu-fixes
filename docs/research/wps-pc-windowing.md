@@ -47,7 +47,7 @@ Gunakan pasangan `(sessionId, windowId)` dari PC Frame untuk menautkan tiap jend
 
 Untuk satu title bar WPS di freeform biasa, terapkan kebijakan dekorasi di WMShell khusus pada task dokumen WPS yang sudah memasang pengganti header. Kontrol WPS tetap memakai operasi native untuk drag, resize, maximize/restore, minimize, close, dan fokus. Saat integrasi header gagal aktif, tampilkan kontrol sistem agar task tetap bisa dipindahkan atau ditutup. API publik caption transparan masih menampilkan tombol sistem. Mode full immersive AOSP memakai bounds selayar dan menyediakan header sementara. [Caption Android](https://developer.android.com/develop/adaptive-apps/guides/support-desktop-windowing#customizable-header-insets) · [Dekorasi freeform AOSP](https://android.googlesource.com/platform/frameworks/base/+/eabca05795af9a75de6657b6898ab185d756df1e/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/DesktopModeWindowDecorViewModel.java#1646) · [Desktop immersive AOSP](https://android.googlesource.com/platform/frameworks/base/+/a4dc88d7199beb4416663c581e070c08ff20ace1/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/DesktopImmersiveController.kt)
 
-Saat tombol WPS memaksimalkan task, Weston dapat mempertahankan tinggi work area `3018 px` ketika Android menyediakan viewport `2914 px`. Pada tablet, jendela yang sama menerima ukuran yang cocok setelah di-restore. Uji berikutnya perlu mengukur surface saat maximized dan mengikat work area Weston ke area desktop yang memotong inset sistem.
+Di v1.3.5, Weston bisa mempertahankan work area `3018 px` saat Android menyediakan viewport `2914 px`. V1.3.6 menerbitkan work area Weston hanya setelah daemon mencocokkan ukuran task dengan area desktop Android. Jendela restore tetap memakai Snap per ID. Di tablet dalam orientasi lanskap, task `162` mencapai `[0,60][3200,2015]` dan WPS menerima surface `3200×1850` setelah inset caption dan pembulatan. Log menunjukkan satu pembaruan ukuran work area pada maximize, tanpa pengulangan Snap pada ukuran maximized.
 
 ## Login Xiaomi
 
@@ -55,9 +55,9 @@ Bundel Linux memiliki provider Xiaomi di `libkqingaccountsdk.so`, dengan label `
 
 ## Verifikasi untuk implementasi berikutnya
 
-Pada build WPS yang diuji, **View → New Window** membuat tab dokumen kedua di workspace yang sama. Hitung task Android dan ID PC Frame untuk membuktikan dua jendela mandiri. [Panduan WPS untuk tab dan jendela mandiri](https://help.wps.com/c/software-installation/2089974879076827138-guide-to-using-tab-bar-feature-in-wps-client)
+Pada build WPS yang diuji, **View → New Window** membuat tab di workspace yang sama. Melepas tab dengan drag dari luar jendela pada v1.3.6 membuka Document1 sebagai task `164` dengan ID PC Frame `8`, sementara Document2 tetap pada task `162` dan ID `3`. Resize Document1 menghasilkan area klien Xwayland `1718×1074`. Tombol WPS memaksimalkannya ke `3200×1850`, lalu restore mengembalikan ukuran serta bounds sebelumnya. Document2 bertahan di `2424×1312` selama ketiga tindakan. [Panduan WPS untuk tab dan jendela mandiri](https://help.wps.com/c/software-installation/2089974879076827138-guide-to-using-tab-bar-feature-in-wps-client)
 
-1. Buka dua dokumen WPS dan satu aplikasi Android lain. Pastikan kedua dokumen punya task terpisah dan masing-masing menampilkan satu title bar WPS. Periksa bahwa aplikasi lain tetap punya header sistem.
+1. Buka dua dokumen WPS dan satu aplikasi Android lain. Pastikan masing-masing task dokumen menampilkan satu title bar WPS. Periksa bahwa aplikasi lain tetap punya header sistem.
 2. Pindahkan, resize, maximize dalam work area, lalu restore satu dokumen. Periksa ID task, mode freeform, dan desk tetap sama. Dokumen kedua tetap di tempatnya dan bounds awal kembali.
 3. Buka modal dan menu dekat tepi jendela. Uji posisi, susunan layer, klik, keyboard, dan pemulihan fokus. Reproduksi overlay saat masuk, lalu cocokkan layer yang terlihat dengan transisi Android atau window WPS.
 4. Minimize dan tutup dokumen dengan kontrol WPS. Periksa taskbar, pembersihan popup, serta pemulihan sesi setelah PC Frame terputus.

@@ -104,9 +104,13 @@ public final class MuyuWpsMwHelper {
                             && !WpsDesktopLaunch.DIALOG.equals(targetClass)) return null;
 
                     Rect bounds = getDesktopBounds(source);
-                    if (WpsDesktopLaunch.prepare(sourceClass, intent, bounds, options)) {
+                    PcFrameDesktopState desktop = sDesktopStates.get(source);
+                    boolean independent = bounds != null && WpsDesktopLaunch.DIALOG.equals(targetClass)
+                            && desktop != null && desktop.isIndependentWindow(intent.getIntExtra("window_id", -1));
+                    if (WpsDesktopLaunch.prepare(sourceClass, intent, bounds, options, independent)) {
                         options.putAll(ActivityOptions.makeCustomAnimation(source, 0, 0).toBundle());
-                        Log.i(TAG, "Prepared PC Frame desktop launch for " + targetClass);
+                        Log.i(TAG, "Prepared PC Frame desktop launch for " + intent.getComponent().getClassName()
+                                + (independent ? " (independent window)" : ""));
                     } else if (bounds == null && WpsDesktopLaunch.WELCOME.equals(sourceClass)
                             && WpsDesktopLaunch.WORKSPACE.equals(targetClass)) {
                         // Welcome exits after starting the workspace, so avoid a second launcher animation.

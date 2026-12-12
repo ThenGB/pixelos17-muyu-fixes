@@ -17,7 +17,8 @@ final class WpsDesktopLaunch {
 
     private WpsDesktopLaunch() {}
 
-    static boolean prepare(String source, Intent request, Rect bounds, Bundle options) {
+    static boolean prepare(String source, Intent request, Rect bounds, Bundle options,
+                           boolean independentSurface) {
         if (bounds == null || options == null) return false;
         int requestedMode = options.getInt(WINDOWING_MODE);
         if (requestedMode != 0 && requestedMode != FREEFORM) return false;
@@ -26,11 +27,16 @@ final class WpsDesktopLaunch {
         if (target == null || !PACKAGE.equals(target.getPackageName())) return false;
         String activity = target.getClassName();
         boolean fromWorkspace = WORKSPACE.equals(source) || DIALOG.equals(source);
-        boolean hasWindowId = request.hasExtra("window_id");
+        boolean hasWindowId = request.getIntExtra("window_id", -1) > 0;
         if (DIALOG.equals(activity) && fromWorkspace && hasWindowId
                 && (request.getFlags() & Intent.FLAG_ACTIVITY_NEW_TASK) == 0) {
-            request.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);
-            return true;
+            if (!independentSurface || !WORKSPACE.equals(source)) {
+                request.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);
+                return true;
+            }
+            request.setComponent(new ComponentName(PACKAGE, WORKSPACE));
+            request.addFlags(NEW_WINDOW | Intent.FLAG_ACTIVITY_NEW_DOCUMENT);
+            activity = WORKSPACE;
         }
 
         if (!WORKSPACE.equals(activity) || (!WELCOME.equals(source) && !fromWorkspace)) return false;

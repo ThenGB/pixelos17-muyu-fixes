@@ -68,10 +68,10 @@ static void check_viewport_routing() {
     g_rdp_uid = getuid();
     assert(handle_rail_session(rdp[0], "-42"));
     assert(!store_workarea("SNAP -42 3 1200 840"));
-    assert(strcmp(handle_desktop_state(launcher[0], "101 -42 3 restore 1200 840 1"), "SNAP\n") == 0);
-    assert(strcmp(handle_desktop_state(launcher[0], "103 -91 3 restore 1280 880 1"), "OK\n") == 0);
-    assert(strcmp(handle_desktop_state(launcher[0], "104 -42 4 restore 310 840 1"), "ERR\n") == 0);
-    assert(strcmp(handle_desktop_state(launcher[0], "101 -42 3 restore 1200 840 0"), "SNAP\n") == 0);
+    assert(strcmp(handle_desktop_state(launcher[0], "101 -42 3 restore 1200 840 1 1200 944"), "SNAP\n") == 0);
+    assert(strcmp(handle_desktop_state(launcher[0], "103 -91 3 restore 1280 880 1 1280 984"), "OK\n") == 0);
+    assert(strcmp(handle_desktop_state(launcher[0], "104 -42 4 restore 310 840 1 310 944"), "ERR\n") == 0);
+    assert(strcmp(handle_desktop_state(launcher[0], "101 -42 3 restore 1200 840 0 1200 944"), "SNAP\n") == 0);
     assert(store_workarea("1280x880"));
     char buffer[128] = {};
     ssize_t len = recv(rdp[1], buffer, sizeof(buffer) - 1, MSG_DONTWAIT);
@@ -79,6 +79,22 @@ static void check_viewport_routing() {
     memset(buffer, 0, sizeof(buffer));
     len = recv(legacy[1], buffer, sizeof(buffer) - 1, MSG_DONTWAIT);
     assert(len > 0 && strcmp(buffer, "0x0\n") == 0);
+
+    auto *entry = find_desktop_window(101);
+    assert(entry);
+    entry->has_requested_resize = true;
+    entry->requested_maximized = true;
+    g_desktop_area_width = 1200;
+    g_desktop_area_height = 840;
+    assert(route_viewport(*entry, true));
+    assert(recv(rdp[1], buffer, sizeof(buffer), MSG_DONTWAIT) == -1 && errno == EAGAIN);
+
+    entry->requested_maximized = false;
+    assert(route_viewport(*entry, true));
+    memset(buffer, 0, sizeof(buffer));
+    len = recv(rdp[1], buffer, sizeof(buffer) - 1, MSG_DONTWAIT);
+    assert(len > 0 && strcmp(buffer, "SNAP -42 3 1200 840\n") == 0);
+
     assert(strcmp(handle_desktop_state(launcher[0], "101 -42 3 off"), "OK\n") == 0);
     memset(buffer, 0, sizeof(buffer));
     len = recv(legacy[1], buffer, sizeof(buffer) - 1, MSG_DONTWAIT);

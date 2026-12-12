@@ -195,8 +195,10 @@ static void send_workarea_locked(void *rail, int w, int h, bool force) {
     *reinterpret_cast<int16_t *>(sysparam + 0x1e) = static_cast<int16_t>(h);
 
     uint32_t rc = client_sysparam(rail, sysparam);
-    g_last_workarea_w = w;
-    g_last_workarea_h = h;
+    if (rc == 0) {
+        g_last_workarea_w = w;
+        g_last_workarea_h = h;
+    }
     LOGI("RAIL SPI_SETWORKAREA -> 0,0,%d,%d (output=%dx%d, rc=%u)",
          w, h, g_output_dim, g_output_dim, rc);
 }
@@ -332,7 +334,14 @@ static void apply_viewport_message(const char *line) {
     long long session;
     int window, width, height;
     char extra;
-    if (sscanf(line, "SNAP %20lld %9d %4d %4d %c", &session, &window, &width, &height, &extra) == 4) {
+    if (sscanf(line, "WORKAREA %20lld %4d %4d %c", &session, &width, &height, &extra) == 3) {
+        if (session == 0 || width < 320 || height < 240) return;
+        pthread_mutex_lock(&g_rail_mtx);
+        if (session == supported_snap_session_locked()) {
+            send_workarea_locked(g_active_rail, width, height, false);
+        }
+        pthread_mutex_unlock(&g_rail_mtx);
+    } else if (sscanf(line, "SNAP %20lld %9d %4d %4d %c", &session, &window, &width, &height, &extra) == 4) {
         if (session == 0 || window <= 0 || width < 320 || height < 240) return;
         pthread_mutex_lock(&g_rail_mtx);
         if (session == supported_snap_session_locked() && width <= g_output_dim && height <= g_output_dim) {

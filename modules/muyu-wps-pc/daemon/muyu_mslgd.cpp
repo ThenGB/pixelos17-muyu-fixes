@@ -34,6 +34,8 @@ static uid_t g_rdp_uid = static_cast<uid_t>(-1);
 static long long g_snap_session = 0;
 static pid_t g_snap_pid = 0;
 static bool g_snap_active = false;
+static int g_desktop_area_width = 0;
+static int g_desktop_area_height = 0;
 
 struct DesktopWindowState {
     int task;
@@ -46,6 +48,8 @@ struct DesktopWindowState {
     bool requested_maximized;
     int viewport_width;
     int viewport_height;
+    int task_width;
+    int task_height;
 };
 
 static DesktopWindowState g_desktop_windows[16];
@@ -149,20 +153,40 @@ static void update_snap_mode() {
     }
     if (g_snap_active == active) return;
     g_snap_active = active;
+    g_desktop_area_width = 0;
+    g_desktop_area_height = 0;
     // RAIL Snap fits each document. The legacy X11 monitor must discard its global viewport.
     if (!active && !g_mw_size[0]) return;
     broadcast_workarea();
 }
 
+static bool is_maximized_viewport(const DesktopWindowState &entry);
+
 static bool route_viewport(const DesktopWindowState &entry, bool needs_resize) {
     if (entry.session != g_snap_session || !entry.viewport_width) return false;
-    char msg[96];
-    snprintf(msg, sizeof(msg), "SNAP %lld %d %d %d\n",
-             entry.session, entry.window, entry.viewport_width, entry.viewport_height);
+    const bool maximized = entry.has_requested_resize ? entry.requested_maximized : entry.maximized;
+    const bool same_area = entry.viewport_width == g_desktop_area_width
+            && entry.viewport_height == g_desktop_area_height;
+    const bool update_area = needs_resize && maximized && !same_area && is_maximized_viewport(entry);
+
+    char msg[96] = "";
+    if (update_area) {
+        snprintf(msg, sizeof(msg), "WORKAREA %lld %d %d\n",
+                 entry.session, entry.viewport_width, entry.viewport_height);
+    } else if (needs_resize && !(maximized && same_area)) {
+        snprintf(msg, sizeof(msg), "SNAP %lld %d %d %d\n",
+                 entry.session, entry.window, entry.viewport_width, entry.viewport_height);
+    }
     for (int i = g_mw_sub_count - 1; i >= 0; --i) {
         const auto &sub = g_mw_subs[i];
         if (sub.rail_pid != g_snap_pid) continue;
-        if (!needs_resize || send_viewport_line(sub.fd, msg)) return true;
+        if (!msg[0] || send_viewport_line(sub.fd, msg)) {
+            if (update_area) {
+                g_desktop_area_width = entry.viewport_width;
+                g_desktop_area_height = entry.viewport_height;
+            }
+            return true;
+        }
         close(sub.fd);
         --g_mw_sub_count;
         memmove(&g_mw_subs[i], &g_mw_subs[i + 1],
@@ -183,6 +207,10 @@ static bool handle_rail_session(int client, const char *args) {
         g_snap_pid = 0;
         g_snap_session = 0;
     } else {
+        if (g_snap_pid != pid || g_snap_session != session) {
+            g_desktop_area_width = 0;
+            g_desktop_area_height = 0;
+        }
         g_snap_pid = pid;
         g_snap_session = session;
     }
@@ -433,6 +461,10 @@ struct Bounds {
 
     int width() const { return right - left; }
     int height() const { return bottom - top; }
+
+    bool operator==(const Bounds &other) const {
+        return left == other.left && top == other.top && right == other.right && bottom == other.bottom;
+    }
 };
 
 static bool parse_bounds(const char *text, Bounds *out) {
@@ -515,6 +547,16 @@ static void exclude_system_bars(Bounds *work_area) {
     pclose(display);
 }
 
+static bool is_maximized_viewport(const DesktopWindowState &entry) {
+    // Match WMShell's actual desktop work area before touching the session-wide RAIL area.
+    // A restored document owns only its surface geometry, even while a maximize is pending.
+    Bounds current, work_area;
+    if (find_wps_desktop_task(entry.task, &current, &work_area) != entry.task) return false;
+    exclude_system_bars(&work_area);
+    return current == work_area && entry.task_width == current.width()
+            && entry.task_height == current.height();
+}
+
 static pid_t resize_wps_desktop(int wanted_task, bool maximize) {
     pid_t worker = fork();
     if (worker != 0) return worker;
@@ -533,8 +575,7 @@ static pid_t resize_wps_desktop(int wanted_task, bool maximize) {
     char saved_file[64];
     snprintf(saved_file, sizeof(saved_file), "/dev/.muyu_wps_restore_bounds.%d", task);
     if (maximize) {
-        if (current.left == target.left && current.top == target.top
-                && current.right == target.right && current.bottom == target.bottom) _exit(0);
+        if (current == target) _exit(0);
         int fd = open(saved_file, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
         FILE *saved = fd >= 0 ? fdopen(fd, "w") : nullptr;
         if (fd >= 0 && saved == nullptr) close(fd);
@@ -615,13 +656,16 @@ static const char *handle_desktop_state(int client, const char *args) {
     if (!peer_with_uid(client, g_launcher_uid, &launcher)) return "ERR\n";
 
     int task, window, width = 0, height = 0, needs_resize = 0, state_end = 0;
+    int task_width = 0, task_height = 0;
     long long session;
     char state[8], extra;
     if (sscanf(args, "%9d %20lld %9d %7s%n", &task, &session, &window, state, &state_end) != 4
             || task <= 0 || session == 0 || window <= 0) return "ERR\n";
     if (args[state_end] != '\0' &&
-            (sscanf(args + state_end, " %4d %4d %1d %c", &width, &height, &needs_resize, &extra) != 3
-             || width < 320 || width > 8192 || height < 240 || height > 8192
+            (sscanf(args + state_end, " %4d %4d %1d %4d %4d %c",
+                    &width, &height, &needs_resize, &task_width, &task_height, &extra) != 5
+             || width < 320 || task_width < width || task_width > 8192
+             || height < 240 || task_height < height || task_height > 8192
              || (needs_resize != 0 && needs_resize != 1))) return "ERR\n";
 
     DesktopWindowState *entry = find_desktop_window(task);
@@ -645,7 +689,7 @@ static const char *handle_desktop_state(int client, const char *args) {
             }
         }
         if (!entry) return "ERR\n";
-        *entry = {task, session, window, launcher, 0, maximize, false, false, 0, 0};
+        *entry = {task, session, window, launcher, 0, maximize, false, false, 0, 0, 0, 0};
         LOGI("Bound PC Frame window %d to Android desktop task %d", window, task);
     } else if (entry->maximized != maximize) {
         if (!request_desktop_resize(entry, task, maximize)) return "ERR\n";
@@ -655,6 +699,8 @@ static const char *handle_desktop_state(int client, const char *args) {
     }
     entry->viewport_width = width;
     entry->viewport_height = height;
+    entry->task_width = task_width;
+    entry->task_height = task_height;
     update_snap_mode();
     return route_viewport(*entry, needs_resize != 0) ? "SNAP\n" : "OK\n";
 }
@@ -787,6 +833,8 @@ int main(int argc, char **argv) {
             } else if (strcmp(buf, "SUB_RAIL") == 0) {
                 pid_t pid;
                 if (peer_with_uid(cli, g_rdp_uid, &pid)) {
+                    g_desktop_area_width = 0;
+                    g_desktop_area_height = 0;
                     add_mw_subscriber(cli, pid);
                     keep_open = true;
                 }

@@ -1,6 +1,7 @@
 package com.muyu.wps;
 
 import android.app.Activity;
+import android.graphics.Rect;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.Handler;
@@ -89,6 +90,31 @@ final class PcFrameDesktopState implements Runnable {
         unregister();
     }
 
+    boolean isIndependentWindow(int candidateId) {
+        if (candidateId <= 0) return false;
+        try {
+            Object owner = surfaceInfo.get(activity);
+            if (owner == null || windowId.getInt(owner) == candidateId) return false;
+
+            // WpsLauncher 505 keeps the Binder-supplied metadata even when it picks DialogActivity
+            // based on the surface width. Use the original PC Frame classification instead.
+            Class<?> manager = activity.getClassLoader().loadClass("b2.h");
+            Object instance = manager.getMethod("M").invoke(null);
+            if (instance == null) return false;
+            Object candidate = manager.getMethod("V", int.class).invoke(instance, candidateId);
+            if (candidate == null || windowId.getInt(candidate) != candidateId) return false;
+            long session = sessionId.getLong(candidate);
+            Class<?> info = surfaceInfo.getType();
+            return session != 0 && session == sessionId.getLong(owner)
+                    && !info.getField("g").getBoolean(candidate)  // isPopWindow
+                    && !info.getField("j").getBoolean(candidate)  // isModal
+                    && railWidth.getInt(candidate) >= 320 && railHeight.getInt(candidate) >= 240;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            Log.w(TAG, "PC Frame launch metadata unavailable", e);
+            return false;
+        }
+    }
+
     boolean ownsViewport() {
         return ownsViewport;
     }
@@ -100,16 +126,17 @@ final class PcFrameDesktopState implements Runnable {
             stop();
             return;
         }
-        if (host.getWindowVisibility() == View.VISIBLE && activity.isInMultiWindowMode()
-                && MuyuWpsMwHelper.getDesktopBounds(activity) != null) {
-            sample();
+        Rect desktop = host.getWindowVisibility() == View.VISIBLE
+                ? MuyuWpsMwHelper.getDesktopBounds(activity) : null;
+        if (desktop != null) {
+            sample(desktop);
         } else {
             unregister();
         }
         if (started) main.postDelayed(this, SAMPLE_INTERVAL_MS);
     }
 
-    private void sample() {
+    private void sample(Rect desktop) {
         try {
             Object info = surfaceInfo.get(activity);
             if (info == null) return;
@@ -128,7 +155,8 @@ final class PcFrameDesktopState implements Runnable {
             boolean fits = railLeft.getInt(info) == 0 && railTop.getInt(info) == 0
                     && railWidth.getInt(info) == width && railHeight.getInt(info) == height;
             String viewport = width >= 320 && width <= 8192 && height >= 240 && height <= 8192
-                    ? " " + width + " " + height + (fits ? " 0" : " 1") : "";
+                    ? " " + width + " " + height + (fits ? " 0 " : " 1 ")
+                            + desktop.width() + " " + desktop.height() : "";
             String command = command(state + viewport);
             if (inFlight || (command.equals(acknowledged)
                     && SystemClock.uptimeMillis() < nextRefreshAt)) return;

@@ -36,12 +36,16 @@ public final class MuyuWpsSysUiHelper {
     private static final String TAG = "MuyuWpsSysUi";
     private static final String WPS_PACKAGE = "com.xiaomi.wpslauncher";
     private static final String WPS_WELCOME = "com.xiaomi.wpslauncher.Welcome";
+    private static final String WPS_WORKSPACE =
+            "com.xiaomi.mslglibrary.presentation.LinuxVirtualActivity";
+    private static final String WPS_DIALOG =
+            "com.xiaomi.mslg.wpspad.multiwindow.WPSDialogActivity";
     private static final String DECOR_VM_CLASS =
             "com.android.wm.shell.windowdecor.DesktopModeWindowDecorViewModel";
     private static final int WINDOWING_MODE_FULLSCREEN = 1;
     private static final int WINDOWING_MODE_FREEFORM = 5;
-    private static final Set<Integer> sAutoMovedTaskIds =
-            Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final long AUTO_MOVE_COOLDOWN_MS = 2000L;
+    private static final ConcurrentHashMap<Integer, Long> sLastAutoMoveMs = new ConcurrentHashMap<>();
     private static final int MAX_BFS_NODES = 15000;
     private static final int MAX_BFS_DEPTH = 14;
 
@@ -465,17 +469,15 @@ public final class MuyuWpsSysUiHelper {
                         hasWps = true;
                         int mode = getTaskWindowingMode(info);
                         if (mode == WINDOWING_MODE_FULLSCREEN) {
-                            String clsName = comp.getClassName();
-                            if (taskId > 0 && desktopTasksController != null
-                                    && !WPS_WELCOME.equals(clsName)
-                                    && sAutoMovedTaskIds.add(taskId)) {
-                                fallbackHandler.post(() -> moveTaskToDesktop(desktopTasksController, taskId, clsName));
+                            maybeAutoMoveToDesktop(desktopTasksController, fallbackHandler, taskId, info, comp.getClassName());
+                        } else if (mode == WINDOWING_MODE_FREEFORM) {
+                            sLastAutoMoveMs.remove(taskId);
+                            if (hasActiveCaptionController(defaultDecor)) {
+                                Handler h = getDecorHandler(defaultDecor);
+                                if (h == null) h = fallbackHandler;
+                                final Object decorRef = defaultDecor;
+                                h.post(() -> suppressCaption(decorRef, taskOrganizer));
                             }
-                        } else if (mode == WINDOWING_MODE_FREEFORM && hasActiveCaptionController(defaultDecor)) {
-                            Handler h = getDecorHandler(defaultDecor);
-                            if (h == null) h = fallbackHandler;
-                            final Object decorRef = defaultDecor;
-                            h.post(() -> suppressCaption(decorRef, taskOrganizer));
                         }
                     }
                 } catch (Throwable ignored) {}
@@ -506,15 +508,11 @@ public final class MuyuWpsSysUiHelper {
                 ensureGuardScheduled();
                 int mode = getTaskWindowingMode(info);
                 if (mode == WINDOWING_MODE_FULLSCREEN) {
-                    String clsName = comp.getClassName();
-                    if (taskId > 0 && desktopTasksController != null
-                            && !WPS_WELCOME.equals(clsName)
-                            && sAutoMovedTaskIds.add(taskId)) {
-                        fallbackHandler.post(() -> moveTaskToDesktop(desktopTasksController, taskId, clsName));
-                    }
+                    maybeAutoMoveToDesktop(desktopTasksController, fallbackHandler, taskId, info, comp.getClassName());
                     return;
                 }
                 if (mode == WINDOWING_MODE_FREEFORM) {
+                    sLastAutoMoveMs.remove(taskId);
                     // Do NOT skip when captionController is currently null: get() is called
                     // right BEFORE DefaultWindowDecoration.relayout() recreates captionController!
                     Handler h = getDecorHandler(defaultDecor);
@@ -774,6 +772,90 @@ public final class MuyuWpsSysUiHelper {
         t.start();
     }
 
+    private static boolean isEligibleForDesktopAutoMove(ActivityManager.RunningTaskInfo info, String clsName) {
+        if (!WPS_WORKSPACE.equals(clsName) && !WPS_DIALOG.equals(clsName)) {
+            return false;
+        }
+        try {
+            Field visField = findField(info.getClass(), "isVisible");
+            if (visField != null) {
+                visField.setAccessible(true);
+                if (Boolean.FALSE.equals(visField.get(info))) {
+                    return false;
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Field transField = findField(info.getClass(), "isTopActivityTransparent");
+            if (transField != null) {
+                transField.setAccessible(true);
+                if (Boolean.TRUE.equals(transField.get(info))) {
+                    return false;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return true;
+    }
+
+    private static void maybeAutoMoveToDesktop(final Object desktopTasksController,
+                                               final Handler fallbackHandler,
+                                               final int taskId,
+                                               final ActivityManager.RunningTaskInfo info,
+                                               final String clsName) {
+        if (taskId <= 0 || desktopTasksController == null) return;
+        if (!isEligibleForDesktopAutoMove(info, clsName)) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        Long prev = sLastAutoMoveMs.get(taskId);
+        if (prev != null && now - prev < AUTO_MOVE_COOLDOWN_MS) return;
+        if (sLastAutoMoveMs.size() > 64) {
+            sLastAutoMoveMs.clear();
+        }
+        sLastAutoMoveMs.put(taskId, now);
+        fallbackHandler.post(() -> moveTaskToDesktop(desktopTasksController, taskId, clsName));
+    }
+
+    private static void handleResizeTask(WpsCaptionSparseArray wrapped, Object taskOrganizer,
+                                         int taskId, int targetW, int targetH) {
+        if (targetW < 160 || targetH < 120) return;
+        try {
+            Object wrapper = wrapped.getRaw(taskId);
+            if (wrapper == null) return;
+            Object defaultDecor = unwrapDefaultDecoration(wrapper);
+            if (defaultDecor == null) return;
+            ActivityManager.RunningTaskInfo info = getDecorTaskInfo(defaultDecor);
+            if (info == null || getTaskWindowingMode(info) != WINDOWING_MODE_FREEFORM) return;
+            Object token = getTaskToken(info);
+            Rect[] bm = getTaskBoundsAndMax(info);
+            if (token == null || bm == null) return;
+
+            ensureDragReflectionCached(taskOrganizer);
+            Rect bounds = bm[0];
+            Rect maxBounds = bm[1];
+            int statusH = Math.max(60, Math.min(120, bounds.top > 0 && bounds.top <= 120 ? bounds.top : 60));
+            int navH = 121;
+            Rect workArea = new Rect(0, statusH, maxBounds.width(), Math.max(statusH + 400, maxBounds.height() - navH));
+
+            int w = Math.min(targetW, Math.max(160, workArea.width() - 32)) & ~1;
+            int h = Math.min(targetH, Math.max(120, workArea.height() - 32)) & ~1;
+            if (Math.abs(bounds.width() - w) <= 4 && Math.abs(bounds.height() - h) <= 4) {
+                return;
+            }
+            int cx = bounds.centerX();
+            int cy = bounds.centerY();
+            int left = clampInt(cx - w / 2, workArea.left + 16, Math.max(workArea.left + 16, workArea.right - 16 - w));
+            int top = clampInt(cy - h / 2, workArea.top + 16, Math.max(workArea.top + 16, workArea.bottom - 16 - h));
+            Rect newBounds = new Rect(left, top, left + w, top + h);
+
+            Object wct = sCachedWctCtor.newInstance();
+            sCachedWctSetBounds.invoke(wct, token, newBounds);
+            sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
+            Log.i(TAG, "Resized WPS freeform popup task " + taskId + " to " + newBounds
+                    + " (requested " + targetW + "x" + targetH + ")");
+        } catch (Throwable e) {
+            Log.w(TAG, "handleResizeTask failed for task " + taskId + ": " + e);
+        }
+    }
+
     private static void runDragSocketLoop(final WpsCaptionSparseArray wrapped,
                                           final Object taskOrganizer,
                                           final Handler shellHandler) {
@@ -807,6 +889,8 @@ public final class MuyuWpsSysUiHelper {
                             handleDragMove(taskId, dx, dy);
                         } else if ("DRAG_END".equals(verb)) {
                             handleDragEnd(taskOrganizer, shellHandler, taskId, dx, dy);
+                        } else if ("RESIZE_TASK".equals(verb)) {
+                            handleResizeTask(wrapped, taskOrganizer, taskId, dx, dy);
                         }
                     });
                 }

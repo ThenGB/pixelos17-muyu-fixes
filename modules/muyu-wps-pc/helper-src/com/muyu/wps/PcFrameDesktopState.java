@@ -8,11 +8,13 @@ import android.os.Handler;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
+import android.view.WindowManager;
 
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
@@ -34,14 +36,26 @@ final class PcFrameDesktopState implements Runnable {
     private final Field surfaceInfo;
     private final Field sessionId;
     private final Field windowId;
+    private final Field popWindow;
+    private final Field modal;
     private final Field maximized;
     private final Field railLeft;
     private final Field railTop;
     private final Field railWidth;
     private final Field railHeight;
+    private final Field activeWinField;
+    private final Method sendWinFocusMethod;
 
     private long activeSession;
     private int activeWindow;
+    private boolean knownPopupOrModal;
+    private int lastAutoFitWindow;
+    private int lastAutoFitRailW;
+    private int lastAutoFitRailH;
+    private long lastResizeReqMs;
+    private int lastHostW;
+    private int lastHostH;
+    private boolean userResizedPopup;
     private String acknowledged;
     private long nextRefreshAt;
     private long generation;
@@ -62,11 +76,25 @@ final class PcFrameDesktopState implements Runnable {
         Class<?> info = surfaceInfo.getType();
         sessionId = info.getField("a");
         windowId = info.getField("b");
+        popWindow = info.getField("g");
+        modal = info.getField("j");
         maximized = info.getField("k");
         railLeft = info.getField("c");
         railTop = info.getField("d");
         railWidth = info.getField("e");
         railHeight = info.getField("f");
+
+        Field awf = null;
+        Method swfm = null;
+        try {
+            Class<?> libRdpCls = activity.getClassLoader().loadClass("a2.a");
+            awf = libRdpCls.getField("c");
+            swfm = libRdpCls.getMethod("f", long.class, int.class, boolean.class);
+        } catch (Throwable t) {
+            Log.w(TAG, "LibFreeRDP focus bridge unavailable", t);
+        }
+        activeWinField = awf;
+        sendWinFocusMethod = swfm;
     }
 
     static PcFrameDesktopState attach(Activity activity, View host, Handler main) {
@@ -91,19 +119,23 @@ final class PcFrameDesktopState implements Runnable {
         unregister();
     }
 
+    private Object lookupCandidateSurface(int candidateId) throws ReflectiveOperationException {
+        Class<?> manager = activity.getClassLoader().loadClass("b2.h");
+        Object instance = manager.getMethod("M").invoke(null);
+        if (instance == null) return null;
+        Object candidate = manager.getMethod("V", int.class).invoke(instance, candidateId);
+        if (candidate == null || windowId.getInt(candidate) != candidateId) return null;
+        return candidate;
+    }
+
     boolean isIndependentWindow(int candidateId) {
         if (candidateId <= 0) return false;
         try {
             Object owner = surfaceInfo.get(activity);
             if (owner != null && windowId.getInt(owner) == candidateId) return false;
 
-            // WpsLauncher 505 keeps the Binder-supplied metadata even when it picks DialogActivity
-            // based on the surface width. Use the original PC Frame classification instead.
-            Class<?> manager = activity.getClassLoader().loadClass("b2.h");
-            Object instance = manager.getMethod("M").invoke(null);
-            if (instance == null) return false;
-            Object candidate = manager.getMethod("V", int.class).invoke(instance, candidateId);
-            if (candidate == null || windowId.getInt(candidate) != candidateId) return false;
+            Object candidate = lookupCandidateSurface(candidateId);
+            if (candidate == null) return false;
             long session = sessionId.getLong(candidate);
             if (session == 0) return false;
             if (owner != null) {
@@ -111,10 +143,8 @@ final class PcFrameDesktopState implements Runnable {
                 if (ownerSession != 0 && session != ownerSession) return false;
             }
 
-            Class<?> info = surfaceInfo.getType();
-            boolean isPopWindow = info.getField("g").getBoolean(candidate);
-            boolean isModal = info.getField("j").getBoolean(candidate);
-
+            boolean isPopWindow = popWindow.getBoolean(candidate);
+            boolean isModal = modal.getBoolean(candidate);
             int w = railWidth.getInt(candidate);
             int h = railHeight.getInt(candidate);
             // Separate all top-level windows and pop-ups (including modal dialogs like Login/Settings
@@ -130,6 +160,96 @@ final class PcFrameDesktopState implements Runnable {
         }
     }
 
+    /**
+     * Returns centered freeform launch bounds matching the natural X11 size for pop-up / modal
+     * windows so WMShell does not stretch them to the wide default desktop window size.
+     */
+    Rect getPopupLaunchBounds(int candidateId, Activity source) {
+        if (candidateId <= 0 || source == null) return null;
+        try {
+            Object candidate = lookupCandidateSurface(candidateId);
+            if (candidate == null) return null;
+            boolean isPop = popWindow.getBoolean(candidate);
+            boolean isMod = modal.getBoolean(candidate);
+            int w = railWidth.getInt(candidate);
+            int h = railHeight.getInt(candidate);
+            if ((!isPop && !isMod) || w < 160 || h < 120) return null;
+
+            Rect workArea = computeWorkArea(source);
+            int tw = Math.min(w, Math.max(160, workArea.width() - 32)) & ~1;
+            int th = Math.min(h, Math.max(120, workArea.height() - 32)) & ~1;
+            Rect parentBounds = MuyuWpsMwHelper.getDesktopBounds(source);
+            int cx = parentBounds != null ? parentBounds.centerX() : workArea.centerX();
+            int cy = parentBounds != null ? parentBounds.centerY() : workArea.centerY();
+            int minLeft = workArea.left + 16;
+            int maxLeft = Math.max(minLeft, workArea.right - 16 - tw);
+            int minTop = workArea.top + 16;
+            int maxTop = Math.max(minTop, workArea.bottom - 16 - th);
+            int left = Math.max(minLeft, Math.min(maxLeft, cx - tw / 2));
+            int top = Math.max(minTop, Math.min(maxTop, cy - th / 2));
+            Rect r = new Rect(left, top, left + tw, top + th);
+            Log.i(TAG, "getPopupLaunchBounds(" + candidateId + "): natural=" + w + "x" + h + " -> " + r);
+            return r;
+        } catch (Throwable e) {
+            Log.w(TAG, "getPopupLaunchBounds failed", e);
+            return null;
+        }
+    }
+
+    private static Rect computeWorkArea(Activity act) {
+        try {
+            Object metrics = WindowManager.class.getMethod("getMaximumWindowMetrics")
+                    .invoke(act.getWindowManager());
+            Rect full = (Rect) metrics.getClass().getMethod("getBounds").invoke(metrics);
+            int top = Math.max(64, Math.min(120, full.height() / 24));
+            int bottom = Math.max(top + 400, full.height() - 128);
+            return new Rect(full.left, full.top + top, full.right, bottom);
+        } catch (Throwable ignored) {
+            return new Rect(0, 72, 3200, 2008);
+        }
+    }
+
+    /**
+     * Ensures Weston's active/topmost X11 window matches this Android task's PC Frame window
+     * synchronously before pointer/touch events are dispatched to SessionView.
+     */
+    void ensureWindowActivated(boolean force) {
+        if (activeWinField == null || sendWinFocusMethod == null) return;
+        try {
+            long session = activeSession;
+            int win = activeWindow;
+            Object info = surfaceInfo.get(activity);
+            if (info != null) {
+                long s = sessionId.getLong(info);
+                int w = windowId.getInt(info);
+                if (s != 0 && w > 0) {
+                    session = s;
+                    win = w;
+                }
+            }
+            if (session == 0 || win <= 0) return;
+            int curActive = activeWinField.getInt(null);
+            if (force || curActive != win) {
+                sendWinFocusMethod.invoke(null, session, win, Boolean.TRUE);
+                if (curActive != win) {
+                    Log.i(TAG, "Activated PC Frame window " + win + " (was " + curActive + ") on task " + taskId);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    Object getSurfaceInfo() {
+        try {
+            return surfaceInfo.get(activity);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    Field getModalField() {
+        return modal;
+    }
+
     boolean ownsViewport() {
         return ownsViewport;
     }
@@ -140,10 +260,13 @@ final class PcFrameDesktopState implements Runnable {
     private boolean moveScheduled;
 
     boolean isModalWindow() {
+        if (knownPopupOrModal) return true;
         try {
             Object info = surfaceInfo.get(activity);
             if (info == null) return false;
-            return surfaceInfo.getType().getField("j").getBoolean(info);
+            boolean res = modal.getBoolean(info) || popWindow.getBoolean(info);
+            if (res) knownPopupOrModal = true;
+            return res;
         } catch (Throwable ignored) {
             return false;
         }
@@ -202,6 +325,12 @@ final class PcFrameDesktopState implements Runnable {
         }
         final String cmd = "DRAG_END " + taskId + " " + dx + " " + dy + "\n";
         DRAG_IO.execute(() -> exchange(cmd));
+    }
+
+    void requestResizeTask(final int targetW, final int targetH) {
+        if (targetW < 160 || targetH < 120) return;
+        final String cmd = "RESIZE_TASK " + taskId + " " + targetW + " " + targetH + "\n";
+        IO.execute(() -> exchange(cmd));
     }
 
     void requestMoveBy(final int dx, final int dy) {
@@ -281,15 +410,63 @@ final class PcFrameDesktopState implements Runnable {
                 unregister();
                 activeSession = session;
                 activeWindow = window;
+                knownPopupOrModal = false;
+                userResizedPopup = false;
+                lastAutoFitWindow = 0;
+                lastAutoFitRailW = 0;
+                lastAutoFitRailH = 0;
+                lastHostW = 0;
+                lastHostH = 0;
             }
+            if (popWindow.getBoolean(info) || modal.getBoolean(info)) {
+                knownPopupOrModal = true;
+            }
+
             int width = host.getWidth() & ~1;
             int height = host.getHeight() & ~1;
+            int rl = railLeft.getInt(info);
+            int rt = railTop.getInt(info);
+            int rw = railWidth.getInt(info);
+            int rh = railHeight.getInt(info);
             String state = maximized.getBoolean(info) ? "max" : "restore";
+
+            // Detect user manual resize of a pop-up after initial auto-fit settles
+            if (knownPopupOrModal && lastAutoFitWindow == window
+                    && lastHostW > 0 && lastHostH > 0
+                    && (Math.abs(width - lastHostW) > 8 || Math.abs(height - lastHostH) > 8)
+                    && (SystemClock.uptimeMillis() - lastResizeReqMs > 1200L)) {
+                userResizedPopup = true;
+            }
+
+            boolean deferSnapForPopup = false;
+            if (knownPopupOrModal && !userResizedPopup && rw >= 160 && rh >= 120) {
+                Rect workArea = computeWorkArea(activity);
+                int targetW = Math.min(rw, Math.max(160, workArea.width() - 32)) & ~1;
+                int targetH = Math.min(rh, Math.max(120, workArea.height() - 32)) & ~1;
+                boolean sizeMismatch = Math.abs(width - targetW) > 6 || Math.abs(height - targetH) > 6;
+                if (sizeMismatch && (lastAutoFitWindow != window
+                        || rw != lastAutoFitRailW || rh != lastAutoFitRailH)) {
+                    lastAutoFitWindow = window;
+                    lastAutoFitRailW = rw;
+                    lastAutoFitRailH = rh;
+                    lastResizeReqMs = SystemClock.uptimeMillis();
+                    Log.i(TAG, "Auto-fitting popup task " + taskId + " (win=" + window
+                            + ") from " + width + "x" + height + " to natural " + targetW + "x" + targetH);
+                    requestResizeTask(targetW, targetH);
+                    deferSnapForPopup = true;
+                } else if (rl == 0 && rt == 0 && (rw < width - 6 || rh < height - 6)) {
+                    // Never stretch a fixed-size popup wider/taller than its natural X11 size.
+                    deferSnapForPopup = true;
+                }
+            }
+            lastHostW = width;
+            lastHostH = height;
+
             // Keep Weston RAIL surface anchored at (0, 0) within each Android task so
             // touch input coordinates in SessionView map 1:1 without desktop offset drift.
-            boolean fits = railLeft.getInt(info) == 0 && railTop.getInt(info) == 0
-                    && railWidth.getInt(info) == width && railHeight.getInt(info) == height;
-            String viewport = width >= 320 && width <= 8192 && height >= 240 && height <= 8192
+            boolean fits = deferSnapForPopup
+                    || (rl == 0 && rt == 0 && rw == width && rh == height);
+            String viewport = width >= 160 && width <= 8192 && height >= 120 && height <= 8192
                     ? " " + width + " " + height + (fits ? " 0 " : " 1 ")
                             + desktop.width() + " " + desktop.height() : "";
             String command = command(state + viewport);
@@ -329,6 +506,8 @@ final class PcFrameDesktopState implements Runnable {
         String command = command("off");
         activeWindow = 0;
         activeSession = 0;
+        knownPopupOrModal = false;
+        userResizedPopup = false;
         generation++;
         acknowledged = null;
         ownsViewport = false;

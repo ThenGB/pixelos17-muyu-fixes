@@ -18,7 +18,7 @@ final class WpsDesktopLaunch {
     private WpsDesktopLaunch() {}
 
     static boolean prepare(String source, Intent request, Rect bounds, Bundle options,
-                           boolean independentSurface) {
+                           boolean independentSurface, boolean forceBounds) {
         if (bounds == null) return false;
         if (options != null) {
             int requestedMode = options.getInt(WINDOWING_MODE);
@@ -50,9 +50,10 @@ final class WpsDesktopLaunch {
         if (options != null) {
             options.putInt(WINDOWING_MODE, FREEFORM);
             // The launcher uses both flags when PC Frame opens an independent document.
-            // In desktop mode WMShell can place the new task inside the current desk.
+            // In desktop mode WMShell places regular new documents inside the current desk,
+            // while pop-up / modal dialogs pass forceBounds=true to launch at their natural X11 size.
             boolean independent = fromWorkspace && hasWindowId && (request.getFlags() & NEW_WINDOW) == NEW_WINDOW;
-            if (!independent && !options.containsKey(LAUNCH_BOUNDS)) {
+            if ((forceBounds || !independent) && !options.containsKey(LAUNCH_BOUNDS)) {
                 options.putParcelable(LAUNCH_BOUNDS, new Rect(bounds));
             }
         }

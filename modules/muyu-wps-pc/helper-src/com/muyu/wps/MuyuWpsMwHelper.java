@@ -142,8 +142,12 @@ public final class MuyuWpsMwHelper {
                             independent = true;
                         }
                     }
+                    Rect popupBounds = (desktop != null && winId > 0)
+                            ? desktop.getPopupLaunchBounds(winId, source) : null;
+                    boolean forceBounds = popupBounds != null;
+                    Rect launchBounds = forceBounds ? popupBounds : bounds;
                     int origFlags = intent.getFlags();
-                    if (WpsDesktopLaunch.prepare(sourceClass, intent, bounds, options, independent)) {
+                    if (WpsDesktopLaunch.prepare(sourceClass, intent, launchBounds, options, independent, forceBounds)) {
                         if (options != null) {
                             options.putAll(ActivityOptions.makeCustomAnimation(source, 0, 0).toBundle());
                         }
@@ -493,13 +497,25 @@ public final class MuyuWpsMwHelper {
 
                 @Override
                 public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-                    if ("dispatchTouchEvent".equals(method.getName())
+                    String mName = method.getName();
+                    if ("onWindowFocusChanged".equals(mName)
+                            && args != null && args.length == 1 && Boolean.TRUE.equals(args[0])) {
+                        PcFrameDesktopState desktop = sDesktopStates.get(activity);
+                        if (desktop != null && getDesktopBounds(activity) != null) {
+                            desktop.ensureWindowActivated(true);
+                        }
+                        return method.invoke(orig, args);
+                    }
+                    if ("dispatchTouchEvent".equals(mName)
                             && args != null && args.length == 1 && args[0] instanceof MotionEvent) {
                         MotionEvent ev = (MotionEvent) args[0];
                         Rect deskBounds = getDesktopBounds(activity);
                         PcFrameDesktopState desktop = sDesktopStates.get(activity);
                         if (deskBounds != null && desktop != null) {
                             int action = ev.getActionMasked();
+                            if (action == MotionEvent.ACTION_DOWN) {
+                                desktop.ensureWindowActivated(false);
+                            }
                             if (action == MotionEvent.ACTION_DOWN && ev.getPointerCount() == 1) {
                                 View decor = window.getDecorView();
                                 int vw = decor != null ? decor.getWidth() : deskBounds.width();
@@ -558,6 +574,28 @@ public final class MuyuWpsMwHelper {
                             tracking = false;
                             dragging = false;
                         }
+                        if (deskBounds != null && desktop != null) {
+                            Object sInfo = desktop.getSurfaceInfo();
+                            Field modalField = desktop.getModalField();
+                            if (sInfo != null && modalField != null) {
+                                boolean wasModal = false;
+                                try {
+                                    wasModal = modalField.getBoolean(sInfo);
+                                    if (wasModal) {
+                                        // Cache modal status in PcFrameDesktopState before masking from MslDragLayout
+                                        desktop.isModalWindow();
+                                        modalField.setBoolean(sInfo, false);
+                                    }
+                                    return method.invoke(orig, args);
+                                } finally {
+                                    if (wasModal) {
+                                        try {
+                                            modalField.setBoolean(sInfo, true);
+                                        } catch (Throwable ignored) {}
+                                    }
+                                }
+                            }
+                        }
                     }
                     return method.invoke(orig, args);
                 }
@@ -596,6 +634,10 @@ public final class MuyuWpsMwHelper {
         public void onActivityResumed(Activity activity) {
             sLastResumedActivity = new WeakReference<>(activity);
             attachToActivity(activity);
+            PcFrameDesktopState desktop = sDesktopStates.get(activity);
+            if (desktop != null && getDesktopBounds(activity) != null) {
+                desktop.ensureWindowActivated(false);
+            }
         }
 
         @Override

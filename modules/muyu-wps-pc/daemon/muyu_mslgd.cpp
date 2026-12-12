@@ -953,6 +953,24 @@ int main(int argc, char **argv) {
                 } else {
                     (void)write(cli, "ERR\n", 4);
                 }
+            } else if (strncmp(buf, "RESIZE_TASK ", 12) == 0) {
+                pid_t launcher;
+                if (!peer_with_uid(cli, g_launcher_uid, &launcher)) {
+                    (void)write(cli, "ERR\n", 4);
+                } else {
+                    int task = 0, w = 0, h = 0;
+                    char extra;
+                    if (sscanf(buf + 12, "%9d %5d %5d %c", &task, &w, &h, &extra) == 3
+                            && task > 0 && w >= 160 && w <= 8192 && h >= 120 && h <= 8192) {
+                        if (forward_sysui_drag("RESIZE_TASK", task, w, h)) {
+                            (void)write(cli, "SYSUI\n", 6);
+                        } else {
+                            (void)write(cli, "ERR\n", 4);
+                        }
+                    } else {
+                        (void)write(cli, "ERR\n", 4);
+                    }
+                }
             } else if (strncmp(buf, "DRAG_START ", 11) == 0
                     || strncmp(buf, "DRAG_MOVE ", 10) == 0
                     || strncmp(buf, "DRAG_END ", 9) == 0) {

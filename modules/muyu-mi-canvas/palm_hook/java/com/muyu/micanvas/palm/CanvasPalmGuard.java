@@ -33,6 +33,7 @@ public final class CanvasPalmGuard {
     private static final float PALM_MAJOR = 235f;
     private static final float PALM_MINOR = 185f;
     private static final long CHORD_WINDOW_MS = 220;
+    private static final long FINGER_SETTLE_MS = 64;
     private static final long TAP_DURATION_MS = 300;
     private static final long PEN_SETTLE_MS = 160;
 
@@ -462,7 +463,13 @@ public final class CanvasPalmGuard {
                     forwardFirst(Touch.CHORD);
                 } else if (action == MotionEvent.ACTION_MOVE) {
                     firstFingerMoved |= moved(firstFinger, event, tapSlop);
-                    if (stylusPriority || !moved(firstFinger, event, panSlop)) return true;
+                    if (stylusPriority) return true;
+                    // A fingertip can shift slightly as it settles before the second lands.
+                    // A decisive swipe still starts on its first movement.
+                    if (!firstFingerMoved
+                            && (elapsed < FINGER_SETTLE_MS || !moved(firstFinger, event, panSlop))) {
+                        return true;
+                    }
                     forwardFirst(Touch.SINGLE);
                 } else if (action == MotionEvent.ACTION_UP) {
                     if (stylusPriority || elapsed > TAP_DURATION_MS

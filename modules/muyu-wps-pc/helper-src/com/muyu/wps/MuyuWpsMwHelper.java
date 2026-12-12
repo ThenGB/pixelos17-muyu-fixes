@@ -38,6 +38,7 @@ public final class MuyuWpsMwHelper {
     private static volatile boolean sInstalled = false;
     private static final Handler sHandler = new Handler(Looper.getMainLooper());
     private static final WeakHashMap<Activity, View.OnLayoutChangeListener> sListeners = new WeakHashMap<>();
+    private static final WeakHashMap<Activity, PcFrameDesktopState> sDesktopStates = new WeakHashMap<>();
     private static Method sSysPropSet;
 
     private static int sLastSentW = 0;
@@ -291,6 +292,10 @@ public final class MuyuWpsMwHelper {
         };
         target.addOnLayoutChangeListener(listener);
         sListeners.put(activity, listener);
+        if (isMain) {
+            PcFrameDesktopState desktop = PcFrameDesktopState.attach(activity, target, sHandler);
+            if (desktop != null) sDesktopStates.put(activity, desktop);
+        }
 
         if (isMain && target.getWidth() >= 320 && target.getHeight() >= 240) {
             scheduleResize(target.getWidth(), target.getHeight());
@@ -320,6 +325,8 @@ public final class MuyuWpsMwHelper {
         @Override
         public void onActivityStarted(Activity activity) {
             attachToActivity(activity);
+            PcFrameDesktopState desktop = sDesktopStates.get(activity);
+            if (desktop != null) desktop.start();
         }
 
         @Override
@@ -331,7 +338,10 @@ public final class MuyuWpsMwHelper {
         public void onActivityPaused(Activity activity) {}
 
         @Override
-        public void onActivityStopped(Activity activity) {}
+        public void onActivityStopped(Activity activity) {
+            PcFrameDesktopState desktop = sDesktopStates.get(activity);
+            if (desktop != null) desktop.stop();
+        }
 
         @Override
         public void onActivitySaveInstanceState(Activity activity, Bundle outState) {}
@@ -341,6 +351,8 @@ public final class MuyuWpsMwHelper {
             View target = findTargetView(activity);
             View.OnLayoutChangeListener listener = sListeners.remove(activity);
             if (target != null && listener != null) target.removeOnLayoutChangeListener(listener);
+            PcFrameDesktopState desktop = sDesktopStates.remove(activity);
+            if (desktop != null) desktop.stop();
             if (isLinuxVirtualActivity(activity)) sHandler.removeCallbacks(sFlushRunnable);
         }
     }

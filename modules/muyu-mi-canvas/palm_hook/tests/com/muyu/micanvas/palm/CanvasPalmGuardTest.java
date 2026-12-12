@@ -166,6 +166,19 @@ public final class CanvasPalmGuardTest {
         if (undos != 1) throw new AssertionError("Two valid nearby fingertips must call undo");
     }
 
+    private void settlingFingertipsCanStillUndo() {
+        int finger = MotionEvent.TOOL_TYPE_FINGER;
+        int second = 1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT;
+        send(0, 0, MotionEvent.ACTION_DOWN, 0, 65, finger);
+        displacement = 25; // Greater than pan slop, but within undo slop.
+        send(0, 17, MotionEvent.ACTION_MOVE, 0, 65, finger);
+        send(0, 42, MotionEvent.ACTION_POINTER_DOWN | second, 0, 65, finger, finger);
+        send(0, 74, MotionEvent.ACTION_POINTER_UP | second, 0, 65, finger, finger);
+        send(0, 90, MotionEvent.ACTION_UP, 0, 65, finger);
+        expect();
+        if (undos != 1) throw new AssertionError("Early finger settling must still allow undo");
+    }
+
     private void restingPalmKeepsPenPriority() {
         int pen = MotionEvent.TOOL_TYPE_STYLUS;
         int finger = MotionEvent.TOOL_TYPE_FINGER;
@@ -202,6 +215,7 @@ public final class CanvasPalmGuardTest {
             new CanvasPalmGuardTest().quickPan();
             new CanvasPalmGuardTest().panAfterPen();
             new CanvasPalmGuardTest().closeFingerTap();
+            new CanvasPalmGuardTest().settlingFingertipsCanStillUndo();
             new CanvasPalmGuardTest().restingPalmKeepsPenPriority();
             new CanvasPalmGuardTest().hoveringPenBlocksFalseChordDrag();
         } catch (AssertionError failure) {

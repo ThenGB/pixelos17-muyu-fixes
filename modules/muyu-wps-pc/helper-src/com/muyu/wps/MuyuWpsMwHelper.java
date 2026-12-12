@@ -112,9 +112,13 @@ public final class MuyuWpsMwHelper {
                             && !WpsDesktopLaunch.DIALOG.equals(targetClass)) return null;
 
                     Rect bounds = getDesktopBounds(source);
+                    if (bounds == null && WpsDesktopLaunch.WELCOME.equals(sourceClass)
+                            && WpsDesktopLaunch.WORKSPACE.equals(targetClass)) {
+                        bounds = defaultFreeformBounds(source);
+                    }
                     PcFrameDesktopState desktop = findDesktopState(source);
                     int winId = intent.getIntExtra("window_id", -1);
-                    boolean independent = bounds != null && winId > 0
+                    boolean independent = winId > 0
                             && desktop != null && desktop.isIndependentWindow(winId);
                     if (WpsDesktopLaunch.prepare(sourceClass, intent, bounds, options, independent)) {
                         if (options != null) {
@@ -143,6 +147,19 @@ public final class MuyuWpsMwHelper {
             if (candidate != null) return candidate;
         }
         return null;
+    }
+
+    private static Rect defaultFreeformBounds(Activity activity) {
+        try {
+            Object metrics = WindowManager.class.getMethod("getMaximumWindowMetrics")
+                    .invoke(activity.getWindowManager());
+            Rect full = (Rect) metrics.getClass().getMethod("getBounds").invoke(metrics);
+            int mx = Math.max(48, full.width() / 16);
+            int my = Math.max(48, full.height() / 14);
+            return new Rect(full.left + mx, full.top + my, full.right - mx, full.bottom - my);
+        } catch (Throwable ignored) {
+            return new Rect(160, 120, 2880, 1840);
+        }
     }
 
     static Rect getDesktopBounds(Activity activity) {

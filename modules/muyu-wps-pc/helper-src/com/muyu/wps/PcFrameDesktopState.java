@@ -113,13 +113,9 @@ final class PcFrameDesktopState implements Runnable {
 
             int w = railWidth.getInt(candidate);
             int h = railHeight.getInt(candidate);
-            // Non-modal top-level windows (>= 320x240) and substantial floating/secondary
-            // pop-up windows (>= 480x320) should open in their own Android freeform task
-            // rather than being merged into the parent workspace instance.
-            if (!isPopWindow) {
-                return w >= 320 && h >= 240;
-            }
-            return w >= 480 && h >= 320;
+            // Separate all non-modal windows and pop-ups (including early-launch 0x0 metadata
+            // or compact >= 240x180 pop-ups) into their own Android freeform task.
+            return (w == 0 && h == 0) || (w >= 240 && h >= 180);
         } catch (ReflectiveOperationException | RuntimeException e) {
             Log.w(TAG, "PC Frame launch metadata unavailable", e);
             return false;
@@ -168,15 +164,14 @@ final class PcFrameDesktopState implements Runnable {
             }
             int width = host.getWidth() & ~1;
             int height = host.getHeight() & ~1;
-            int originX = Math.max(0, desktop.left) & ~1;
-            int originY = Math.max(0, desktop.top) & ~1;
             String state = maximized.getBoolean(info) ? "max" : "restore";
-            boolean fits = railLeft.getInt(info) == originX && railTop.getInt(info) == originY
+            // Keep Weston RAIL surface anchored at (0, 0) within each Android task so
+            // touch input coordinates in SessionView map 1:1 without desktop offset drift.
+            boolean fits = railLeft.getInt(info) == 0 && railTop.getInt(info) == 0
                     && railWidth.getInt(info) == width && railHeight.getInt(info) == height;
             String viewport = width >= 320 && width <= 8192 && height >= 240 && height <= 8192
                     ? " " + width + " " + height + (fits ? " 0 " : " 1 ")
-                            + desktop.width() + " " + desktop.height()
-                            + " " + originX + " " + originY : "";
+                            + desktop.width() + " " + desktop.height() : "";
             String command = command(state + viewport);
             if (inFlight || (command.equals(acknowledged)
                     && SystemClock.uptimeMillis() < nextRefreshAt)) return;

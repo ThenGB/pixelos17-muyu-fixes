@@ -30,6 +30,10 @@ static const char *kMslgLabel = "u:object_r:mslg_file:s0";
 static pid_t g_mslg_pid = -1;
 static uid_t g_app_uid = 7100;
 static uid_t g_launcher_uid = static_cast<uid_t>(-1);
+static uid_t g_rdp_uid = static_cast<uid_t>(-1);
+static long long g_snap_session = 0;
+static pid_t g_snap_pid = 0;
+static bool g_snap_active = false;
 
 struct DesktopWindowState {
     int task;
@@ -40,6 +44,8 @@ struct DesktopWindowState {
     bool maximized;
     bool has_requested_resize;
     bool requested_maximized;
+    int viewport_width;
+    int viewport_height;
 };
 
 static DesktopWindowState g_desktop_windows[16];
@@ -58,48 +64,130 @@ static DesktopWindowState *find_desktop_window(int task) {
 static char g_desktop_state[12] = "unknown";
 
 static constexpr int kMaxMwSubs = 16;
-static int g_mw_subs[kMaxMwSubs];
+struct ViewportSubscriber {
+    int fd;
+    pid_t rail_pid;
+};
+static ViewportSubscriber g_mw_subs[kMaxMwSubs];
 static int g_mw_sub_count = 0;
-static char g_mw_size[64] = {0};
+static char g_mw_size[24] = "";
 
-static void broadcast_mw_size(const char *val) {
-    if (!val || !val[0]) return;
-    strncpy(g_mw_size, val, sizeof(g_mw_size) - 1);
-    g_mw_size[sizeof(g_mw_size) - 1] = '\0';
+static bool peer_with_uid(int client, uid_t uid, pid_t *pid) {
+    struct ucred peer = {};
+    socklen_t len = sizeof(peer);
+    if (uid == static_cast<uid_t>(-1)
+            || getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0
+            || peer.uid != uid) return false;
+    *pid = peer.pid;
+    return true;
+}
 
-    char msg[80];
-    int mlen = snprintf(msg, sizeof(msg), "%s\n", g_mw_size);
-    if (mlen <= 0) return;
+static bool send_viewport_line(int fd, const char *line) {
+    size_t size = strlen(line);
+    return send(fd, line, size, MSG_NOSIGNAL | MSG_DONTWAIT) == static_cast<ssize_t>(size);
+}
 
+static void broadcast_workarea() {
+    const char *size = g_snap_active ? "0x0" : g_mw_size;
+    if (!size[0]) return;
+    char msg[32];
+    snprintf(msg, sizeof(msg), "%s\n", size);
     int keep = 0;
     for (int i = 0; i < g_mw_sub_count; ++i) {
-        int fd = g_mw_subs[i];
-        ssize_t w = send(fd, msg, static_cast<size_t>(mlen), MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (w <= 0) {
-            close(fd);
+        auto sub = g_mw_subs[i];
+        if (send_viewport_line(sub.fd, msg)) {
+            g_mw_subs[keep++] = sub;
         } else {
-            g_mw_subs[keep++] = fd;
+            close(sub.fd);
         }
     }
     g_mw_sub_count = keep;
 }
 
-static void add_mw_subscriber(int fd) {
+static bool store_workarea(const char *value) {
+    int width, height;
+    char extra;
+    if (sscanf(value, "%4dx%4d%c", &width, &height, &extra) != 2
+            || width < 320 || width > 8192 || height < 240 || height > 8192) return false;
+    snprintf(g_mw_size, sizeof(g_mw_size), "%dx%d", width, height);
+    if (!g_snap_active) broadcast_workarea();
+    return true;
+}
+
+static void add_mw_subscriber(int fd, pid_t rail_pid) {
     if (g_mw_sub_count >= kMaxMwSubs) {
-        close(g_mw_subs[0]);
-        memmove(&g_mw_subs[0], &g_mw_subs[1], sizeof(int) * (kMaxMwSubs - 1));
-        g_mw_sub_count = kMaxMwSubs - 1;
+        close(g_mw_subs[0].fd);
+        memmove(&g_mw_subs[0], &g_mw_subs[1], sizeof(g_mw_subs[0]) * (kMaxMwSubs - 1));
+        --g_mw_sub_count;
     }
-    g_mw_subs[g_mw_sub_count++] = fd;
-    LOGI("MW_SIZE subscriber connected (fd=%d, total=%d)", fd, g_mw_sub_count);
-    if (g_mw_size[0] != '\0') {
-        char msg[80];
-        int mlen = snprintf(msg, sizeof(msg), "%s\n", g_mw_size);
-        if (mlen > 0 && send(fd, msg, static_cast<size_t>(mlen), MSG_NOSIGNAL | MSG_DONTWAIT) <= 0) {
-            close(fd);
-            --g_mw_sub_count;
+    const char *size = g_snap_active ? "0x0" : g_mw_size;
+    char msg[32];
+    snprintf(msg, sizeof(msg), "%s\n", size);
+    if (size[0] && !send_viewport_line(fd, msg)) {
+        close(fd);
+        return;
+    }
+    g_mw_subs[g_mw_sub_count++] = {fd, rail_pid};
+}
+
+static void update_snap_mode() {
+    bool active = false;
+    bool connected = false;
+    for (int i = 0; i < g_mw_sub_count; ++i) {
+        if (g_mw_subs[i].rail_pid != 0 && g_mw_subs[i].rail_pid == g_snap_pid) {
+            connected = true;
+            break;
         }
     }
+    if (connected && g_snap_session != 0 && launcher_alive(g_snap_pid)) {
+        for (const auto &entry : g_desktop_windows) {
+            if (entry.session == g_snap_session && entry.viewport_width && launcher_alive(entry.launcher)) {
+                active = true;
+                break;
+            }
+        }
+    }
+    if (g_snap_active == active) return;
+    g_snap_active = active;
+    // RAIL Snap fits each document. The legacy X11 monitor must discard its global viewport.
+    if (!active && !g_mw_size[0]) return;
+    broadcast_workarea();
+}
+
+static bool route_viewport(const DesktopWindowState &entry, bool needs_resize) {
+    if (entry.session != g_snap_session || !entry.viewport_width) return false;
+    char msg[96];
+    snprintf(msg, sizeof(msg), "SNAP %lld %d %d %d\n",
+             entry.session, entry.window, entry.viewport_width, entry.viewport_height);
+    for (int i = g_mw_sub_count - 1; i >= 0; --i) {
+        const auto &sub = g_mw_subs[i];
+        if (sub.rail_pid != g_snap_pid) continue;
+        if (!needs_resize || send_viewport_line(sub.fd, msg)) return true;
+        close(sub.fd);
+        --g_mw_sub_count;
+        memmove(&g_mw_subs[i], &g_mw_subs[i + 1],
+                (g_mw_sub_count - i) * sizeof(g_mw_subs[0]));
+    }
+    update_snap_mode();
+    return false;
+}
+
+static bool handle_rail_session(int client, const char *args) {
+    pid_t pid;
+    long long session;
+    char extra;
+    if (!peer_with_uid(client, g_rdp_uid, &pid)
+            || sscanf(args, "%20lld %c", &session, &extra) != 1) return false;
+    if (session == 0) {
+        if (g_snap_pid != pid) return true;
+        g_snap_pid = 0;
+        g_snap_session = 0;
+    } else {
+        g_snap_pid = pid;
+        g_snap_session = session;
+    }
+    update_snap_mode();
+    return true;
 }
 
 static void reap_children() {
@@ -304,6 +392,8 @@ static void start_mslgd() {
             close(nullfd);
         }
         setenv("TMPDIR", "/dev/msl/rdp", 1);
+        // Xiaomi's Weston has Snap support but leaves it disabled by default.
+        setenv("WESTON_RDP_WINDOW_SNAP_ARRANGE", "true", 1);
         setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
         gid_t sup_gids[] = {1023, 3003, 9997, 7100};
         setgroups(4, sup_gids);
@@ -520,28 +610,30 @@ static bool resize_unique_wps_desktop(bool maximize) {
     return request_desktop_resize(find_desktop_window(task), task, maximize);
 }
 
-static bool handle_desktop_state(int client, const char *args) {
-    struct ucred peer = {};
-    socklen_t len = sizeof(peer);
-    if (g_launcher_uid == static_cast<uid_t>(-1)
-            || getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0
-            || peer.uid != g_launcher_uid) return false;
+static const char *handle_desktop_state(int client, const char *args) {
+    pid_t launcher;
+    if (!peer_with_uid(client, g_launcher_uid, &launcher)) return "ERR\n";
 
-    int task, window;
+    int task, window, width = 0, height = 0, needs_resize = 0, state_end = 0;
     long long session;
     char state[8], extra;
-    if (sscanf(args, "%9d %20lld %9d %7s %c", &task, &session, &window, state, &extra) != 4
-            || task <= 0 || session == 0 || window <= 0) return false;
+    if (sscanf(args, "%9d %20lld %9d %7s%n", &task, &session, &window, state, &state_end) != 4
+            || task <= 0 || session == 0 || window <= 0) return "ERR\n";
+    if (args[state_end] != '\0' &&
+            (sscanf(args + state_end, " %4d %4d %1d %c", &width, &height, &needs_resize, &extra) != 3
+             || width < 320 || width > 8192 || height < 240 || height > 8192
+             || (needs_resize != 0 && needs_resize != 1))) return "ERR\n";
 
     DesktopWindowState *entry = find_desktop_window(task);
-    bool same_window = entry && entry->launcher == peer.pid
+    bool same_window = entry && entry->launcher == launcher
             && entry->session == session && entry->window == window;
     if (strcmp(state, "off") == 0) {
         if (same_window) *entry = {};
-        return true;
+        update_snap_mode();
+        return "OK\n";
     }
     bool maximize = strcmp(state, "max") == 0;
-    if (!maximize && strcmp(state, "restore") != 0) return false;
+    if (!maximize && strcmp(state, "restore") != 0) return "ERR\n";
 
     if (!same_window) {
         if (!entry) {
@@ -552,23 +644,22 @@ static bool handle_desktop_state(int client, const char *args) {
                 }
             }
         }
-        if (!entry) return false;
-        *entry = {task, session, window, peer.pid, 0, maximize, false, false};
+        if (!entry) return "ERR\n";
+        *entry = {task, session, window, launcher, 0, maximize, false, false, 0, 0};
         LOGI("Bound PC Frame window %d to Android desktop task %d", window, task);
-        return true;
+    } else if (entry->maximized != maximize) {
+        if (!request_desktop_resize(entry, task, maximize)) return "ERR\n";
+        entry->maximized = maximize;
+        // Publish dimensions after the Android task completes this semantic state change.
+        return session == g_snap_session ? "DEFER\n" : "OK\n";
     }
-    if (entry->maximized == maximize) return true;
-    if (!request_desktop_resize(entry, task, maximize)) return false;
-    entry->maximized = maximize;
-    return true;
+    entry->viewport_width = width;
+    entry->viewport_height = height;
+    update_snap_mode();
+    return route_viewport(*entry, needs_resize != 0) ? "SNAP\n" : "OK\n";
 }
 
 static void handle_prop(const char *key, const char *val) {
-    if (strcmp(key, "sys.mslg.mw_size") == 0) {
-        LOGI("MW_SIZE -> '%s' (subscribers=%d)", val, g_mw_sub_count);
-        broadcast_mw_size(val);
-        return;
-    }
     LOGI("CMD: %s = '%s'", key, val);
     set_prop(key, val);
 
@@ -621,6 +712,13 @@ int main(int argc, char **argv) {
         unsigned long uid = strtoul(argv[2], &end, 10);
         if (*end == '\0' && uid >= 10000 && uid < static_cast<uid_t>(-1)) {
             g_launcher_uid = static_cast<uid_t>(uid);
+        }
+    }
+    if (argc >= 4 && argv[3][0] != '\0') {
+        char *end = nullptr;
+        unsigned long uid = strtoul(argv[3], &end, 10);
+        if (*end == '\0' && uid >= 10000 && uid < static_cast<uid_t>(-1)) {
+            g_rdp_uid = static_cast<uid_t>(uid);
         }
     }
     LOGI("muyu_mslgd starting (app_uid=%u)", g_app_uid);
@@ -676,17 +774,26 @@ int main(int argc, char **argv) {
         if (n > 0) {
             buf[n] = '\0';
             while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+            update_snap_mode();
             if (strncmp(buf, "DESKTOP ", 8) == 0) {
-                bool ok = handle_desktop_state(cli, buf + 8);
-                const char *reply = ok ? "OK\n" : "ERR\n";
+                const char *reply = handle_desktop_state(cli, buf + 8);
+                (void)write(cli, reply, strlen(reply));
+            } else if (strncmp(buf, "RAIL ", 5) == 0) {
+                const char *reply = handle_rail_session(cli, buf + 5) ? "OK\n" : "ERR\n";
                 (void)write(cli, reply, strlen(reply));
             } else if (strcmp(buf, "SUB_MW") == 0) {
-                add_mw_subscriber(cli);
+                add_mw_subscriber(cli, 0);
                 keep_open = true;
+            } else if (strcmp(buf, "SUB_RAIL") == 0) {
+                pid_t pid;
+                if (peer_with_uid(cli, g_rdp_uid, &pid)) {
+                    add_mw_subscriber(cli, pid);
+                    keep_open = true;
+                }
             } else if (strncmp(buf, "GET ", 4) == 0) {
                 char val[PROP_VALUE_MAX] = {0};
                 if (strcmp(buf + 4, "sys.mslg.mw_size") == 0) {
-                    strncpy(val, g_mw_size, sizeof(val) - 1);
+                    strncpy(val, g_snap_active ? "0x0" : g_mw_size, sizeof(val) - 1);
                 } else if (strcmp(buf + 4, "sys.mslg.desktop_state") == 0) {
                     strncpy(val, g_desktop_state, sizeof(val) - 1);
                 } else {
@@ -718,6 +825,8 @@ int main(int argc, char **argv) {
                                 strcpy(g_desktop_state, value);
                             }
                         }
+                    } else if (strcmp(payload, "sys.mslg.mw_size") == 0) {
+                        ok = store_workarea(eq + 1);
                     } else {
                         handle_prop(payload, eq + 1);
                     }

@@ -223,7 +223,7 @@ public final class MuyuWpsMwHelper {
         } catch (Throwable ignored) {}
     }
 
-    private static void scheduleResize(int rawW, int rawH) {
+    static void scheduleResize(int rawW, int rawH) {
         int w = rawW & ~1;
         int h = rawH & ~1;
         sHandler.removeCallbacks(sFlushRunnable);
@@ -236,6 +236,13 @@ public final class MuyuWpsMwHelper {
             publishSize(w, h);
         } else {
             sHandler.postAtTime(sFlushRunnable, next);
+        }
+    }
+
+    private static void scheduleWorkspaceResize(Activity activity, View host) {
+        PcFrameDesktopState desktop = sDesktopStates.get(activity);
+        if (desktop == null || !desktop.ownsViewport() || getDesktopBounds(activity) == null) {
+            scheduleResize(host.getWidth(), host.getHeight());
         }
     }
 
@@ -268,7 +275,7 @@ public final class MuyuWpsMwHelper {
         if (sListeners.containsKey(activity)) {
             View target = findTargetView(activity);
             if (isMain && target != null && target.getWidth() >= 320 && target.getHeight() >= 240) {
-                scheduleResize(target.getWidth(), target.getHeight());
+                scheduleWorkspaceResize(activity, target);
             }
             return;
         }
@@ -280,11 +287,9 @@ public final class MuyuWpsMwHelper {
             @Override
             public void onLayoutChange(View v, int left, int top, int right, int bottom,
                                        int oldLeft, int oldTop, int oldRight, int oldBottom) {
-                int w = right - left;
-                int h = bottom - top;
                 adjustChromeForMultiWindow(activity);
                 if (isMain) {
-                    scheduleResize(w, h);
+                    scheduleWorkspaceResize(activity, v);
                 } else if (isDlg) {
                     clampDialogSurfaceIfNeeded(activity, v);
                 }
@@ -298,13 +303,13 @@ public final class MuyuWpsMwHelper {
         }
 
         if (isMain && target.getWidth() >= 320 && target.getHeight() >= 240) {
-            scheduleResize(target.getWidth(), target.getHeight());
+            scheduleWorkspaceResize(activity, target);
         } else if (isMain) {
             target.post(new Runnable() {
                 @Override
                 public void run() {
                     if (target.getWidth() >= 320 && target.getHeight() >= 240) {
-                        scheduleResize(target.getWidth(), target.getHeight());
+                        scheduleWorkspaceResize(activity, target);
                     }
                 }
             });

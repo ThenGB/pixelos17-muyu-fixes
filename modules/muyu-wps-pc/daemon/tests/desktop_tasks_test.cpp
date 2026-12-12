@@ -35,26 +35,61 @@ static void check_registrations() {
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
     int daemon_socket = sockets[0];
 
-    assert(!handle_desktop_state(daemon_socket, "101 -42 3 restore"));
+    assert(strcmp(handle_desktop_state(daemon_socket, "101 -42 3 restore"), "ERR\n") == 0);
     g_launcher_uid = getuid();
-    assert(!handle_desktop_state(daemon_socket, "101 -42 3 restore extra"));
-    assert(!handle_desktop_state(daemon_socket, "101 0 3 restore"));
-    assert(!handle_desktop_state(daemon_socket, "101 -42 0 max"));
-    assert(handle_desktop_state(daemon_socket, "101 -42 3 restore"));
-    assert(handle_desktop_state(daemon_socket, "103 -91 3 max"));
+    assert(strcmp(handle_desktop_state(daemon_socket, "101 -42 3 restore extra"), "ERR\n") == 0);
+    assert(strcmp(handle_desktop_state(daemon_socket, "101 0 3 restore"), "ERR\n") == 0);
+    assert(strcmp(handle_desktop_state(daemon_socket, "101 -42 0 max"), "ERR\n") == 0);
+    assert(strcmp(handle_desktop_state(daemon_socket, "101 -42 3 restore"), "OK\n") == 0);
+    assert(strcmp(handle_desktop_state(daemon_socket, "103 -91 3 max"), "OK\n") == 0);
 
     auto *first = find_desktop_window(101);
     auto *second = find_desktop_window(103);
     assert(first && first->session == -42 && !first->maximized);
     assert(second && second->session == -91 && second->maximized);
-    assert(handle_desktop_state(daemon_socket, "101 -91 3 off"));
+    assert(strcmp(handle_desktop_state(daemon_socket, "101 -91 3 off"), "OK\n") == 0);
     assert(find_desktop_window(101) == first);
-    assert(handle_desktop_state(daemon_socket, "101 -42 3 off"));
+    assert(strcmp(handle_desktop_state(daemon_socket, "101 -42 3 off"), "OK\n") == 0);
     assert(find_desktop_window(101) == nullptr && find_desktop_window(103) == second);
-    assert(handle_desktop_state(daemon_socket, "103 -91 3 off"));
+    assert(strcmp(handle_desktop_state(daemon_socket, "103 -91 3 off"), "OK\n") == 0);
 
     close(sockets[0]);
     close(sockets[1]);
+}
+
+static void check_viewport_routing() {
+    int launcher[2], rdp[2], legacy[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, launcher) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, rdp) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, legacy) == 0);
+    add_mw_subscriber(rdp[0], getpid());
+    add_mw_subscriber(legacy[0], 0);
+    assert(!handle_rail_session(rdp[0], "-42"));
+    g_rdp_uid = getuid();
+    assert(handle_rail_session(rdp[0], "-42"));
+    assert(!store_workarea("SNAP -42 3 1200 840"));
+    assert(strcmp(handle_desktop_state(launcher[0], "101 -42 3 restore 1200 840 1"), "SNAP\n") == 0);
+    assert(strcmp(handle_desktop_state(launcher[0], "103 -91 3 restore 1280 880 1"), "OK\n") == 0);
+    assert(strcmp(handle_desktop_state(launcher[0], "104 -42 4 restore 310 840 1"), "ERR\n") == 0);
+    assert(strcmp(handle_desktop_state(launcher[0], "101 -42 3 restore 1200 840 0"), "SNAP\n") == 0);
+    assert(store_workarea("1280x880"));
+    char buffer[128] = {};
+    ssize_t len = recv(rdp[1], buffer, sizeof(buffer) - 1, MSG_DONTWAIT);
+    assert(len > 0 && strcmp(buffer, "0x0\nSNAP -42 3 1200 840\n") == 0);
+    memset(buffer, 0, sizeof(buffer));
+    len = recv(legacy[1], buffer, sizeof(buffer) - 1, MSG_DONTWAIT);
+    assert(len > 0 && strcmp(buffer, "0x0\n") == 0);
+    assert(strcmp(handle_desktop_state(launcher[0], "101 -42 3 off"), "OK\n") == 0);
+    memset(buffer, 0, sizeof(buffer));
+    len = recv(legacy[1], buffer, sizeof(buffer) - 1, MSG_DONTWAIT);
+    assert(len > 0 && strcmp(buffer, "1280x880\n") == 0);
+    assert(strcmp(handle_desktop_state(launcher[0], "103 -91 3 off"), "OK\n") == 0);
+    close(launcher[0]);
+    close(launcher[1]);
+    close(rdp[0]);
+    close(rdp[1]);
+    close(legacy[0]);
+    close(legacy[1]);
 }
 
 int main() {
@@ -68,5 +103,6 @@ int main() {
     assert(choose(true, 201, &bounds) == -1);
     assert(choose(true, 301, &bounds) == -1);
     check_registrations();
+    check_viewport_routing();
     puts("PC Frame task routing tests passed");
 }

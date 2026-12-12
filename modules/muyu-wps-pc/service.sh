@@ -194,6 +194,8 @@ log() {
     pkill -x muyu_mslgd 2>/dev/null || true
     WPS_UID=$(cmd package list packages -U --user 0 com.xiaomi.wpslauncher |
         sed -n 's/^package:com\.xiaomi\.wpslauncher uid:\([0-9][0-9]*\)$/\1/p')
-    "$MODDIR/bin/muyu_mslgd" "$MSLG_UID" "$WPS_UID" >>"$LOG" 2>&1 &
+    RDP_UID=$(cmd package list packages -U --user 0 com.xiaomi.mslgrdp |
+        sed -n 's/^package:com\.xiaomi\.mslgrdp uid:\([0-9][0-9]*\)$/\1/p')
+    "$MODDIR/bin/muyu_mslgd" "$MSLG_UID" "$WPS_UID" "$RDP_UID" >>"$LOG" 2>&1 &
     log "muyu_mslgd launched (uid=$MSLG_UID)"
 ) &

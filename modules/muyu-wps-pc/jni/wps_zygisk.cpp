@@ -136,6 +136,8 @@ static fn_rail_handshake_t orig_rail_handshake_ex = nullptr;
 static pthread_mutex_t g_rail_mtx = PTHREAD_MUTEX_INITIALIZER;
 static void *g_active_rail = nullptr;
 static bool g_rail_ready = false;
+static bool g_snap_supported = false;
+static int64_t g_rail_session = 0;
 static int g_output_dim = 3200;
 static int g_default_w = 3200;
 static int g_default_h = 2000;
@@ -199,37 +201,63 @@ static void send_workarea_locked(void *rail, int w, int h, bool force) {
          w, h, g_output_dim, g_output_dim, rc);
 }
 
-static uint32_t hooked_rail_handshake_common(void *rail, void *order, fn_rail_handshake_t orig_fn) {
+static void announce_rail_session(int64_t session) {
+    char req[48], response[16];
+    snprintf(req, sizeof(req), "RAIL %lld\n", static_cast<long long>(session));
+    propctl_rpc(req, response, sizeof(response));
+}
+
+static int64_t supported_snap_session_locked() {
+    return g_rail_ready && g_snap_supported ? g_rail_session : 0;
+}
+
+static uint32_t hooked_rail_handshake_common(void *rail, void *order,
+                                           fn_rail_handshake_t orig_fn, bool extended) {
+    uint32_t flags = 0;
+    if (extended && order != nullptr) {
+        // RAIL_HANDSHAKE_EX_ORDER contains buildNumber followed by handshakeFlags.
+        memcpy(&flags, static_cast<const char *>(order) + 4, sizeof(flags));
+    }
     uint32_t rc = orig_fn ? orig_fn(rail, order) : 0;
     if (rc == 0) {
+        int64_t session = 0;
         pthread_mutex_lock(&g_rail_mtx);
-        g_active_rail = rail;
-        g_rail_ready = true;
-        g_last_workarea_w = 0;
-        g_last_workarea_h = 0;
-        int w = g_default_w;
-        int h = g_default_h;
-        read_mw_size_from_daemon(&w, &h);
-        send_workarea_locked(rail, w, h, true);
+        if (g_active_rail == rail) {
+            g_snap_supported |= (flags & 0x04u) != 0;
+            g_rail_ready = true;
+            session = supported_snap_session_locked();
+            int w = g_default_w;
+            int h = g_default_h;
+            read_mw_size_from_daemon(&w, &h);
+            send_workarea_locked(rail, w, h, true);
+        }
         pthread_mutex_unlock(&g_rail_mtx);
+        if (session != 0) announce_rail_session(session);
     }
     return rc;
 }
 
 static uint32_t hooked_rail_handshake(void *rail, void *order) {
-    return hooked_rail_handshake_common(rail, order, orig_rail_handshake);
+    return hooked_rail_handshake_common(rail, order, orig_rail_handshake, false);
 }
 
 static uint32_t hooked_rail_handshake_ex(void *rail, void *order) {
-    return hooked_rail_handshake_common(rail, order, orig_rail_handshake_ex);
+    return hooked_rail_handshake_common(rail, order, orig_rail_handshake_ex, true);
 }
 
 static int hooked_android_rail_init(void *androidCtx, void *rail) {
     int rc = orig_rail_init ? orig_rail_init(androidCtx, rail) : 0;
     if (rc != 0 && rail != nullptr) {
         pthread_mutex_lock(&g_rail_mtx);
-        g_active_rail = rail;
-        g_rail_ready = false;
+        if (g_active_rail != rail) {
+            g_active_rail = rail;
+            g_rail_ready = false;
+            g_snap_supported = false;
+            // The OEM JNI returns context->instance as the Java session id.
+            memcpy(&g_rail_session, androidCtx, sizeof(g_rail_session));
+            g_last_workarea_w = 0;
+            g_last_workarea_h = 0;
+        }
 
         auto **hs_slot = reinterpret_cast<fn_rail_handshake_t *>(reinterpret_cast<char *>(rail) + 0x40);
         auto **hsex_slot = reinterpret_cast<fn_rail_handshake_t *>(reinterpret_cast<char *>(rail) + 0x48);
@@ -249,13 +277,17 @@ static int hooked_android_rail_init(void *androidCtx, void *rail) {
 
 static void hooked_android_rail_uninit(void *androidCtx, void *rail) {
     pthread_mutex_lock(&g_rail_mtx);
+    const bool clear_session = g_active_rail == rail && supported_snap_session_locked() != 0;
     if (g_active_rail == rail) {
         g_active_rail = nullptr;
+        g_rail_session = 0;
         g_rail_ready = false;
+        g_snap_supported = false;
         g_last_workarea_w = 0;
         g_last_workarea_h = 0;
     }
     pthread_mutex_unlock(&g_rail_mtx);
+    if (clear_session) announce_rail_session(0);
     if (orig_rail_uninit) {
         orig_rail_uninit(androidCtx, rail);
     }
@@ -296,6 +328,35 @@ static int hooked_parse_cmd(void *settings, int argc, char **argv, int allowUnkn
     return rc;
 }
 
+static void apply_viewport_message(const char *line) {
+    long long session;
+    int window, width, height;
+    char extra;
+    if (sscanf(line, "SNAP %20lld %9d %4d %4d %c", &session, &window, &width, &height, &extra) == 4) {
+        if (session == 0 || window <= 0 || width < 320 || height < 240) return;
+        pthread_mutex_lock(&g_rail_mtx);
+        if (session == supported_snap_session_locked() && width <= g_output_dim && height <= g_output_dim) {
+            struct SnapOrder {
+                uint32_t window_id;
+                int16_t left, top, right, bottom;
+            } order = {static_cast<uint32_t>(window), 0, 0,
+                       static_cast<int16_t>(width), static_cast<int16_t>(height)};
+            static_assert(sizeof(SnapOrder) == 12);
+            auto snap = *reinterpret_cast<uint32_t (**)(void *, const SnapOrder *)>(
+                    static_cast<char *>(g_active_rail) + 0xd8);
+            if (snap != nullptr) {
+                uint32_t rc = snap(g_active_rail, &order);
+                LOGI("RAIL viewport for window %d -> %dx%d (rc=%u)", window, width, height, rc);
+            }
+        }
+        pthread_mutex_unlock(&g_rail_mtx);
+    } else if (sscanf(line, "%4dx%4d%c", &width, &height, &extra) == 2 && width >= 320 && height >= 240) {
+        pthread_mutex_lock(&g_rail_mtx);
+        if (g_rail_ready) send_workarea_locked(g_active_rail, width, height, false);
+        pthread_mutex_unlock(&g_rail_mtx);
+    }
+}
+
 static void *mw_size_watcher_thread(void * /*arg*/) {
     LOGI("Starting event-driven MW_SIZE subscriber over %s (0%% CPU idle)", kPropCtlSock);
     for (;;) {
@@ -313,13 +374,17 @@ static void *mw_size_watcher_thread(void * /*arg*/) {
             usleep(500000);
             continue;
         }
-        const char *sub = "SUB_MW\n";
+        const char *sub = "SUB_RAIL\n";
         if (write(fd, sub, strlen(sub)) <= 0) {
             close(fd);
             usleep(500000);
             continue;
         }
-        LOGI("Subscribed to MW_SIZE push updates on %s", kPropCtlSock);
+        LOGI("Subscribed to RAIL viewport updates on %s", kPropCtlSock);
+        pthread_mutex_lock(&g_rail_mtx);
+        int64_t session = supported_snap_session_locked();
+        pthread_mutex_unlock(&g_rail_mtx);
+        if (session != 0) announce_rail_session(session);
 
         char line[128];
         size_t pos = 0;
@@ -335,14 +400,7 @@ static void *mw_size_watcher_thread(void * /*arg*/) {
                 if (c == '\n' || c == '\r') {
                     if (pos > 0) {
                         line[pos] = '\0';
-                        int w = 0, h = 0;
-                        if (sscanf(line, "%dx%d", &w, &h) == 2 && w >= 320 && h >= 240) {
-                            pthread_mutex_lock(&g_rail_mtx);
-                            if (g_active_rail != nullptr && g_rail_ready) {
-                                send_workarea_locked(g_active_rail, w, h, false);
-                            }
-                            pthread_mutex_unlock(&g_rail_mtx);
-                        }
+                        apply_viewport_message(line);
                         pos = 0;
                     }
                 } else if (pos + 1 < sizeof(line)) {

@@ -8,7 +8,9 @@ import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Executor;
@@ -31,14 +33,19 @@ final class PcFrameDesktopState implements Runnable {
     private final Field sessionId;
     private final Field windowId;
     private final Field maximized;
+    private final Field railLeft;
+    private final Field railTop;
+    private final Field railWidth;
+    private final Field railHeight;
 
     private long activeSession;
     private int activeWindow;
     private String acknowledged;
-    private long acknowledgedAt;
+    private long nextRefreshAt;
     private long generation;
     private boolean inFlight;
     private boolean started;
+    private boolean ownsViewport;
 
     private PcFrameDesktopState(Activity activity, View host, Handler main)
             throws ReflectiveOperationException {
@@ -54,6 +61,10 @@ final class PcFrameDesktopState implements Runnable {
         sessionId = info.getField("a");
         windowId = info.getField("b");
         maximized = info.getField("k");
+        railLeft = info.getField("c");
+        railTop = info.getField("d");
+        railWidth = info.getField("e");
+        railHeight = info.getField("f");
     }
 
     static PcFrameDesktopState attach(Activity activity, View host, Handler main) {
@@ -76,6 +87,10 @@ final class PcFrameDesktopState implements Runnable {
         started = false;
         main.removeCallbacks(this);
         unregister();
+    }
+
+    boolean ownsViewport() {
+        return ownsViewport;
     }
 
     @Override
@@ -107,17 +122,35 @@ final class PcFrameDesktopState implements Runnable {
                 activeSession = session;
                 activeWindow = window;
             }
-            String command = command(maximized.getBoolean(info) ? "max" : "restore");
+            int width = host.getWidth() & ~1;
+            int height = host.getHeight() & ~1;
+            String state = maximized.getBoolean(info) ? "max" : "restore";
+            boolean fits = railLeft.getInt(info) == 0 && railTop.getInt(info) == 0
+                    && railWidth.getInt(info) == width && railHeight.getInt(info) == height;
+            String viewport = width >= 320 && width <= 8192 && height >= 240 && height <= 8192
+                    ? " " + width + " " + height + (fits ? " 0" : " 1") : "";
+            String command = command(state + viewport);
             if (inFlight || (command.equals(acknowledged)
-                    && SystemClock.uptimeMillis() - acknowledgedAt < REGISTRATION_REFRESH_MS)) return;
+                    && SystemClock.uptimeMillis() < nextRefreshAt)) return;
             long expectedGeneration = generation;
             inFlight = true;
             IO.execute(() -> {
-                boolean accepted = exchange(command);
+                String result = exchange(command);
                 main.post(() -> {
-                    if (accepted && generation == expectedGeneration) {
-                        acknowledged = command;
-                        acknowledgedAt = SystemClock.uptimeMillis();
+                    if (generation == expectedGeneration) {
+                        if ("SNAP".equals(result) || "OK".equals(result)) {
+                            boolean previouslyOwned = ownsViewport;
+                            ownsViewport = "SNAP".equals(result);
+                            acknowledged = command;
+                            nextRefreshAt = SystemClock.uptimeMillis() + REGISTRATION_REFRESH_MS;
+                            if (previouslyOwned && !ownsViewport) {
+                                MuyuWpsMwHelper.scheduleResize(width, height);
+                            }
+                        } else if ("DEFER".equals(result)) {
+                            // Wait for WMShell to lay out the new dimensions.
+                            acknowledged = command;
+                            nextRefreshAt = SystemClock.uptimeMillis() + 500;
+                        }
                     }
                     inFlight = false;
                 });
@@ -135,6 +168,7 @@ final class PcFrameDesktopState implements Runnable {
         activeSession = 0;
         generation++;
         acknowledged = null;
+        ownsViewport = false;
         IO.execute(() -> exchange(command));
     }
 
@@ -142,14 +176,15 @@ final class PcFrameDesktopState implements Runnable {
         return "DESKTOP " + taskId + " " + activeSession + " " + activeWindow + " " + state + "\n";
     }
 
-    private static boolean exchange(String command) {
+    private static String exchange(String command) {
         try (LocalSocket socket = new LocalSocket()) {
             socket.connect(new LocalSocketAddress(CONTROL_SOCKET, LocalSocketAddress.Namespace.FILESYSTEM));
             socket.setSoTimeout(REPLY_TIMEOUT_MS);
             socket.getOutputStream().write(command.getBytes(StandardCharsets.US_ASCII));
-            return socket.getInputStream().read() == 'O' && socket.getInputStream().read() == 'K';
+            return new BufferedReader(new InputStreamReader(socket.getInputStream(),
+                    StandardCharsets.US_ASCII)).readLine();
         } catch (IOException ignored) {
-            return false;
+            return null;
         }
     }
 }

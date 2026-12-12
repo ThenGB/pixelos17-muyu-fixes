@@ -50,6 +50,9 @@ struct DesktopWindowState {
     int viewport_height;
     int task_width;
     int task_height;
+    int origin_x;
+    int origin_y;
+    pid_t move_worker;
 };
 
 static DesktopWindowState g_desktop_windows[16];
@@ -174,8 +177,14 @@ static bool route_viewport(const DesktopWindowState &entry, bool needs_resize) {
         snprintf(msg, sizeof(msg), "WORKAREA %lld %d %d\n",
                  entry.session, entry.viewport_width, entry.viewport_height);
     } else if (needs_resize && !(maximized && same_area)) {
-        snprintf(msg, sizeof(msg), "SNAP %lld %d %d %d\n",
-                 entry.session, entry.window, entry.viewport_width, entry.viewport_height);
+        if (entry.origin_x != 0 || entry.origin_y != 0) {
+            snprintf(msg, sizeof(msg), "SNAP %lld %d %d %d %d %d\n",
+                     entry.session, entry.window, entry.origin_x, entry.origin_y,
+                     entry.viewport_width, entry.viewport_height);
+        } else {
+            snprintf(msg, sizeof(msg), "SNAP %lld %d %d %d\n",
+                     entry.session, entry.window, entry.viewport_width, entry.viewport_height);
+        }
     }
     for (int i = g_mw_sub_count - 1; i >= 0; --i) {
         const auto &sub = g_mw_subs[i];
@@ -656,17 +665,21 @@ static const char *handle_desktop_state(int client, const char *args) {
     if (!peer_with_uid(client, g_launcher_uid, &launcher)) return "ERR\n";
 
     int task, window, width = 0, height = 0, needs_resize = 0, state_end = 0;
-    int task_width = 0, task_height = 0;
+    int task_width = 0, task_height = 0, origin_x = 0, origin_y = 0;
     long long session;
     char state[8], extra;
     if (sscanf(args, "%9d %20lld %9d %7s%n", &task, &session, &window, state, &state_end) != 4
             || task <= 0 || session == 0 || window <= 0) return "ERR\n";
-    if (args[state_end] != '\0' &&
-            (sscanf(args + state_end, " %4d %4d %1d %4d %4d %c",
-                    &width, &height, &needs_resize, &task_width, &task_height, &extra) != 5
-             || width < 320 || task_width < width || task_width > 8192
-             || height < 240 || task_height < height || task_height > 8192
-             || (needs_resize != 0 && needs_resize != 1))) return "ERR\n";
+    if (args[state_end] != '\0') {
+        int parsed = sscanf(args + state_end, " %4d %4d %1d %4d %4d %4d %4d %c",
+                            &width, &height, &needs_resize, &task_width, &task_height,
+                            &origin_x, &origin_y, &extra);
+        if ((parsed != 5 && parsed != 7)
+                || width < 320 || task_width < width || task_width > 8192
+                || height < 240 || task_height < height || task_height > 8192
+                || origin_x < 0 || origin_x > 8192 || origin_y < 0 || origin_y > 8192
+                || (needs_resize != 0 && needs_resize != 1)) return "ERR\n";
+    }
 
     DesktopWindowState *entry = find_desktop_window(task);
     bool same_window = entry && entry->launcher == launcher
@@ -689,7 +702,7 @@ static const char *handle_desktop_state(int client, const char *args) {
             }
         }
         if (!entry) return "ERR\n";
-        *entry = {task, session, window, launcher, 0, maximize, false, false, 0, 0, 0, 0};
+        *entry = {task, session, window, launcher, 0, maximize, false, false, 0, 0, 0, 0, 0, 0, 0};
         LOGI("Bound PC Frame window %d to Android desktop task %d", window, task);
     } else if (entry->maximized != maximize) {
         if (!request_desktop_resize(entry, task, maximize)) return "ERR\n";
@@ -701,8 +714,62 @@ static const char *handle_desktop_state(int client, const char *args) {
     entry->viewport_height = height;
     entry->task_width = task_width;
     entry->task_height = task_height;
+    entry->origin_x = origin_x;
+    entry->origin_y = origin_y;
     update_snap_mode();
     return route_viewport(*entry, needs_resize != 0) ? "SNAP\n" : "OK\n";
+}
+
+static const char *handle_desktop_move(int client, const char *args) {
+    pid_t launcher;
+    if (!peer_with_uid(client, g_launcher_uid, &launcher)) return "ERR\n";
+    int task = 0, dx = 0, dy = 0;
+    char extra;
+    if (sscanf(args, "%9d %5d %5d %c", &task, &dx, &dy, &extra) != 3
+            || task <= 0 || dx < -4096 || dx > 4096 || dy < -4096 || dy > 4096) {
+        return "ERR\n";
+    }
+    if (dx == 0 && dy == 0) return "OK\n";
+    DesktopWindowState *entry = find_desktop_window(task);
+    if (entry != nullptr && entry->move_worker > 0
+            && waitpid(entry->move_worker, nullptr, WNOHANG) == 0) {
+        return "OK\n";
+    }
+    pid_t worker = fork();
+    if (worker < 0) return "ERR\n";
+    if (worker == 0) {
+        Bounds current, work_area;
+        if (find_wps_desktop_task(task, &current, &work_area) != task) _exit(0);
+        exclude_system_bars(&work_area);
+        int w = current.width();
+        int h = current.height();
+        int nl = current.left + dx;
+        int nt = current.top + dy;
+        if (nl < work_area.left) nl = work_area.left;
+        if (nt < work_area.top) nt = work_area.top;
+        if (nl + w > work_area.right) nl = work_area.right - w;
+        if (nt + h > work_area.bottom) nt = work_area.bottom - h;
+        if (nl < work_area.left) nl = work_area.left;
+        if (nt < work_area.top) nt = work_area.top;
+        if (nl == current.left && nt == current.top) _exit(0);
+
+        char a0[16], a1[16], a2[16], a3[16], a4[16];
+        snprintf(a0, sizeof(a0), "%d", task);
+        snprintf(a1, sizeof(a1), "%d", nl);
+        snprintf(a2, sizeof(a2), "%d", nt);
+        snprintf(a3, sizeof(a3), "%d", nl + w);
+        snprintf(a4, sizeof(a4), "%d", nt + h);
+        int nullfd = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (nullfd >= 0) {
+            dup2(nullfd, STDOUT_FILENO);
+            dup2(nullfd, STDERR_FILENO);
+            close(nullfd);
+        }
+        execl("/system/bin/cmd", "cmd", "activity", "task", "resize", a0, a1, a2, a3, a4, nullptr);
+        _exit(127);
+    }
+    if (entry != nullptr) entry->move_worker = worker;
+    return "OK\n";
 }
 
 static void handle_prop(const char *key, const char *val) {
@@ -823,6 +890,9 @@ int main(int argc, char **argv) {
             update_snap_mode();
             if (strncmp(buf, "DESKTOP ", 8) == 0) {
                 const char *reply = handle_desktop_state(cli, buf + 8);
+                (void)write(cli, reply, strlen(reply));
+            } else if (strncmp(buf, "MOVE ", 5) == 0) {
+                const char *reply = handle_desktop_move(cli, buf + 5);
                 (void)write(cli, reply, strlen(reply));
             } else if (strncmp(buf, "RAIL ", 5) == 0) {
                 const char *reply = handle_rail_session(cli, buf + 5) ? "OK\n" : "ERR\n";

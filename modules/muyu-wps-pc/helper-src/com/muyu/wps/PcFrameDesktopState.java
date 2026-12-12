@@ -104,11 +104,18 @@ final class PcFrameDesktopState implements Runnable {
             Object candidate = manager.getMethod("V", int.class).invoke(instance, candidateId);
             if (candidate == null || windowId.getInt(candidate) != candidateId) return false;
             long session = sessionId.getLong(candidate);
+            if (session == 0 || session != sessionId.getLong(owner)) return false;
+
             Class<?> info = surfaceInfo.getType();
-            return session != 0 && session == sessionId.getLong(owner)
-                    && !info.getField("g").getBoolean(candidate)  // isPopWindow
-                    && !info.getField("j").getBoolean(candidate)  // isModal
-                    && railWidth.getInt(candidate) >= 320 && railHeight.getInt(candidate) >= 240;
+            boolean isPopWindow = info.getField("g").getBoolean(candidate);
+            boolean isModal = info.getField("j").getBoolean(candidate);
+            if (isModal) return false;
+
+            int w = railWidth.getInt(candidate);
+            int h = railHeight.getInt(candidate);
+            // Separate all non-modal windows and pop-ups (including early-launch 0x0 metadata
+            // or compact >= 240x180 pop-ups) into their own Android freeform task.
+            return (w == 0 && h == 0) || (w >= 240 && h >= 180);
         } catch (ReflectiveOperationException | RuntimeException e) {
             Log.w(TAG, "PC Frame launch metadata unavailable", e);
             return false;
@@ -117,6 +124,12 @@ final class PcFrameDesktopState implements Runnable {
 
     boolean ownsViewport() {
         return ownsViewport;
+    }
+
+    void requestMoveBy(final int dx, final int dy) {
+        if (dx == 0 && dy == 0) return;
+        final String cmd = "MOVE " + taskId + " " + dx + " " + dy + "\n";
+        IO.execute(() -> exchange(cmd));
     }
 
     @Override
@@ -152,6 +165,8 @@ final class PcFrameDesktopState implements Runnable {
             int width = host.getWidth() & ~1;
             int height = host.getHeight() & ~1;
             String state = maximized.getBoolean(info) ? "max" : "restore";
+            // Keep Weston RAIL surface anchored at (0, 0) within each Android task so
+            // touch input coordinates in SessionView map 1:1 without desktop offset drift.
             boolean fits = railLeft.getInt(info) == 0 && railTop.getInt(info) == 0
                     && railWidth.getInt(info) == width && railHeight.getInt(info) == height;
             String viewport = width >= 320 && width <= 8192 && height >= 240 && height <= 8192

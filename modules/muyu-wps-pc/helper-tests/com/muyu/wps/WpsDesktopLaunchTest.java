@@ -67,6 +67,23 @@ public final class WpsDesktopLaunchTest {
         check(!WpsDesktopLaunch.prepare(WORKSPACE, document, WINDOW, options, false),
                 "An explicit fullscreen request must retain its options");
         check(options.getInt(WINDOWING_MODE) == 1, "An explicit fullscreen request was overwritten");
+
+        options.clear();
+        Intent fromDialog = launch(DIALOG, 1004, 0);
+        check(WpsDesktopLaunch.prepare(DIALOG, fromDialog, WINDOW, options, true),
+                "An independent popup launched from a dialog must open as its own workspace");
+        check(WORKSPACE.equals(fromDialog.getComponent().getClassName())
+                        && (fromDialog.getFlags() & NEW_WINDOW) == NEW_WINDOW
+                        && (fromDialog.getFlags() & Intent.FLAG_ACTIVITY_NEW_DOCUMENT) != 0,
+                "The promoted popup must use NEW_TASK|MULTIPLE_TASK|NEW_DOCUMENT");
+
+        Intent noOpts = launch(DIALOG, 1005, 0);
+        check(WpsDesktopLaunch.prepare(WORKSPACE, noOpts, WINDOW, null, true),
+                "An independent window with null options must still promote to its own workspace");
+        check(WORKSPACE.equals(noOpts.getComponent().getClassName())
+                        && (noOpts.getFlags() & NEW_WINDOW) == NEW_WINDOW,
+                "Null-options promotion must still set independent task flags");
+
         check(!WpsDesktopLaunch.prepare(WORKSPACE, document, null, new Bundle(), false),
                 "The desktop handoff must be limited to freeform");
         check(!WpsDesktopLaunch.prepare(WORKSPACE,

@@ -30,6 +30,7 @@ static bool propctl_rpc(const char *req, char *out_buf, size_t out_sz);
 
 static bool g_is_wps_launcher = false;
 static bool g_is_mslg_rdp = false;
+static bool g_is_systemui = false;
 
 static void (*orig_native_set)(JNIEnv *, jclass, jstring, jstring) = nullptr;
 static jstring (*orig_native_get)(JNIEnv *, jclass, jstring, jstring) = nullptr;
@@ -115,6 +116,81 @@ static void try_install_mw_helper(JNIEnv *env) {
     if (atCls) env->DeleteLocalRef(atCls);
 
     pthread_mutex_unlock(&g_mw_helper_mtx);
+}
+
+static std::atomic<bool> g_sysui_helper_installed{false};
+static pthread_mutex_t g_sysui_helper_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static void try_install_sysui_helper(JNIEnv *env) {
+    if (!g_is_systemui || g_sysui_helper_installed.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (env == nullptr || env->ExceptionCheck()) {
+        return;
+    }
+    if (pthread_mutex_trylock(&g_sysui_helper_mtx) != 0) {
+        return;
+    }
+    if (g_sysui_helper_installed.load(std::memory_order_relaxed)) {
+        pthread_mutex_unlock(&g_sysui_helper_mtx);
+        return;
+    }
+
+    jclass atCls = env->FindClass("android/app/ActivityThread");
+    jmethodID curAppMid = atCls ? env->GetStaticMethodID(atCls, "currentApplication", "()Landroid/app/Application;") : nullptr;
+    jobject app = curAppMid ? env->CallStaticObjectMethod(atCls, curAppMid) : nullptr;
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        app = nullptr;
+    }
+    if (app == nullptr) {
+        if (atCls) env->DeleteLocalRef(atCls);
+        pthread_mutex_unlock(&g_sysui_helper_mtx);
+        return;
+    }
+
+    jclass objCls = env->GetObjectClass(app);
+    jmethodID getClMid = objCls ? env->GetMethodID(objCls, "getClassLoader", "()Ljava/lang/ClassLoader;") : nullptr;
+    jobject parentCl = getClMid ? env->CallObjectMethod(app, getClMid) : nullptr;
+
+    jobject dexBuf = env->NewDirectByteBuffer(const_cast<uint8_t *>(kMwHelperDex), sizeof(kMwHelperDex));
+    jclass imdclCls = env->FindClass("dalvik/system/InMemoryDexClassLoader");
+    jmethodID imdclCtor = imdclCls ? env->GetMethodID(imdclCls, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V") : nullptr;
+    jobject loader = (imdclCtor && dexBuf && parentCl)
+                         ? env->NewObject(imdclCls, imdclCtor, dexBuf, parentCl)
+                         : nullptr;
+
+    jmethodID loadClsMid = imdclCls ? env->GetMethodID(imdclCls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") : nullptr;
+    jstring helperName = loader ? env->NewStringUTF("com.muyu.wps.MuyuWpsSysUiHelper") : nullptr;
+    jclass helperCls = (loadClsMid && helperName)
+                           ? reinterpret_cast<jclass>(env->CallObjectMethod(loader, loadClsMid, helperName))
+                           : nullptr;
+
+    jmethodID installMid = helperCls ? env->GetStaticMethodID(helperCls, "install", "()Z") : nullptr;
+    jboolean ok = installMid ? env->CallStaticBooleanMethod(helperCls, installMid) : JNI_FALSE;
+
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        ok = JNI_FALSE;
+    }
+
+    if (ok == JNI_TRUE) {
+        g_sysui_helper_installed.store(true, std::memory_order_release);
+        LOGI("Loaded and installed MuyuWpsSysUiHelper inside com.android.systemui");
+    }
+
+    if (helperCls) env->DeleteLocalRef(helperCls);
+    if (helperName) env->DeleteLocalRef(helperName);
+    if (loader) env->DeleteLocalRef(loader);
+    if (imdclCls) env->DeleteLocalRef(imdclCls);
+    if (dexBuf) env->DeleteLocalRef(dexBuf);
+    if (parentCl) env->DeleteLocalRef(parentCl);
+    if (objCls) env->DeleteLocalRef(objCls);
+    if (app) env->DeleteLocalRef(app);
+    if (atCls) env->DeleteLocalRef(atCls);
+
+    pthread_mutex_unlock(&g_sysui_helper_mtx);
 }
 
 // ============================================================================
@@ -341,28 +417,52 @@ static void apply_viewport_message(const char *line) {
             send_workarea_locked(g_active_rail, width, height, false);
         }
         pthread_mutex_unlock(&g_rail_mtx);
-    } else if (sscanf(line, "SNAP %20lld %9d %4d %4d %c", &session, &window, &width, &height, &extra) == 4) {
-        if (session == 0 || window <= 0 || width < 320 || height < 240) return;
-        pthread_mutex_lock(&g_rail_mtx);
-        if (session == supported_snap_session_locked() && width <= g_output_dim && height <= g_output_dim) {
-            struct SnapOrder {
-                uint32_t window_id;
-                int16_t left, top, right, bottom;
-            } order = {static_cast<uint32_t>(window), 0, 0,
-                       static_cast<int16_t>(width), static_cast<int16_t>(height)};
-            static_assert(sizeof(SnapOrder) == 12);
-            auto snap = *reinterpret_cast<uint32_t (**)(void *, const SnapOrder *)>(
-                    static_cast<char *>(g_active_rail) + 0xd8);
-            if (snap != nullptr) {
-                uint32_t rc = snap(g_active_rail, &order);
-                LOGI("RAIL viewport for window %d -> %dx%d (rc=%u)", window, width, height, rc);
-            }
+    } else {
+        int left = 0, top = 0;
+        bool is_snap = false;
+        if (sscanf(line, "SNAP %20lld %9d %4d %4d %4d %4d %c",
+                   &session, &window, &left, &top, &width, &height, &extra) == 6) {
+            is_snap = true;
+        } else if (sscanf(line, "SNAP %20lld %9d %4d %4d %c",
+                          &session, &window, &width, &height, &extra) == 4) {
+            left = 0;
+            top = 0;
+            is_snap = true;
         }
-        pthread_mutex_unlock(&g_rail_mtx);
-    } else if (sscanf(line, "%4dx%4d%c", &width, &height, &extra) == 2 && width >= 320 && height >= 240) {
-        pthread_mutex_lock(&g_rail_mtx);
-        if (g_rail_ready) send_workarea_locked(g_active_rail, width, height, false);
-        pthread_mutex_unlock(&g_rail_mtx);
+        if (is_snap) {
+            if (session == 0 || window <= 0 || width < 320 || height < 240) return;
+            pthread_mutex_lock(&g_rail_mtx);
+            if (session == supported_snap_session_locked() && width <= g_output_dim && height <= g_output_dim) {
+                if (left < 0) left = 0;
+                if (top < 0) top = 0;
+                if (left + width > g_output_dim) left = g_output_dim - width;
+                if (top + height > g_output_dim) top = g_output_dim - height;
+                struct SnapOrder {
+                    uint32_t window_id;
+                    int16_t left, top, right, bottom;
+                } order = {static_cast<uint32_t>(window),
+                           static_cast<int16_t>(left),
+                           static_cast<int16_t>(top),
+                           static_cast<int16_t>(left + width),
+                           static_cast<int16_t>(top + height)};
+                static_assert(sizeof(SnapOrder) == 12);
+                auto snap = *reinterpret_cast<uint32_t (**)(void *, const SnapOrder *)>(
+                        static_cast<char *>(g_active_rail) + 0xd8);
+                if (snap != nullptr) {
+                    uint32_t rc = snap(g_active_rail, &order);
+                    LOGI("RAIL viewport for window %d -> (%d,%d)+%dx%d (rc=%u)",
+                         window, left, top, width, height, rc);
+                }
+            }
+            pthread_mutex_unlock(&g_rail_mtx);
+            return;
+        }
+        if (sscanf(line, "%4dx%4d%c", &width, &height, &extra) == 2 && width >= 320 && height >= 240) {
+            pthread_mutex_lock(&g_rail_mtx);
+            if (g_rail_ready) send_workarea_locked(g_active_rail, width, height, false);
+            pthread_mutex_unlock(&g_rail_mtx);
+        }
+        return;
     }
 }
 
@@ -714,6 +814,12 @@ static void hooked_native_set(JNIEnv *env, jclass clazz, jstring jkey, jstring j
 static jstring hooked_native_get(JNIEnv *env, jclass clazz, jstring jkey, jstring jdef) {
     if (g_is_wps_launcher && !g_mw_helper_installed.load(std::memory_order_acquire)) {
         try_install_mw_helper(env);
+    } else if (g_is_systemui) {
+        if (!g_sysui_helper_installed.load(std::memory_order_acquire)) {
+            try_install_sysui_helper(env);
+        }
+        return orig_native_get ? orig_native_get(env, clazz, jkey, jdef)
+                               : (jdef != nullptr ? jdef : env->NewStringUTF(""));
     }
     if (jkey != nullptr) {
         const char *key = env->GetStringUTFChars(jkey, nullptr);
@@ -760,6 +866,12 @@ static jint hooked_native_get_int(JNIEnv *env, jclass clazz, jstring jkey, jint 
 }
 
 static jboolean hooked_native_get_bool(JNIEnv *env, jclass clazz, jstring jkey, jboolean def) {
+    if (g_is_systemui) {
+        if (!g_sysui_helper_installed.load(std::memory_order_acquire)) {
+            try_install_sysui_helper(env);
+        }
+        return orig_native_get_bool ? orig_native_get_bool(env, clazz, jkey, def) : def;
+    }
     if (jkey != nullptr) {
         const char *key = env->GetStringUTFChars(jkey, nullptr);
         if (key != nullptr) {
@@ -799,6 +911,10 @@ public:
                     target = true;
                     g_is_wps_launcher = true;
                     LOGI("Matched WpsLauncher process: %s", name);
+                } else if (strcmp(name, "com.android.systemui") == 0) {
+                    target = true;
+                    g_is_systemui = true;
+                    LOGI("Matched SystemUI process for WPS single-header policy");
                 }
                 env_->ReleaseStringUTFChars(args->nice_name, name);
             }
@@ -812,6 +928,19 @@ public:
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs * /*args*/) override {
         if (!is_target_) return;
+
+        if (g_is_systemui) {
+            JNINativeMethod sysuiMethods[] = {
+                {"native_get", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                 reinterpret_cast<void *>(hooked_native_get)},
+                {"native_get_boolean", "(Ljava/lang/String;Z)Z",
+                 reinterpret_cast<void *>(hooked_native_get_bool)},
+            };
+            api_->hookJniNativeMethods(env_, "android/os/SystemProperties", sysuiMethods, 2);
+            orig_native_get = reinterpret_cast<jstring (*)(JNIEnv *, jclass, jstring, jstring)>(sysuiMethods[0].fnPtr);
+            orig_native_get_bool = reinterpret_cast<jboolean (*)(JNIEnv *, jclass, jstring, jboolean)>(sysuiMethods[1].fnPtr);
+            return;
+        }
 
         JNINativeMethod methods[] = {
             {"native_set", "(Ljava/lang/String;Ljava/lang/String;)V",

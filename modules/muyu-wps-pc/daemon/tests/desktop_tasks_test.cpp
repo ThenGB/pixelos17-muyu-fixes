@@ -95,6 +95,14 @@ static void check_viewport_routing() {
     len = recv(rdp[1], buffer, sizeof(buffer) - 1, MSG_DONTWAIT);
     assert(len > 0 && strcmp(buffer, "SNAP -42 3 1200 840\n") == 0);
 
+
+    assert(strcmp(handle_desktop_state(launcher[0], "101 -42 3 restore 1200 840 1 1200 944 320 180"), "SNAP\n") == 0);
+    memset(buffer, 0, sizeof(buffer));
+    len = recv(rdp[1], buffer, sizeof(buffer) - 1, MSG_DONTWAIT);
+    assert(len > 0 && strcmp(buffer, "SNAP -42 3 320 180 1200 840\n") == 0);
+    assert(strcmp(handle_desktop_move(launcher[0], "101 0 0"), "OK\n") == 0);
+    assert(strcmp(handle_desktop_move(launcher[0], "0 10 10"), "ERR\n") == 0);
+
     assert(strcmp(handle_desktop_state(launcher[0], "101 -42 3 off"), "OK\n") == 0);
     memset(buffer, 0, sizeof(buffer));
     len = recv(legacy[1], buffer, sizeof(buffer) - 1, MSG_DONTWAIT);

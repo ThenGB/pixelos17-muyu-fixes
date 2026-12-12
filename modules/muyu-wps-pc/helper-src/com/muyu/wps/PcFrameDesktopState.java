@@ -104,11 +104,22 @@ final class PcFrameDesktopState implements Runnable {
             Object candidate = manager.getMethod("V", int.class).invoke(instance, candidateId);
             if (candidate == null || windowId.getInt(candidate) != candidateId) return false;
             long session = sessionId.getLong(candidate);
+            if (session == 0 || session != sessionId.getLong(owner)) return false;
+
             Class<?> info = surfaceInfo.getType();
-            return session != 0 && session == sessionId.getLong(owner)
-                    && !info.getField("g").getBoolean(candidate)  // isPopWindow
-                    && !info.getField("j").getBoolean(candidate)  // isModal
-                    && railWidth.getInt(candidate) >= 320 && railHeight.getInt(candidate) >= 240;
+            boolean isPopWindow = info.getField("g").getBoolean(candidate);
+            boolean isModal = info.getField("j").getBoolean(candidate);
+            if (isModal) return false;
+
+            int w = railWidth.getInt(candidate);
+            int h = railHeight.getInt(candidate);
+            // Non-modal top-level windows (>= 320x240) and substantial floating/secondary
+            // pop-up windows (>= 480x320) should open in their own Android freeform task
+            // rather than being merged into the parent workspace instance.
+            if (!isPopWindow) {
+                return w >= 320 && h >= 240;
+            }
+            return w >= 480 && h >= 320;
         } catch (ReflectiveOperationException | RuntimeException e) {
             Log.w(TAG, "PC Frame launch metadata unavailable", e);
             return false;
@@ -117,6 +128,12 @@ final class PcFrameDesktopState implements Runnable {
 
     boolean ownsViewport() {
         return ownsViewport;
+    }
+
+    void requestMoveBy(final int dx, final int dy) {
+        if (dx == 0 && dy == 0) return;
+        final String cmd = "MOVE " + taskId + " " + dx + " " + dy + "\n";
+        IO.execute(() -> exchange(cmd));
     }
 
     @Override
@@ -151,12 +168,15 @@ final class PcFrameDesktopState implements Runnable {
             }
             int width = host.getWidth() & ~1;
             int height = host.getHeight() & ~1;
+            int originX = Math.max(0, desktop.left) & ~1;
+            int originY = Math.max(0, desktop.top) & ~1;
             String state = maximized.getBoolean(info) ? "max" : "restore";
-            boolean fits = railLeft.getInt(info) == 0 && railTop.getInt(info) == 0
+            boolean fits = railLeft.getInt(info) == originX && railTop.getInt(info) == originY
                     && railWidth.getInt(info) == width && railHeight.getInt(info) == height;
             String viewport = width >= 320 && width <= 8192 && height >= 240 && height <= 8192
                     ? " " + width + " " + height + (fits ? " 0 " : " 1 ")
-                            + desktop.width() + " " + desktop.height() : "";
+                            + desktop.width() + " " + desktop.height()
+                            + " " + originX + " " + originY : "";
             String command = command(state + viewport);
             if (inFlight || (command.equals(acknowledged)
                     && SystemClock.uptimeMillis() < nextRefreshAt)) return;

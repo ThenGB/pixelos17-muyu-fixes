@@ -20,6 +20,7 @@ import android.view.WindowManager;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.util.WeakHashMap;
 
@@ -27,18 +28,21 @@ import java.util.WeakHashMap;
  * Lightweight Android 17 Multi-Window helper loaded inside com.xiaomi.wpslauncher
  * by MuyuWpsZygisk. Tracks real Activity/SessionView dimensions across Fullscreen,
  * Split-Screen, Desktop Windowing (Freeform), and Portrait/Landscape transitions,
- * and publishes them via sys.mslg.mw_size (intercepted by MuyuWpsZygisk -> muyu_mslgd
- * -> MSLgRdp -> Weston RAIL SPI_SETWORKAREA).
+ * bridges MslDragLayout title-bar drags to Android freeform task movement,
+ * and publishes geometry via sys.mslg.mw_size / muyu_mslgd -> MSLgRdp -> Weston RAIL.
  */
 public final class MuyuWpsMwHelper {
     private static final String TAG = "MuyuWpsMwHelper";
     private static final long RESIZE_INTERVAL_MS = 55L;
+    private static final long DRAG_MOVE_INTERVAL_MS = 45L;
     private static final int WINDOWING_MODE_FREEFORM = WpsDesktopLaunch.FREEFORM;
 
     private static volatile boolean sInstalled = false;
     private static final Handler sHandler = new Handler(Looper.getMainLooper());
     private static final WeakHashMap<Activity, View.OnLayoutChangeListener> sListeners = new WeakHashMap<>();
     private static final WeakHashMap<Activity, PcFrameDesktopState> sDesktopStates = new WeakHashMap<>();
+    private static final WeakHashMap<Activity, Long> sLastDragMoveMs = new WeakHashMap<>();
+    private static volatile WeakReference<Activity> sLastResumedActivity = new WeakReference<>(null);
     private static Method sSysPropSet;
 
     private static int sLastSentW = 0;
@@ -93,25 +97,33 @@ public final class MuyuWpsMwHelper {
             instrumentation.addMonitor(new Instrumentation.ActivityMonitor() {
                 public Instrumentation.ActivityResult onStartActivity(
                         Context context, Intent intent, Bundle options) {
-                    if (!(context instanceof Activity) || options == null || intent.getComponent() == null
+                    if (intent == null || intent.getComponent() == null
                             || !WpsDesktopLaunch.PACKAGE.equals(intent.getComponent().getPackageName())) {
                         return null;
                     }
-                    Activity source = (Activity) context;
+                    Activity source = (context instanceof Activity)
+                            ? (Activity) context
+                            : sLastResumedActivity.get();
+                    if (source == null) return null;
+
                     String sourceClass = source.getClass().getName();
                     String targetClass = intent.getComponent().getClassName();
                     if (!WpsDesktopLaunch.WORKSPACE.equals(targetClass)
                             && !WpsDesktopLaunch.DIALOG.equals(targetClass)) return null;
 
                     Rect bounds = getDesktopBounds(source);
-                    PcFrameDesktopState desktop = sDesktopStates.get(source);
-                    boolean independent = bounds != null && WpsDesktopLaunch.DIALOG.equals(targetClass)
-                            && desktop != null && desktop.isIndependentWindow(intent.getIntExtra("window_id", -1));
+                    PcFrameDesktopState desktop = findDesktopState(source);
+                    int winId = intent.getIntExtra("window_id", -1);
+                    boolean independent = bounds != null && winId > 0
+                            && desktop != null && desktop.isIndependentWindow(winId);
                     if (WpsDesktopLaunch.prepare(sourceClass, intent, bounds, options, independent)) {
-                        options.putAll(ActivityOptions.makeCustomAnimation(source, 0, 0).toBundle());
+                        if (options != null) {
+                            options.putAll(ActivityOptions.makeCustomAnimation(source, 0, 0).toBundle());
+                        }
                         Log.i(TAG, "Prepared PC Frame desktop launch for " + intent.getComponent().getClassName()
                                 + (independent ? " (independent window)" : ""));
-                    } else if (bounds == null && WpsDesktopLaunch.WELCOME.equals(sourceClass)
+                    } else if (bounds == null && options != null
+                            && WpsDesktopLaunch.WELCOME.equals(sourceClass)
                             && WpsDesktopLaunch.WORKSPACE.equals(targetClass)) {
                         // Welcome exits after starting the workspace, so avoid a second launcher animation.
                         options.putAll(ActivityOptions.makeCustomAnimation(source, 0, 0).toBundle());
@@ -122,6 +134,15 @@ public final class MuyuWpsMwHelper {
         } catch (ReflectiveOperationException | RuntimeException e) {
             Log.w(TAG, "Desktop launch handoff unavailable", e);
         }
+    }
+
+    private static PcFrameDesktopState findDesktopState(Activity source) {
+        PcFrameDesktopState state = sDesktopStates.get(source);
+        if (state != null) return state;
+        for (PcFrameDesktopState candidate : sDesktopStates.values()) {
+            if (candidate != null) return candidate;
+        }
+        return null;
     }
 
     static Rect getDesktopBounds(Activity activity) {
@@ -188,6 +209,36 @@ public final class MuyuWpsMwHelper {
                 if (navCover != null) {
                     navCover.setVisibility(View.GONE);
                 }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * When MslDragLayout intercepts a WPS title-bar drag inside a freeform workspace,
+     * it shifts the child's leftMargin/topMargin rather than moving the Android task.
+     * Forward that delta to muyu_mslgd (MOVE) and keep the surface pinned at (0, 0).
+     */
+    private static void forwardTitleDragToTask(Activity activity, View target) {
+        if (getDesktopBounds(activity) == null) return;
+        PcFrameDesktopState desktop = sDesktopStates.get(activity);
+        if (desktop == null) return;
+        try {
+            ViewGroup.LayoutParams rawLp = target.getLayoutParams();
+            if (!(rawLp instanceof ViewGroup.MarginLayoutParams)) return;
+            ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) rawLp;
+            int dx = lp.leftMargin;
+            int dy = lp.topMargin;
+            if (dx == 0 && dy == 0) return;
+
+            lp.leftMargin = 0;
+            lp.topMargin = 0;
+            target.setLayoutParams(lp);
+
+            long now = SystemClock.uptimeMillis();
+            Long prev = sLastDragMoveMs.get(activity);
+            if (prev == null || now - prev >= DRAG_MOVE_INTERVAL_MS || Math.abs(dx) >= 24 || Math.abs(dy) >= 24) {
+                sLastDragMoveMs.put(activity, now);
+                desktop.requestMoveBy(dx, dy);
             }
         } catch (Throwable ignored) {}
     }
@@ -293,6 +344,7 @@ public final class MuyuWpsMwHelper {
                                        int oldLeft, int oldTop, int oldRight, int oldBottom) {
                 adjustChromeForMultiWindow(activity);
                 if (isMain) {
+                    forwardTitleDragToTask(activity, v);
                     scheduleWorkspaceResize(activity, v);
                 } else if (isDlg) {
                     clampDialogSurfaceIfNeeded(activity, v);
@@ -340,6 +392,7 @@ public final class MuyuWpsMwHelper {
 
         @Override
         public void onActivityResumed(Activity activity) {
+            sLastResumedActivity = new WeakReference<>(activity);
             attachToActivity(activity);
         }
 
@@ -362,6 +415,7 @@ public final class MuyuWpsMwHelper {
             if (target != null && listener != null) target.removeOnLayoutChangeListener(listener);
             PcFrameDesktopState desktop = sDesktopStates.remove(activity);
             if (desktop != null) desktop.stop();
+            sLastDragMoveMs.remove(activity);
             if (isLinuxVirtualActivity(activity)) sHandler.removeCallbacks(sFlushRunnable);
         }
     }

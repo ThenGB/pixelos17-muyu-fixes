@@ -47,6 +47,12 @@ Gunakan pasangan `(sessionId, windowId)` dari PC Frame untuk menautkan tiap jend
 
 Untuk satu title bar WPS di freeform biasa, terapkan kebijakan dekorasi di WMShell khusus pada task dokumen WPS yang sudah memasang pengganti header. Kontrol WPS tetap memakai operasi native untuk drag, resize, maximize/restore, minimize, close, dan fokus. Saat integrasi header gagal aktif, tampilkan kontrol sistem agar task tetap bisa dipindahkan atau ditutup. API publik caption transparan masih menampilkan tombol sistem. Mode full immersive AOSP memakai bounds selayar dan menyediakan header sementara. [Caption Android](https://developer.android.com/develop/adaptive-apps/guides/support-desktop-windowing#customizable-header-insets) · [Dekorasi freeform AOSP](https://android.googlesource.com/platform/frameworks/base/+/eabca05795af9a75de6657b6898ab185d756df1e/libs/WindowManager/Shell/src/com/android/wm/shell/windowdecor/DesktopModeWindowDecorViewModel.java#1646) · [Desktop immersive AOSP](https://android.googlesource.com/platform/frameworks/base/+/a4dc88d7199beb4416663c581e070c08ff20ace1/libs/WindowManager/Shell/src/com/android/wm/shell/desktopmode/DesktopImmersiveController.kt)
 
+Saat tombol WPS memaksimalkan task, Weston dapat mempertahankan tinggi work area `3018 px` ketika Android menyediakan viewport `2914 px`. Pada tablet, jendela yang sama menerima ukuran yang cocok setelah di-restore. Uji berikutnya perlu mengukur surface saat maximized dan mengikat work area Weston ke area desktop yang memotong inset sistem.
+
+## Login Xiaomi
+
+Bundel Linux memiliki provider Xiaomi di `libkqingaccountsdk.so`, dengan label `Login via Xiaomi` dan domain `account.xiaomi.com`. Dialog yang diuji menawarkan WeChat, Phone, Email, SSO, dan menu lainnya yang membuka dialog persetujuan Kingsoft. Alur yang memakai akun Android tetap perlu memverifikasi client ID dan redirect URI resmi WPS, lalu mengembalikan hasil persetujuan ke sesi login yang membukanya. [SDK akun perangkat Xiaomi](https://github.com/xiaomi-passport/oauth-android-sdk) · [Penukaran kode otorisasi Xiaomi](https://dev.mi.com/xiaomihyperos/documentation/detail?pId=1708)
+
 ## Verifikasi untuk implementasi berikutnya
 
 Pada build WPS yang diuji, **View → New Window** membuat tab dokumen kedua di workspace yang sama. Hitung task Android dan ID PC Frame untuk membuktikan dua jendela mandiri. [Panduan WPS untuk tab dan jendela mandiri](https://help.wps.com/c/software-installation/2089974879076827138-guide-to-using-tab-bar-feature-in-wps-client)

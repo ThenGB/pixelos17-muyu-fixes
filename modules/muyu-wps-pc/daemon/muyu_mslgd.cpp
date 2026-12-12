@@ -474,6 +474,10 @@ static void start_mslgd() {
         setenv("TMPDIR", "/dev/msl/rdp", 1);
         // Xiaomi's Weston has Snap support but leaves it disabled by default.
         setenv("WESTON_RDP_WINDOW_SNAP_ARRANGE", "true", 1);
+        // Scale WPS Office PC UI from 250% (240 DPI) to 175% (168 DPI) so Home/Recent
+        // and front-page cards fit cleanly inside freeform windows without horizontal clipping.
+        setenv("WPS_FORCED_DPI", "168", 1);
+        setenv("QT_FONT_DPI", "168", 1);
         setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
         gid_t sup_gids[] = {1023, 3003, 9997, 7100};
         setgroups(4, sup_gids);

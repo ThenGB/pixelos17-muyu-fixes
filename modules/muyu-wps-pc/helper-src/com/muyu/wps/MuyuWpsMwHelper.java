@@ -24,6 +24,7 @@ import android.view.ViewGroup;
 import android.widget.FrameLayout;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -332,9 +333,50 @@ public final class MuyuWpsMwHelper {
         }
     }
 
+    private static void resetFreeformSurfaceMargins(Activity activity) {
+        if (getDesktopBounds(activity) == null) return;
+        try {
+            // Zero LinuxVirtualActivity's cached internal surface offsets (b0, c0) so E0()
+            // never re-applies stale X11 screen coordinates inside an independent freeform task.
+            Class<?> cls = activity.getClass();
+            while (cls != null && cls != Object.class) {
+                if (WpsDesktopLaunch.WORKSPACE.equals(cls.getName())) {
+                    try {
+                        Field fb = cls.getDeclaredField("b0");
+                        fb.setAccessible(true);
+                        if (fb.getInt(activity) != 0) fb.setInt(activity, 0);
+                        Field fc = cls.getDeclaredField("c0");
+                        fc.setAccessible(true);
+                        if (fc.getInt(activity) != 0) fc.setInt(activity, 0);
+                    } catch (Throwable ignored) {}
+                    break;
+                }
+                cls = cls.getSuperclass();
+            }
+            int ivId = activity.getResources().getIdentifier("iv_content", "id", activity.getPackageName());
+            if (ivId != 0) {
+                View iv = activity.findViewById(ivId);
+                if (iv != null && iv.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                    ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) iv.getLayoutParams();
+                    if (lp.leftMargin != 0 || lp.topMargin != 0) {
+                        lp.leftMargin = 0;
+                        lp.topMargin = 0;
+                        iv.setLayoutParams(lp);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private static void scheduleWorkspaceResize(Activity activity, View host) {
+        // In Android Desktop Mode (freeform), each window's PcFrameDesktopState manages its own
+        // individual RAIL SNAP viewport; never pollute global sys.mslg.mw_size across windows.
+        if (getDesktopBounds(activity) != null) {
+            resetFreeformSurfaceMargins(activity);
+            return;
+        }
         PcFrameDesktopState desktop = sDesktopStates.get(activity);
-        if (desktop == null || !desktop.ownsViewport() || getDesktopBounds(activity) == null) {
+        if (desktop == null || !desktop.ownsViewport()) {
             scheduleResize(host.getWidth(), host.getHeight());
         }
     }
@@ -356,7 +398,8 @@ public final class MuyuWpsMwHelper {
         if (activity == null) return;
         final boolean isMain = isLinuxVirtualActivity(activity);
         final boolean isDlg = isWpsDialogActivity(activity);
-        if (!isMain && !isDlg) {
+        final boolean isWorkspace = isMain || isDlg;
+        if (!isWorkspace) {
             try {
                 activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
             } catch (Throwable ignored) {}
@@ -366,8 +409,10 @@ public final class MuyuWpsMwHelper {
         adjustChromeForMultiWindow(activity);
 
         if (sListeners.containsKey(activity)) {
+            PcFrameDesktopState existing = sDesktopStates.get(activity);
+            if (existing != null) existing.start();
             View target = findTargetView(activity);
-            if (isMain && target != null && target.getWidth() >= 320 && target.getHeight() >= 240) {
+            if (target != null && target.getWidth() >= 320 && target.getHeight() >= 240) {
                 scheduleWorkspaceResize(activity, target);
             }
             return;
@@ -381,25 +426,27 @@ public final class MuyuWpsMwHelper {
             public void onLayoutChange(View v, int left, int top, int right, int bottom,
                                        int oldLeft, int oldTop, int oldRight, int oldBottom) {
                 adjustChromeForMultiWindow(activity);
-                if (isMain) {
-                    forwardTitleDragToTask(activity, v);
-                    scheduleWorkspaceResize(activity, v);
-                } else if (isDlg) {
+                PcFrameDesktopState desk = sDesktopStates.get(activity);
+                if (desk != null) desk.start();
+                forwardTitleDragToTask(activity, v);
+                scheduleWorkspaceResize(activity, v);
+                if (isDlg && getDesktopBounds(activity) == null) {
                     clampDialogSurfaceIfNeeded(activity, v);
                 }
             }
         };
         target.addOnLayoutChangeListener(listener);
         sListeners.put(activity, listener);
-        if (isMain) {
-            PcFrameDesktopState desktop = PcFrameDesktopState.attach(activity, target, sHandler);
-            if (desktop != null) sDesktopStates.put(activity, desktop);
-            installTitleBarDragProxy(activity);
+        PcFrameDesktopState desktop = PcFrameDesktopState.attach(activity, target, sHandler);
+        if (desktop != null) {
+            sDesktopStates.put(activity, desktop);
+            desktop.start();
         }
+        installTitleBarDragProxy(activity);
 
-        if (isMain && target.getWidth() >= 320 && target.getHeight() >= 240) {
+        if (target.getWidth() >= 320 && target.getHeight() >= 240) {
             scheduleWorkspaceResize(activity, target);
-        } else if (isMain) {
+        } else {
             target.post(new Runnable() {
                 @Override
                 public void run() {
@@ -426,10 +473,6 @@ public final class MuyuWpsMwHelper {
                 private boolean dragging = false;
                 private float downRawX = 0f;
                 private float downRawY = 0f;
-                private float lastRawX = 0f;
-                private float lastRawY = 0f;
-                private int accumDx = 0;
-                private int accumDy = 0;
                 private long lastFlushMs = 0L;
 
                 private boolean isInDragZone(MotionEvent ev, int viewW, boolean modal) {
@@ -466,10 +509,6 @@ public final class MuyuWpsMwHelper {
                                     dragging = false;
                                     downRawX = ev.getRawX();
                                     downRawY = ev.getRawY();
-                                    lastRawX = downRawX;
-                                    lastRawY = downRawY;
-                                    accumDx = 0;
-                                    accumDy = 0;
                                     lastFlushMs = SystemClock.uptimeMillis();
                                 } else {
                                     tracking = false;
@@ -478,10 +517,10 @@ public final class MuyuWpsMwHelper {
                             } else if (tracking && action == MotionEvent.ACTION_MOVE) {
                                 float rx = ev.getRawX();
                                 float ry = ev.getRawY();
+                                int totalDx = Math.round(rx - downRawX);
+                                int totalDy = Math.round(ry - downRawY);
                                 if (!dragging) {
-                                    float distX = rx - downRawX;
-                                    float distY = ry - downRawY;
-                                    if (distX * distX + distY * distY >= (float) (touchSlop * touchSlop)) {
+                                    if (totalDx * totalDx + totalDy * totalDy >= touchSlop * touchSlop) {
                                         dragging = true;
                                         MotionEvent cancel = MotionEvent.obtain(ev);
                                         cancel.setAction(MotionEvent.ACTION_CANCEL);
@@ -490,29 +529,15 @@ public final class MuyuWpsMwHelper {
                                         } finally {
                                             cancel.recycle();
                                         }
-                                        accumDx += Math.round(rx - downRawX);
-                                        accumDy += Math.round(ry - downRawY);
-                                        lastRawX = rx;
-                                        lastRawY = ry;
-                                        desktop.requestMoveBy(accumDx, accumDy);
-                                        accumDx = 0;
-                                        accumDy = 0;
+                                        desktop.sendDragStart(totalDx, totalDy);
                                         lastFlushMs = SystemClock.uptimeMillis();
                                         return Boolean.TRUE;
                                     }
                                 } else {
-                                    accumDx += Math.round(rx - lastRawX);
-                                    accumDy += Math.round(ry - lastRawY);
-                                    lastRawX = rx;
-                                    lastRawY = ry;
                                     long now = SystemClock.uptimeMillis();
-                                    if (now - lastFlushMs >= 28L || Math.abs(accumDx) >= 24 || Math.abs(accumDy) >= 24) {
-                                        if (accumDx != 0 || accumDy != 0) {
-                                            desktop.requestMoveBy(accumDx, accumDy);
-                                            accumDx = 0;
-                                            accumDy = 0;
-                                            lastFlushMs = now;
-                                        }
+                                    if (now - lastFlushMs >= 8L) {
+                                        desktop.sendDragMove(totalDx, totalDy);
+                                        lastFlushMs = now;
                                     }
                                     return Boolean.TRUE;
                                 }
@@ -523,19 +548,13 @@ public final class MuyuWpsMwHelper {
                                 tracking = false;
                                 dragging = false;
                                 if (wasDragging) {
-                                    if (action == MotionEvent.ACTION_UP) {
-                                        accumDx += Math.round(ev.getRawX() - lastRawX);
-                                        accumDy += Math.round(ev.getRawY() - lastRawY);
-                                    }
-                                    if (accumDx != 0 || accumDy != 0) {
-                                        desktop.requestMoveBy(accumDx, accumDy);
-                                        accumDx = 0;
-                                        accumDy = 0;
-                                    }
+                                    int totalDx = Math.round(ev.getRawX() - downRawX);
+                                    int totalDy = Math.round(ev.getRawY() - downRawY);
+                                    desktop.sendDragEnd(totalDx, totalDy);
                                     return Boolean.TRUE;
                                 }
                             }
-                        } else {
+                        } else if (dragging) {
                             tracking = false;
                             dragging = false;
                         }
@@ -543,7 +562,6 @@ public final class MuyuWpsMwHelper {
                     return method.invoke(orig, args);
                 }
             };
-
             Window.Callback proxy = (Window.Callback) Proxy.newProxyInstance(
                     Window.Callback.class.getClassLoader(),
                     new Class<?>[]{Window.Callback.class},

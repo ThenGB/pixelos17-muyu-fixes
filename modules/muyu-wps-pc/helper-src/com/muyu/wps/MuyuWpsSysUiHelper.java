@@ -3,6 +3,12 @@ package com.muyu.wps;
 import android.app.ActivityManager;
 import android.app.Application;
 import android.content.ComponentName;
+import android.graphics.Rect;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -350,6 +356,8 @@ public final class MuyuWpsSysUiHelper {
                     wrapped.handleWpsDecor(taskId, decor);
                 }
                 mapField.set(decorVm, wrapped);
+                startSysUiDragBridge(wrapped, taskOrganizer,
+                        shellHandler != null ? shellHandler : new Handler(Looper.getMainLooper()));
                 Log.i(TAG, "Wrapped mWindowDecorByTaskId (" + existing.size()
                         + " existing tasks, desktopCtrl=" + (desktopTasksController != null) + ")");
             } catch (Throwable e) {
@@ -405,6 +413,10 @@ public final class MuyuWpsSysUiHelper {
 
         void putRaw(int key, Object value) {
             super.put(key, value);
+        }
+
+        Object getRaw(int key) {
+            return super.get(key);
         }
 
         @Override
@@ -509,8 +521,9 @@ public final class MuyuWpsSysUiHelper {
                     if (h == null) h = fallbackHandler;
                     final Runnable suppress = () -> suppressCaption(defaultDecor, taskOrganizer);
                     h.post(suppress);
-                    h.postDelayed(suppress, 120L);
-                    h.postDelayed(suppress, 350L);
+                    h.postDelayed(suppress, 24L);
+                    h.postDelayed(suppress, 80L);
+                    h.postDelayed(suppress, 220L);
                 }
             } catch (Throwable ignored) {}
         }
@@ -733,5 +746,298 @@ public final class MuyuWpsSysUiHelper {
             }
         }
         return null;
+    }
+
+    // --- Native 120fps SurfaceControl drag bridge (zero WM relayout / zero flicker) ---
+    private static final String CONTROL_SOCKET = "/dev/msl/rdp/.propctl";
+    private static final AtomicBoolean sDragBridgeStarted = new AtomicBoolean(false);
+    private static volatile Method sCachedTxSetPosition;
+    private static volatile Method sCachedWctSetBounds;
+    private static volatile Field sCachedTaskSurfaceField;
+    private static volatile Method sCachedGetTaskSurfaceMethod;
+    private static volatile Field sCachedTokenField;
+
+    private static int sDragTaskId = -1;
+    private static Object sDragLeash = null;
+    private static Object sDragToken = null;
+    private static Object sDragDefaultDecor = null;
+    private static Rect sDragStartBounds = null;
+    private static Rect sDragWorkArea = null;
+
+    private static void startSysUiDragBridge(final WpsCaptionSparseArray wrapped,
+                                             final Object taskOrganizer,
+                                             final Handler shellHandler) {
+        if (!sDragBridgeStarted.compareAndSet(false, true)) return;
+        Thread t = new Thread(() -> runDragSocketLoop(wrapped, taskOrganizer, shellHandler),
+                "muyu-wps-sysui-drag");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static void runDragSocketLoop(final WpsCaptionSparseArray wrapped,
+                                          final Object taskOrganizer,
+                                          final Handler shellHandler) {
+        while (true) {
+            try (LocalSocket sock = new LocalSocket()) {
+                sock.connect(new LocalSocketAddress(CONTROL_SOCKET, LocalSocketAddress.Namespace.FILESYSTEM));
+                sock.getOutputStream().write("SUB_SYSUI\n".getBytes(StandardCharsets.US_ASCII));
+                sock.getOutputStream().flush();
+                Log.i(TAG, "Connected SystemUI native SurfaceControl drag bridge");
+                BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(sock.getInputStream(), StandardCharsets.US_ASCII));
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    final String[] parts = line.trim().split(" ");
+                    if (parts.length != 4) continue;
+                    final String verb = parts[0];
+                    final int taskId;
+                    final int dx;
+                    final int dy;
+                    try {
+                        taskId = Integer.parseInt(parts[1]);
+                        dx = Integer.parseInt(parts[2]);
+                        dy = Integer.parseInt(parts[3]);
+                    } catch (NumberFormatException ignored) {
+                        continue;
+                    }
+                    shellHandler.post(() -> {
+                        if ("DRAG_START".equals(verb)) {
+                            handleDragStart(wrapped, taskOrganizer, shellHandler, taskId, dx, dy);
+                        } else if ("DRAG_MOVE".equals(verb)) {
+                            handleDragMove(taskId, dx, dy);
+                        } else if ("DRAG_END".equals(verb)) {
+                            handleDragEnd(taskOrganizer, shellHandler, taskId, dx, dy);
+                        }
+                    });
+                }
+            } catch (Throwable e) {
+                try {
+                    Thread.sleep(1500L);
+                } catch (InterruptedException ignored) {
+                    return;
+                }
+            }
+        }
+    }
+
+    private static void ensureDragReflectionCached(Object taskOrganizer) throws Exception {
+        ensureTxHandlesCached();
+        if (sCachedTxSetPosition == null) {
+            Class<?> txCls = sCachedTxCtor.getDeclaringClass();
+            Class<?> scCls = Class.forName("android.view.SurfaceControl");
+            Method sp = txCls.getMethod("setPosition", scCls, float.class, float.class);
+            sp.setAccessible(true);
+            sCachedTxSetPosition = sp;
+        }
+        if (sCachedWctSetBounds == null) {
+            Class<?> tokenCls = Class.forName("android.window.WindowContainerToken");
+            Method sb = sCachedWctCls.getMethod("setBounds", tokenCls, Rect.class);
+            sb.setAccessible(true);
+            sCachedWctSetBounds = sb;
+        }
+        Class<?> orgCls = taskOrganizer.getClass();
+        if (sCachedOrgCls != orgCls || sCachedApplyTransactionMethod == null) {
+            Method applyWct = findMethod(orgCls, "applyTransaction", sCachedWctCls);
+            if (applyWct != null) applyWct.setAccessible(true);
+            sCachedApplyTransactionMethod = applyWct;
+            sCachedOrgCls = orgCls;
+        }
+    }
+
+    private static Object getDecorTaskSurface(Object wrapper, Object defaultDecor) {
+        try {
+            if (sCachedGetTaskSurfaceMethod == null) {
+                Method m = findMethod(wrapper.getClass(), "getTaskSurface");
+                if (m != null) {
+                    m.setAccessible(true);
+                    sCachedGetTaskSurfaceMethod = m;
+                }
+            }
+            if (sCachedGetTaskSurfaceMethod != null) {
+                Object res = sCachedGetTaskSurfaceMethod.invoke(wrapper);
+                if (res != null) return res;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (sCachedTaskSurfaceField == null) {
+                Field f = findField(defaultDecor.getClass(), "taskSurface");
+                if (f != null) {
+                    f.setAccessible(true);
+                    sCachedTaskSurfaceField = f;
+                }
+            }
+            if (sCachedTaskSurfaceField != null) {
+                Object res = sCachedTaskSurfaceField.get(defaultDecor);
+                if (res != null) return res;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static Object getTaskToken(ActivityManager.RunningTaskInfo info) {
+        try {
+            if (sCachedTokenField == null) {
+                Field f = findField(info.getClass(), "token");
+                if (f != null) {
+                    f.setAccessible(true);
+                    sCachedTokenField = f;
+                }
+            }
+            return sCachedTokenField != null ? sCachedTokenField.get(info) : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Rect[] getTaskBoundsAndMax(ActivityManager.RunningTaskInfo info) {
+        try {
+            Field cfgField = findField(info.getClass(), "configuration");
+            if (cfgField == null) return null;
+            cfgField.setAccessible(true);
+            Object cfg = cfgField.get(info);
+            if (cfg == null) return null;
+            Object winCfg = cfg.getClass().getField("windowConfiguration").get(cfg);
+            Rect bounds = (Rect) winCfg.getClass().getMethod("getBounds").invoke(winCfg);
+            Rect maxBounds = (Rect) winCfg.getClass().getMethod("getMaxBounds").invoke(winCfg);
+            return new Rect[]{new Rect(bounds), new Rect(maxBounds)};
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static int clampInt(int v, int lo, int hi) {
+        if (hi < lo) return lo;
+        return Math.max(lo, Math.min(hi, v));
+    }
+
+    private static volatile Method sCachedScIsValid;
+
+    private static boolean isSurfaceValid(Object leash) {
+        if (leash == null) return false;
+        try {
+            if (sCachedScIsValid == null) {
+                Method m = leash.getClass().getMethod("isValid");
+                m.setAccessible(true);
+                sCachedScIsValid = m;
+            }
+            return Boolean.TRUE.equals(sCachedScIsValid.invoke(leash));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void applySurfacePosition(Object leash, int x, int y) {
+        if (!isSurfaceValid(leash)) return;
+        try {
+            Object tx = sCachedTxCtor.newInstance();
+            sCachedTxSetPosition.invoke(tx, leash, (float) x, (float) y);
+            sCachedTxApply.invoke(tx);
+            sCachedTxClose.invoke(tx);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void handleDragStart(WpsCaptionSparseArray wrapped, Object taskOrganizer,
+                                        Handler shellHandler, int taskId, int dx, int dy) {
+        try {
+            Object wrapper = wrapped.getRaw(taskId);
+            if (wrapper == null) return;
+            Object defaultDecor = unwrapDefaultDecoration(wrapper);
+            if (defaultDecor == null) return;
+            ActivityManager.RunningTaskInfo info = getDecorTaskInfo(defaultDecor);
+            if (info == null) return;
+            Object leash = getDecorTaskSurface(wrapper, defaultDecor);
+            Object token = getTaskToken(info);
+            Rect[] bm = getTaskBoundsAndMax(info);
+            if (!isSurfaceValid(leash) || token == null || bm == null) return;
+
+            ensureDragReflectionCached(taskOrganizer);
+            Rect bounds = bm[0];
+            Rect maxBounds = bm[1];
+            int statusH = Math.max(60, Math.min(120, bounds.top > 0 && bounds.top <= 120 ? bounds.top : 60));
+            int navH = 121;
+            Rect workArea = new Rect(0, statusH, maxBounds.width(), Math.max(statusH + 400, maxBounds.height() - navH));
+
+            // If window is currently maximized (filling work area), unmaximize ONCE to 75% floating size
+            if (bounds.width() >= workArea.width() - 32 && bounds.height() >= workArea.height() - 64) {
+                int rw = ((workArea.width() * 3) / 4) & ~1;
+                int rh = ((workArea.height() * 3) / 4) & ~1;
+                int nx = clampInt(workArea.left + (workArea.width() - rw) / 2 + dx,
+                        workArea.left, workArea.right - rw);
+                int ny = clampInt(workArea.top + Math.max(0, dy),
+                        workArea.top, workArea.bottom - rh);
+                Rect restored = new Rect(nx, ny, nx + rw, ny + rh);
+                Object wct = sCachedWctCtor.newInstance();
+                sCachedWctSetBounds.invoke(wct, token, restored);
+                if (sCachedApplyTransactionMethod != null) {
+                    sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
+                }
+                applySurfacePosition(leash, nx, ny);
+                bounds = new Rect(nx - dx, ny - dy, nx - dx + rw, ny - dy + rh);
+                final Object decorRef = defaultDecor;
+                shellHandler.postDelayed(() -> suppressCaption(decorRef, taskOrganizer), 60L);
+            } else {
+                int w = bounds.width();
+                int h = bounds.height();
+                int nx = clampInt(bounds.left + dx, workArea.left, workArea.right - w);
+                int ny = clampInt(bounds.top + dy, workArea.top, workArea.bottom - h);
+                applySurfacePosition(leash, nx, ny);
+            }
+
+            sDragTaskId = taskId;
+            sDragLeash = leash;
+            sDragToken = token;
+            sDragDefaultDecor = defaultDecor;
+            sDragStartBounds = bounds;
+            sDragWorkArea = workArea;
+        } catch (Throwable e) {
+            Log.w(TAG, "handleDragStart failed for task " + taskId + ": " + e);
+        }
+    }
+
+    private static void handleDragMove(int taskId, int dx, int dy) {
+        if (taskId != sDragTaskId || sDragLeash == null || sDragStartBounds == null || sDragWorkArea == null) {
+            return;
+        }
+        int w = sDragStartBounds.width();
+        int h = sDragStartBounds.height();
+        int nx = clampInt(sDragStartBounds.left + dx, sDragWorkArea.left, sDragWorkArea.right - w);
+        int ny = clampInt(sDragStartBounds.top + dy, sDragWorkArea.top, sDragWorkArea.bottom - h);
+        applySurfacePosition(sDragLeash, nx, ny);
+    }
+
+    private static void handleDragEnd(Object taskOrganizer, Handler shellHandler,
+                                      int taskId, int dx, int dy) {
+        if (taskId != sDragTaskId || sDragToken == null || sDragStartBounds == null || sDragWorkArea == null) {
+            return;
+        }
+        try {
+            int w = sDragStartBounds.width();
+            int h = sDragStartBounds.height();
+            int nx = clampInt(sDragStartBounds.left + dx, sDragWorkArea.left, sDragWorkArea.right - w);
+            int ny = clampInt(sDragStartBounds.top + dy, sDragWorkArea.top, sDragWorkArea.bottom - h);
+            Rect finalRect = new Rect(nx, ny, nx + w, ny + h);
+            applySurfacePosition(sDragLeash, nx, ny);
+            Object wct = sCachedWctCtor.newInstance();
+            sCachedWctSetBounds.invoke(wct, sDragToken, finalRect);
+            if (sCachedApplyTransactionMethod != null) {
+                sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
+            }
+            final Object decorRef = sDragDefaultDecor;
+            if (decorRef != null) {
+                Runnable sup = () -> suppressCaption(decorRef, taskOrganizer);
+                shellHandler.post(sup);
+                shellHandler.postDelayed(sup, 80L);
+                shellHandler.postDelayed(sup, 220L);
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "handleDragEnd failed for task " + taskId + ": " + e);
+        } finally {
+            sDragTaskId = -1;
+            sDragLeash = null;
+            sDragToken = null;
+            sDragDefaultDecor = null;
+            sDragStartBounds = null;
+            sDragWorkArea = null;
+        }
     }
 }

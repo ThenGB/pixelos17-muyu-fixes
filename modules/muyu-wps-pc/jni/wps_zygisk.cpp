@@ -420,14 +420,24 @@ static void apply_viewport_message(const char *line) {
     } else {
         int left = 0, top = 0;
         bool is_snap = false;
-        if (sscanf(line, "SNAP %20lld %9d %4d %4d %4d %4d %c",
-                   &session, &window, &left, &top, &width, &height, &extra) == 6) {
-            is_snap = true;
-        } else if (sscanf(line, "SNAP %20lld %9d %4d %4d %c",
-                          &session, &window, &width, &height, &extra) == 4) {
-            left = 0;
-            top = 0;
-            is_snap = true;
+        bool need_restore = false;
+        const char *snap_args = line;
+        if (strncmp(line, "RESTORE_SNAP ", 13) == 0) {
+            need_restore = true;
+            snap_args = line + 13;
+        } else if (strncmp(line, "SNAP ", 5) == 0) {
+            snap_args = line + 5;
+        }
+        if (snap_args != line) {
+            if (sscanf(snap_args, "%20lld %9d %4d %4d %4d %4d %c",
+                       &session, &window, &left, &top, &width, &height, &extra) == 6) {
+                is_snap = true;
+            } else if (sscanf(snap_args, "%20lld %9d %4d %4d %c",
+                              &session, &window, &width, &height, &extra) == 4) {
+                left = 0;
+                top = 0;
+                is_snap = true;
+            }
         }
         if (is_snap) {
             if (session == 0 || window <= 0 || width < 320 || height < 240) return;
@@ -446,6 +456,20 @@ static void apply_viewport_message(const char *line) {
                            static_cast<int16_t>(left + width),
                            static_cast<int16_t>(top + height)};
                 static_assert(sizeof(SnapOrder) == 12);
+                if (need_restore) {
+                    struct SysCommandOrder {
+                        uint32_t window_id;
+                        uint16_t command;
+                        uint16_t pad;
+                    } sc = {static_cast<uint32_t>(window), 0xF120 /* SC_RESTORE */, 0};
+                    static_assert(sizeof(SysCommandOrder) == 8);
+                    auto syscommand = *reinterpret_cast<uint32_t (**)(void *, const SysCommandOrder *)>(
+                            static_cast<char *>(g_active_rail) + 0x30);
+                    if (syscommand != nullptr) {
+                        uint32_t sc_rc = syscommand(g_active_rail, &sc);
+                        LOGI("RAIL SC_RESTORE for maximized window %d (rc=%u)", window, sc_rc);
+                    }
+                }
                 auto snap = *reinterpret_cast<uint32_t (**)(void *, const SnapOrder *)>(
                         static_cast<char *>(g_active_rail) + 0xd8);
                 if (snap != nullptr) {

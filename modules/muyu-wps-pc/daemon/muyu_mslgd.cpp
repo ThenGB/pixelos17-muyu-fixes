@@ -77,6 +77,41 @@ struct ViewportSubscriber {
 };
 static ViewportSubscriber g_mw_subs[kMaxMwSubs];
 static int g_mw_sub_count = 0;
+static int g_sysui_fd = -1;
+
+static bool is_systemui_peer(int client) {
+    struct ucred peer = {};
+    socklen_t len = sizeof(peer);
+    if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0 || peer.pid <= 0) {
+        return false;
+    }
+    char path[64], cmdline[128] = {0};
+    snprintf(path, sizeof(path), "/proc/%d/cmdline", peer.pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, cmdline, sizeof(cmdline) - 1);
+    close(fd);
+    return n > 0 && strcmp(cmdline, "com.android.systemui") == 0;
+}
+
+static bool forward_sysui_drag(const char *verb, int task, int dx, int dy) {
+    if (g_sysui_fd < 0) return false;
+    char msg[96];
+    int n = snprintf(msg, sizeof(msg), "%s %d %d %d\n", verb, task, dx, dy);
+    if (n <= 0) return false;
+    ssize_t sent = send(g_sysui_fd, msg, static_cast<size_t>(n), MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (sent == n) return true;
+    if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        // Drop only intermediate DRAG_MOVE if socket buffer is momentarily full; never drop START/END
+        if (strcmp(verb, "DRAG_MOVE") == 0) return true;
+        sent = send(g_sysui_fd, msg, static_cast<size_t>(n), MSG_NOSIGNAL);
+        if (sent == n) return true;
+    }
+    LOGW("SystemUI drag socket disconnected (errno=%d); closing", errno);
+    close(g_sysui_fd);
+    g_sysui_fd = -1;
+    return false;
+}
 static char g_mw_size[24] = "";
 
 static bool peer_with_uid(int client, uid_t uid, pid_t *pid) {
@@ -167,23 +202,31 @@ static bool is_maximized_viewport(const DesktopWindowState &entry);
 
 static bool route_viewport(const DesktopWindowState &entry, bool needs_resize) {
     if (entry.session != g_snap_session || !entry.viewport_width) return false;
+    int active_windows = 0;
+    for (const auto &slot : g_desktop_windows) {
+        if (slot.session == g_snap_session && slot.viewport_width && launcher_alive(slot.launcher)) {
+            ++active_windows;
+        }
+    }
     const bool maximized = entry.has_requested_resize ? entry.requested_maximized : entry.maximized;
     const bool same_area = entry.viewport_width == g_desktop_area_width
             && entry.viewport_height == g_desktop_area_height;
-    const bool update_area = needs_resize && maximized && !same_area && is_maximized_viewport(entry);
+    const bool update_area = active_windows <= 1 && needs_resize && maximized
+            && !same_area && is_maximized_viewport(entry);
 
     char msg[96] = "";
     if (update_area) {
         snprintf(msg, sizeof(msg), "WORKAREA %lld %d %d\n",
                  entry.session, entry.viewport_width, entry.viewport_height);
-    } else if (needs_resize && !(maximized && same_area)) {
+    } else if (needs_resize && !(active_windows <= 1 && maximized && same_area)) {
+        const char *verb = (entry.maximized || !is_maximized_viewport(entry)) ? "RESTORE_SNAP" : "SNAP";
         if (entry.origin_x != 0 || entry.origin_y != 0) {
-            snprintf(msg, sizeof(msg), "SNAP %lld %d %d %d %d %d\n",
-                     entry.session, entry.window, entry.origin_x, entry.origin_y,
+            snprintf(msg, sizeof(msg), "%s %lld %d %d %d %d %d\n",
+                     verb, entry.session, entry.window, entry.origin_x, entry.origin_y,
                      entry.viewport_width, entry.viewport_height);
         } else {
-            snprintf(msg, sizeof(msg), "SNAP %lld %d %d %d\n",
-                     entry.session, entry.window, entry.viewport_width, entry.viewport_height);
+            snprintf(msg, sizeof(msg), "%s %lld %d %d %d\n",
+                     verb, entry.session, entry.window, entry.viewport_width, entry.viewport_height);
         }
     }
     for (int i = g_mw_sub_count - 1; i >= 0; --i) {
@@ -901,6 +944,41 @@ int main(int argc, char **argv) {
             if (strncmp(buf, "DESKTOP ", 8) == 0) {
                 const char *reply = handle_desktop_state(cli, buf + 8);
                 (void)write(cli, reply, strlen(reply));
+            } else if (strcmp(buf, "SUB_SYSUI") == 0) {
+                if (is_systemui_peer(cli)) {
+                    if (g_sysui_fd >= 0) close(g_sysui_fd);
+                    g_sysui_fd = cli;
+                    keep_open = true;
+                    LOGI("SystemUI subscribed to native SurfaceControl drag channel");
+                } else {
+                    (void)write(cli, "ERR\n", 4);
+                }
+            } else if (strncmp(buf, "DRAG_START ", 11) == 0
+                    || strncmp(buf, "DRAG_MOVE ", 10) == 0
+                    || strncmp(buf, "DRAG_END ", 9) == 0) {
+                pid_t launcher;
+                if (!peer_with_uid(cli, g_launcher_uid, &launcher)) {
+                    (void)write(cli, "ERR\n", 4);
+                } else {
+                    const char *verb = (buf[5] == 'S') ? "DRAG_START"
+                                     : (buf[5] == 'M') ? "DRAG_MOVE" : "DRAG_END";
+                    const char *args = strchr(buf, ' ') + 1;
+                    int task = 0, dx = 0, dy = 0;
+                    char extra;
+                    if (sscanf(args, "%9d %5d %5d %c", &task, &dx, &dy, &extra) == 3
+                            && task > 0 && dx >= -4096 && dx <= 4096 && dy >= -4096 && dy <= 4096) {
+                        if (forward_sysui_drag(verb, task, dx, dy)) {
+                            (void)write(cli, "SYSUI\n", 6);
+                        } else if (strcmp(verb, "DRAG_END") == 0) {
+                            const char *reply = handle_desktop_move(cli, args);
+                            (void)write(cli, reply, strlen(reply));
+                        } else {
+                            (void)write(cli, "OK\n", 3);
+                        }
+                    } else {
+                        (void)write(cli, "ERR\n", 4);
+                    }
+                }
             } else if (strncmp(buf, "MOVE ", 5) == 0) {
                 const char *reply = handle_desktop_move(cli, buf + 5);
                 (void)write(cli, reply, strlen(reply));

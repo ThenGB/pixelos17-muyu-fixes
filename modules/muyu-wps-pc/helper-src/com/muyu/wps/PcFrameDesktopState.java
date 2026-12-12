@@ -25,6 +25,7 @@ final class PcFrameDesktopState implements Runnable {
     private static final int REPLY_TIMEOUT_MS = 500;
     private static final String CONTROL_SOCKET = "/dev/msl/rdp/.propctl";
     private static final Executor IO = Executors.newSingleThreadExecutor();
+    private static final Executor DRAG_IO = Executors.newSingleThreadExecutor();
 
     private final Activity activity;
     private final View host;
@@ -146,6 +147,61 @@ final class PcFrameDesktopState implements Runnable {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private final Object dragLock = new Object();
+    private boolean hasPendingDragMove;
+    private int pendingDragDx;
+    private int pendingDragDy;
+    private boolean dragDrainScheduled;
+
+    void sendDragStart(final int dx, final int dy) {
+        synchronized (dragLock) {
+            hasPendingDragMove = false;
+        }
+        final String cmd = "DRAG_START " + taskId + " " + dx + " " + dy + "\n";
+        DRAG_IO.execute(() -> exchange(cmd));
+    }
+
+    void sendDragMove(final int dx, final int dy) {
+        boolean schedule = false;
+        synchronized (dragLock) {
+            pendingDragDx = dx;
+            pendingDragDy = dy;
+            hasPendingDragMove = true;
+            if (!dragDrainScheduled) {
+                dragDrainScheduled = true;
+                schedule = true;
+            }
+        }
+        if (schedule) {
+            DRAG_IO.execute(this::drainDragMoves);
+        }
+    }
+
+    private void drainDragMoves() {
+        while (true) {
+            int dx;
+            int dy;
+            synchronized (dragLock) {
+                if (!hasPendingDragMove) {
+                    dragDrainScheduled = false;
+                    return;
+                }
+                dx = pendingDragDx;
+                dy = pendingDragDy;
+                hasPendingDragMove = false;
+            }
+            exchange("DRAG_MOVE " + taskId + " " + dx + " " + dy + "\n");
+        }
+    }
+
+    void sendDragEnd(final int dx, final int dy) {
+        synchronized (dragLock) {
+            hasPendingDragMove = false;
+        }
+        final String cmd = "DRAG_END " + taskId + " " + dx + " " + dy + "\n";
+        DRAG_IO.execute(() -> exchange(cmd));
     }
 
     void requestMoveBy(final int dx, final int dy) {

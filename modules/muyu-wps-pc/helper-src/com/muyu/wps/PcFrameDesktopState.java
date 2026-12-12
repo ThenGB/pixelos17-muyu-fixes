@@ -94,7 +94,7 @@ final class PcFrameDesktopState implements Runnable {
         if (candidateId <= 0) return false;
         try {
             Object owner = surfaceInfo.get(activity);
-            if (owner == null || windowId.getInt(owner) == candidateId) return false;
+            if (owner != null && windowId.getInt(owner) == candidateId) return false;
 
             // WpsLauncher 505 keeps the Binder-supplied metadata even when it picks DialogActivity
             // based on the surface width. Use the original PC Frame classification instead.
@@ -104,7 +104,11 @@ final class PcFrameDesktopState implements Runnable {
             Object candidate = manager.getMethod("V", int.class).invoke(instance, candidateId);
             if (candidate == null || windowId.getInt(candidate) != candidateId) return false;
             long session = sessionId.getLong(candidate);
-            if (session == 0 || session != sessionId.getLong(owner)) return false;
+            if (session == 0) return false;
+            if (owner != null) {
+                long ownerSession = sessionId.getLong(owner);
+                if (ownerSession != 0 && session != ownerSession) return false;
+            }
 
             Class<?> info = surfaceInfo.getType();
             boolean isPopWindow = info.getField("g").getBoolean(candidate);
@@ -113,9 +117,9 @@ final class PcFrameDesktopState implements Runnable {
             int w = railWidth.getInt(candidate);
             int h = railHeight.getInt(candidate);
             // Separate all top-level windows and pop-ups (including modal dialogs like Login/Settings
-            // and early-launch 0x0 metadata or compact >= 240x180 pop-ups) into their own Android
+            // and early-launch 0x0 metadata or compact >= 160x120 pop-ups) into their own Android
             // freeform task so they never stack inside the parent task.
-            boolean result = (w == 0 && h == 0) || (w >= 240 && h >= 180);
+            boolean result = (w == 0 && h == 0) || (w >= 160 && h >= 120);
             Log.i(TAG, "isIndependentWindow(" + candidateId + "): pop=" + isPopWindow
                     + " modal=" + isModal + " size=" + w + "x" + h + " -> " + result);
             return result;

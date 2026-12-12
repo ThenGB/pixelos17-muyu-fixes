@@ -431,6 +431,54 @@ public final class MuyuWpsSysUiHelper {
             return value;
         }
 
+        private boolean guardScheduled = false;
+
+        private final Runnable guardRunnable = new Runnable() {
+            @Override
+            public void run() {
+                guardScheduled = false;
+                boolean hasWps = false;
+                try {
+                    int n = size();
+                    for (int i = 0; i < n; i++) {
+                        Object wrapper = valueAt(i);
+                        if (wrapper == null) continue;
+                        Object defaultDecor = unwrapDefaultDecoration(wrapper);
+                        if (defaultDecor == null) continue;
+                        ActivityManager.RunningTaskInfo info = getDecorTaskInfo(defaultDecor);
+                        if (info == null) continue;
+                        ComponentName comp = info.topActivity != null ? info.topActivity : info.baseActivity;
+                        if (comp == null || !WPS_PACKAGE.equals(comp.getPackageName())) continue;
+                        hasWps = true;
+                        int mode = getTaskWindowingMode(info);
+                        if (mode == WINDOWING_MODE_FULLSCREEN) {
+                            String clsName = comp.getClassName();
+                            if (desktopTasksController != null
+                                    && !WPS_WELCOME.equals(clsName)
+                                    && sAutoMovedTaskIds.add(info.id)) {
+                                final int taskId = info.id;
+                                fallbackHandler.post(() -> moveTaskToDesktop(desktopTasksController, taskId, clsName));
+                            }
+                        } else if (mode == WINDOWING_MODE_FREEFORM && hasActiveCaptionController(defaultDecor)) {
+                            Handler h = getDecorHandler(defaultDecor);
+                            if (h == null) h = fallbackHandler;
+                            final Object decorRef = defaultDecor;
+                            h.post(() -> suppressCaption(decorRef, taskOrganizer));
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                if (hasWps) {
+                    ensureGuardScheduled();
+                }
+            }
+        };
+
+        private void ensureGuardScheduled() {
+            if (guardScheduled) return;
+            guardScheduled = true;
+            fallbackHandler.postDelayed(guardRunnable, 300L);
+        }
+
         void handleWpsDecor(final Object wrapper) {
             if (wrapper == null) return;
             try {
@@ -443,6 +491,7 @@ public final class MuyuWpsSysUiHelper {
                 if (comp == null || !WPS_PACKAGE.equals(comp.getPackageName())) {
                     return;
                 }
+                ensureGuardScheduled();
                 int mode = getTaskWindowingMode(info);
                 if (mode == WINDOWING_MODE_FULLSCREEN) {
                     String clsName = comp.getClassName();
@@ -455,10 +504,14 @@ public final class MuyuWpsSysUiHelper {
                     return;
                 }
                 if (mode == WINDOWING_MODE_FREEFORM) {
-                    if (!hasActiveCaptionController(defaultDecor)) return;
+                    // Do NOT skip when captionController is currently null: get() is called
+                    // right BEFORE DefaultWindowDecoration.relayout() recreates captionController!
                     Handler h = getDecorHandler(defaultDecor);
                     if (h == null) h = fallbackHandler;
-                    h.post(() -> suppressCaption(defaultDecor, taskOrganizer));
+                    final Runnable suppress = () -> suppressCaption(defaultDecor, taskOrganizer);
+                    h.post(suppress);
+                    h.postDelayed(suppress, 120L);
+                    h.postDelayed(suppress, 350L);
                 }
             } catch (Throwable ignored) {}
         }

@@ -30,7 +30,7 @@ final class WpsDesktopLaunch {
         String activity = target.getClassName();
         boolean fromWorkspace = WORKSPACE.equals(source) || DIALOG.equals(source);
         boolean hasWindowId = request.getIntExtra("window_id", -1) > 0;
-        if (DIALOG.equals(activity) && fromWorkspace && hasWindowId) {
+        if (DIALOG.equals(activity) && (fromWorkspace || independentSurface) && hasWindowId) {
             if (!independentSurface) {
                 if ((request.getFlags() & Intent.FLAG_ACTIVITY_NEW_TASK) == 0) {
                     request.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);
@@ -43,7 +43,7 @@ final class WpsDesktopLaunch {
             activity = WORKSPACE;
         }
 
-        if (!WORKSPACE.equals(activity) || (!WELCOME.equals(source) && !fromWorkspace)) return false;
+        if (!WORKSPACE.equals(activity) || (!WELCOME.equals(source) && !fromWorkspace && !independentSurface)) return false;
         if (independentSurface && fromWorkspace && hasWindowId) {
             request.addFlags(NEW_WINDOW | Intent.FLAG_ACTIVITY_NEW_DOCUMENT);
         }

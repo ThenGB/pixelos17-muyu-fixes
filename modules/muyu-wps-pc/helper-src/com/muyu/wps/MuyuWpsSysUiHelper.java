@@ -417,6 +417,8 @@ public final class MuyuWpsSysUiHelper {
             try {
                 final Object defaultDecor = unwrapDefaultDecoration(wrapper);
                 if (defaultDecor == null) return;
+                // Fast-path: if captionController is already null, skip all further work and Handler churn
+                if (!hasActiveCaptionController(defaultDecor)) return;
                 if (!isWpsFreeformDecoration(defaultDecor)) return;
 
                 Handler h = getDecorHandler(defaultDecor);
@@ -426,15 +428,62 @@ public final class MuyuWpsSysUiHelper {
         }
     }
 
+    // Cached reflection handles to avoid hot-path class hierarchy scans in SystemUI
+    private static volatile Class<?> sCachedWrapperCls;
+    private static volatile Field sCachedDefaultDecorField;
+    private static volatile Class<?> sCachedDecorCls;
+    private static volatile Field sCachedHandlerField;
+    private static volatile Field sCachedTaskInfoField;
+    private static volatile Field sCachedCaptionCtrlField;
+    private static volatile Method sCachedReleaseCaptionMethod;
+    private static volatile Method sCachedGetWindowingModeMethod;
+    private static volatile Class<?> sCachedOrgCls;
+    private static volatile Method sCachedApplyTransactionMethod;
+    private static volatile Class<?> sCachedWctCls;
+    private static volatile Constructor<?> sCachedWctCtor;
+    private static volatile Constructor<?> sCachedTxCtor;
+    private static volatile Method sCachedTxApply;
+    private static volatile Method sCachedTxClose;
+
+    private static void ensureDecorFieldsCached(Class<?> decorCls) {
+        if (sCachedDecorCls == decorCls) return;
+        Field hf = findField(decorCls, "handler");
+        if (hf != null) hf.setAccessible(true);
+        Field tf = findField(decorCls, "taskInfo");
+        if (tf != null) tf.setAccessible(true);
+        Field cf = findField(decorCls, "captionController");
+        if (cf != null) cf.setAccessible(true);
+        sCachedHandlerField = hf;
+        sCachedTaskInfoField = tf;
+        sCachedCaptionCtrlField = cf;
+        sCachedReleaseCaptionMethod = null;
+        sCachedDecorCls = decorCls;
+    }
+
+    private static boolean hasActiveCaptionController(Object defaultDecor) {
+        try {
+            ensureDecorFieldsCached(defaultDecor.getClass());
+            Field cf = sCachedCaptionCtrlField;
+            return cf != null && cf.get(defaultDecor) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static Object unwrapDefaultDecoration(Object wrapper) {
-        String name = wrapper.getClass().getName();
-        if (name.endsWith(".DefaultWindowDecoration")) {
+        Class<?> cls = wrapper.getClass();
+        if (cls.getName().endsWith(".DefaultWindowDecoration")) {
             return wrapper;
         }
-        Field f = findField(wrapper.getClass(), "defaultWindowDecor");
+        if (sCachedWrapperCls != cls) {
+            Field f = findField(cls, "defaultWindowDecor");
+            if (f != null) f.setAccessible(true);
+            sCachedDefaultDecorField = f;
+            sCachedWrapperCls = cls;
+        }
+        Field f = sCachedDefaultDecorField;
         if (f != null) {
             try {
-                f.setAccessible(true);
                 return f.get(wrapper);
             } catch (Throwable ignored) {}
         }
@@ -442,10 +491,10 @@ public final class MuyuWpsSysUiHelper {
     }
 
     private static Handler getDecorHandler(Object defaultDecor) {
-        Field f = findField(defaultDecor.getClass(), "handler");
+        ensureDecorFieldsCached(defaultDecor.getClass());
+        Field f = sCachedHandlerField;
         if (f != null) {
             try {
-                f.setAccessible(true);
                 Object h = f.get(defaultDecor);
                 if (h instanceof Handler) return (Handler) h;
             } catch (Throwable ignored) {}
@@ -455,9 +504,9 @@ public final class MuyuWpsSysUiHelper {
 
     private static boolean isWpsFreeformDecoration(Object defaultDecor) {
         try {
-            Field taskInfoField = findField(defaultDecor.getClass(), "taskInfo");
+            ensureDecorFieldsCached(defaultDecor.getClass());
+            Field taskInfoField = sCachedTaskInfoField;
             if (taskInfoField == null) return false;
-            taskInfoField.setAccessible(true);
             Object raw = taskInfoField.get(defaultDecor);
             if (!(raw instanceof ActivityManager.RunningTaskInfo)) return false;
             ActivityManager.RunningTaskInfo info = (ActivityManager.RunningTaskInfo) raw;
@@ -466,8 +515,11 @@ public final class MuyuWpsSysUiHelper {
             if (comp == null || !WPS_PACKAGE.equals(comp.getPackageName())) {
                 return false;
             }
-            // Only suppress for freeform/desktop tasks; leave fullscreen/split untouched.
-            Method getWindowingMode = info.getClass().getMethod("getWindowingMode");
+            Method getWindowingMode = sCachedGetWindowingModeMethod;
+            if (getWindowingMode == null) {
+                getWindowingMode = info.getClass().getMethod("getWindowingMode");
+                sCachedGetWindowingModeMethod = getWindowingMode;
+            }
             int mode = (Integer) getWindowingMode.invoke(info);
             return mode == WINDOWING_MODE_FREEFORM;
         } catch (Throwable ignored) {
@@ -475,45 +527,59 @@ public final class MuyuWpsSysUiHelper {
         }
     }
 
+    private static void ensureTxHandlesCached() throws Exception {
+        if (sCachedWctCtor != null && sCachedTxCtor != null) return;
+        Class<?> wctCls = Class.forName("android.window.WindowContainerTransaction");
+        Constructor<?> wctCtor = wctCls.getDeclaredConstructor();
+        wctCtor.setAccessible(true);
+        Class<?> txCls = Class.forName("android.view.SurfaceControl$Transaction");
+        Constructor<?> txCtor = txCls.getDeclaredConstructor();
+        txCtor.setAccessible(true);
+        sCachedWctCls = wctCls;
+        sCachedWctCtor = wctCtor;
+        sCachedTxCtor = txCtor;
+        sCachedTxApply = txCls.getMethod("apply");
+        sCachedTxClose = txCls.getMethod("close");
+    }
+
     private static void suppressCaption(Object defaultDecor, Object taskOrganizer) {
         try {
+            if (!hasActiveCaptionController(defaultDecor)) return;
             if (!isWpsFreeformDecoration(defaultDecor)) return;
 
-            Field captionCtrlField = findField(defaultDecor.getClass(), "captionController");
-            if (captionCtrlField == null) return;
-            captionCtrlField.setAccessible(true);
-            Object captionCtrl = captionCtrlField.get(defaultDecor);
-            if (captionCtrl == null) return;
+            ensureTxHandlesCached();
+            Object wct = sCachedWctCtor.newInstance();
+            Object tx = sCachedTxCtor.newInstance();
 
-            Class<?> wctCls = Class.forName("android.window.WindowContainerTransaction");
-            Constructor<?> wctCtor = wctCls.getDeclaredConstructor();
-            wctCtor.setAccessible(true);
-            Object wct = wctCtor.newInstance();
-            Class<?> txCls = Class.forName("android.view.SurfaceControl$Transaction");
-            Constructor<?> txCtor = txCls.getDeclaredConstructor();
-            txCtor.setAccessible(true);
-            Object tx = txCtor.newInstance();
-            Method txApply = txCls.getMethod("apply");
-            Method txClose = txCls.getMethod("close");
-
-            Method releaseMid = findMethod(defaultDecor.getClass(), "releaseCaptionController",
-                    wctCls, txCls);
+            Method releaseMid = sCachedReleaseCaptionMethod;
             if (releaseMid == null) {
-                txClose.invoke(tx);
+                releaseMid = findMethod(defaultDecor.getClass(), "releaseCaptionController",
+                        sCachedWctCls, sCachedTxCtor.getDeclaringClass());
+                if (releaseMid != null) {
+                    releaseMid.setAccessible(true);
+                    sCachedReleaseCaptionMethod = releaseMid;
+                }
+            }
+            if (releaseMid == null) {
+                sCachedTxClose.invoke(tx);
                 return;
             }
-            releaseMid.setAccessible(true);
             Object released = releaseMid.invoke(defaultDecor, wct, tx);
             if (Boolean.TRUE.equals(released)) {
-                Method applyWct = findMethod(taskOrganizer.getClass(), "applyTransaction", wctCls);
-                if (applyWct != null) {
-                    applyWct.setAccessible(true);
-                    applyWct.invoke(taskOrganizer, wct);
+                Class<?> orgCls = taskOrganizer.getClass();
+                if (sCachedOrgCls != orgCls) {
+                    Method applyWct = findMethod(orgCls, "applyTransaction", sCachedWctCls);
+                    if (applyWct != null) applyWct.setAccessible(true);
+                    sCachedApplyTransactionMethod = applyWct;
+                    sCachedOrgCls = orgCls;
                 }
-                txApply.invoke(tx);
+                if (sCachedApplyTransactionMethod != null) {
+                    sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
+                }
+                sCachedTxApply.invoke(tx);
                 Log.i(TAG, "Suppressed duplicate SystemUI caption bar for WPS freeform task");
             }
-            txClose.invoke(tx);
+            sCachedTxClose.invoke(tx);
         } catch (Throwable e) {
             Log.w(TAG, "suppressCaption failed: " + e);
         }

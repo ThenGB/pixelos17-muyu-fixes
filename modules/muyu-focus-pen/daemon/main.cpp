@@ -69,14 +69,21 @@ struct PenConfig {
 
 struct PenState {
     bool docked             = true;
+    bool reversed           = false;
     bool charging           = false;
     bool smartChargePaused  = false;
+    bool smartProbeActive   = false;
+    bool wirelessSocFresh   = false;
     bool dfuPowerBoost      = false;
     int soc                 = -1;
     int bleSoc              = -1;
     int txSs                = 0;
+    int txVout              = 0;
     int chgState            = 0;
     int placeErr            = 0;
+    int64_t smartProbeStartMs = 0;
+    int64_t smartLastProbeMs  = 0;
+    int64_t lastDockNormalMs  = 0;
     bool btConnected        = false;
     std::string mac         = "";
     std::string fwVersion   = "";
@@ -237,8 +244,12 @@ static void saveLastSoc(int soc) {
 }
 
 static int effectiveSocLocked() {
-    if (gState.soc >= 0 && gState.soc <= 100) return gState.soc;
+    if (gState.docked && !gState.reversed && !gState.smartChargePaused && gState.wirelessSocFresh
+        && gState.soc >= 0 && gState.soc <= 100) {
+        return gState.soc;
+    }
     if (gState.bleSoc >= 0 && gState.bleSoc <= 100) return gState.bleSoc;
+    if (gState.soc >= 0 && gState.soc <= 100) return gState.soc;
     return -1;
 }
 
@@ -339,12 +350,13 @@ static std::string buildStatusJsonLocked() {
     char buf[3072];
     int effSoc = effectiveSocLocked();
     snprintf(buf, sizeof(buf),
-             "{\"ok\":true,\"docked\":%s,\"charging\":%s,\"smartChargePaused\":%s,"
+             "{\"ok\":true,\"docked\":%s,\"reversed\":%s,\"charging\":%s,\"smartChargePaused\":%s,"
              "\"dfuPowerBoost\":%s,\"soc\":%d,\"bleSoc\":%d,\"txSs\":%d,"
              "\"chgState\":%d,\"placeErr\":%d,\"btConnected\":%s,\"mac\":\"%s\","
              "\"fwVersion\":\"%s\",\"hwVersion\":\"%s\",\"manufacturer\":\"%s\","
              "\"dfuMode\":%s,\"adaptive144Hz\":true,\"config\":%s}",
              gState.docked ? "true" : "false",
+             gState.reversed ? "true" : "false",
              gState.charging ? "true" : "false",
              gState.smartChargePaused ? "true" : "false",
              gState.dfuPowerBoost ? "true" : "false",
@@ -409,62 +421,174 @@ static void applyStatusBarNotifPolicy() {
 }
 
 // =========================================================================
-// SMART CHARGING CONTROLLER (Hardware PMIC Reverse TX Hysteresis)
+// SMART CHARGING CONTROLLER (Hardware PMIC Reverse TX Hysteresis + Wake-Probe)
 // =========================================================================
+static constexpr int64_t kSmartHandshakeGraceMs = 8000;            // Wait >=8s after TX enable for fresh Qi SoC
+static constexpr int64_t kSmartProbeTimeoutMs   = 22000;           // Fail-safe: keep charging if no fresh SoC in 22s
+static constexpr int64_t kSmartProbeIntervalMs  = 30LL * 60 * 1000;// Re-check pen SoC every 30 min while paused
+
+static void enablePenWirelessTx() {
+    // Always restore wireless_boost_en=1 first in case a previous version or state left it disabled
+    writeSysfsStr("/sys/class/qcom-battery/wireless_boost_en", "1");
+    writeSysfsStr("/sys/class/qcom-battery/reverse_chg_mode", "1");
+}
+
+static void pausePenWirelessTx() {
+    // Pause ONLY via reverse_chg_mode=0 (verified to drop tx_vout=0/tx_iout=0 cleanly and resume cleanly).
+    // Never write wireless_boost_en=0, which can leave the wireless boost regulator stuck off.
+    writeSysfsStr("/sys/class/qcom-battery/reverse_chg_mode", "0");
+}
+
 static void applySmartChargingPolicy(bool emitOsdOnPause) {
-    bool enabled = true, docked = false, wasPaused = false, dfuBoost = false;
-    int soc = -1, stopPct = 80, startPct = 50;
+    bool enabled = true, docked = false, reversed = false;
+    bool wasPaused = false, probeActive = false, wirelessFresh = false, dfuBoost = false;
+    int soc = -1, bleSoc = -1, txVout = 0, stopPct = 80, startPct = 50;
+    int64_t probeStartMs = 0, lastProbeMs = 0, lastDockNormalMs = 0;
+    int64_t tNow = nowMs();
+
     {
         std::lock_guard<std::mutex> lk(gMutex);
-        enabled   = gCfg.smartCharging;
-        stopPct   = gCfg.chargeStopPct;
-        startPct  = gCfg.chargeStartPct;
-        docked    = gState.docked;
-        wasPaused = gState.smartChargePaused;
-        dfuBoost  = gState.dfuPowerBoost;
-        soc       = effectiveSocLocked();
+        enabled          = gCfg.smartCharging;
+        stopPct          = gCfg.chargeStopPct;
+        startPct         = gCfg.chargeStartPct;
+        docked           = gState.docked;
+        reversed         = gState.reversed;
+        wasPaused        = gState.smartChargePaused;
+        probeActive      = gState.smartProbeActive;
+        wirelessFresh    = gState.wirelessSocFresh;
+        dfuBoost         = gState.dfuPowerBoost;
+        soc              = gState.soc;
+        bleSoc           = gState.bleSoc;
+        txVout           = gState.txVout;
+        probeStartMs     = gState.smartProbeStartMs;
+        lastProbeMs      = gState.smartLastProbeMs;
+        lastDockNormalMs = gState.lastDockNormalMs;
     }
 
-    bool shouldPause = false;
-    if (enabled && !dfuBoost && docked && soc >= 0) {
-        if (soc >= stopPct) {
-            shouldPause = true;
-        } else if (wasPaused && soc > startPct) {
-            // Inside hysteresis band (startPct < soc < stopPct): keep paused until <= startPct!
-            shouldPause = true;
-        } else {
-            shouldPause = false;
+    // Detached or reversed orientation: never force reverse TX; reset pause/probe state cleanly
+    if (!docked || reversed) {
+        if (wasPaused || probeActive || wirelessFresh) {
+            std::lock_guard<std::mutex> lk(gMutex);
+            gState.smartChargePaused = false;
+            gState.smartProbeActive  = false;
+            gState.wirelessSocFresh  = false;
         }
-    } else {
-        shouldPause = false;
+        return;
     }
 
-    if (shouldPause) {
-        writeSysfsStr("/sys/class/qcom-battery/reverse_chg_mode", "0");
-        writeSysfsStr("/sys/class/qcom-battery/wireless_boost_en", "0");
+    // Smart Charging disabled or DFU power boost active: ensure wireless TX is enabled
+    if (!enabled || dfuBoost) {
+        if (wasPaused || probeActive || txVout == 0) {
+            enablePenWirelessTx();
+        }
+        if (wasPaused || probeActive) {
+            std::lock_guard<std::mutex> lk(gMutex);
+            gState.smartChargePaused = false;
+            gState.smartProbeActive  = false;
+            LOGI("Smart Charging: RESUMED charging (enabled=%d, dfu=%d)", enabled, dfuBoost);
+        }
+        return;
+    }
+
+    // Case A: Currently paused (no active wake-probe)
+    if (wasPaused && !probeActive) {
+        // If BLE reported a fresh SoC <= startPct, resume immediately
+        if (bleSoc >= 0 && bleSoc <= startPct) {
+            enablePenWirelessTx();
+            {
+                std::lock_guard<std::mutex> lk(gMutex);
+                gState.smartChargePaused = false;
+                gState.smartProbeActive  = false;
+                gState.wirelessSocFresh  = false;
+                gState.lastDockNormalMs  = tNow;
+            }
+            LOGI("Smart Charging: RESUMED via BLE SoC=%d%% (start<=%d%%)", bleSoc, startPct);
+            return;
+        }
+        // Periodic wake-probe every 30 min so self-discharging docked pen is never starved to 0%
+        if (lastProbeMs > 0 && (tNow - lastProbeMs) >= kSmartProbeIntervalMs) {
+            enablePenWirelessTx();
+            {
+                std::lock_guard<std::mutex> lk(gMutex);
+                gState.smartProbeActive  = true;
+                gState.smartProbeStartMs = tNow;
+                gState.wirelessSocFresh  = false;
+            }
+            LOGI("Smart Charging: starting periodic SoC wake-probe (interval=%lldm)",
+                 (long long)(kSmartProbeIntervalMs / 60000LL));
+            return;
+        }
+        // Keep paused (only re-assert if TX unexpectedly came back up)
+        if (txVout > 0) {
+            pausePenWirelessTx();
+        }
+        return;
+    }
+
+    // Case B: Wake-probe in progress while docked & previously paused
+    if (probeActive) {
+        int64_t elapsed = tNow - probeStartMs;
+        if (elapsed < kSmartHandshakeGraceMs) {
+            // Still waiting for Qi handshake (~5-7s) to report fresh pen_soc
+            return;
+        }
+        if (wirelessFresh && txVout > 0 && soc >= 0 && soc <= 100) {
+            if (soc <= startPct) {
+                {
+                    std::lock_guard<std::mutex> lk(gMutex);
+                    gState.smartProbeActive  = false;
+                    gState.smartChargePaused = false;
+                    gState.smartLastProbeMs  = tNow;
+                    gState.lastDockNormalMs  = tNow;
+                }
+                LOGI("Smart Charging: wake-probe read %d%% <= %d%% -> RESUMED charging", soc, startPct);
+            } else {
+                pausePenWirelessTx();
+                {
+                    std::lock_guard<std::mutex> lk(gMutex);
+                    gState.smartProbeActive  = false;
+                    gState.smartChargePaused = true;
+                    gState.charging          = false;
+                    gState.smartLastProbeMs  = tNow;
+                }
+                LOGI("Smart Charging: wake-probe read %d%% > %d%% -> staying paused", soc, startPct);
+            }
+            return;
+        }
+        if (elapsed >= kSmartProbeTimeoutMs) {
+            // Fail-safe: pen did not report SoC in 22s (possibly deeply discharged) -> leave charging ON!
+            {
+                std::lock_guard<std::mutex> lk(gMutex);
+                gState.smartProbeActive  = false;
+                gState.smartChargePaused = false;
+                gState.smartLastProbeMs  = tNow;
+                gState.lastDockNormalMs  = tNow;
+            }
+            LOGW("Smart Charging: wake-probe timed out without fresh SoC -> fail-safe RESUME charging");
+        }
+        return;
+    }
+
+    // Case C: Actively charging while docked normally
+    // Require handshake grace + fresh Qi SoC (or BLE SoC) before pausing so stale SoC never blocks charging
+    int64_t sinceDock = (lastDockNormalMs > 0) ? (tNow - lastDockNormalMs) : kSmartHandshakeGraceMs;
+    bool freshLiveStop = (sinceDock >= kSmartHandshakeGraceMs && wirelessFresh && txVout > 0 && soc >= stopPct && soc <= 100);
+    bool freshBleStop  = (sinceDock >= kSmartHandshakeGraceMs && bleSoc >= stopPct && bleSoc <= 100);
+
+    if (freshLiveStop || freshBleStop) {
+        int reportSoc = freshLiveStop ? soc : bleSoc;
+        pausePenWirelessTx();
         {
             std::lock_guard<std::mutex> lk(gMutex);
             gState.smartChargePaused = true;
-            gState.charging = false;
+            gState.charging          = false;
+            gState.smartLastProbeMs  = tNow;
         }
-        if (!wasPaused) {
-            LOGI("Smart Charging: PAUSED pen wireless TX at %d%% (stop=%d%%, resume<=%d%%)", soc, stopPct, startPct);
-            if (emitOsdOnPause) {
-                char sub[64];
-                snprintf(sub, sizeof(sub), "Smart Charge • Paused %d%%", soc);
-                pushPenOsdEvent("attach", sub);
-            }
-        }
-    } else if (wasPaused || dfuBoost || (!enabled && docked)) {
-        // Allow hardware charger to resume normally when docked below threshold or DFU active
-        if (docked) {
-            writeSysfsStr("/sys/class/qcom-battery/reverse_chg_mode", "1");
-        }
-        if (wasPaused) {
-            std::lock_guard<std::mutex> lk(gMutex);
-            gState.smartChargePaused = false;
-            LOGI("Smart Charging: RESUMED charging (soc=%d%%, start<=%d%%, enabled=%d, dfu=%d)",
-                 soc, startPct, enabled, dfuBoost);
+        LOGI("Smart Charging: PAUSED pen wireless TX at %d%% (stop=%d%%, resume<=%d%%)", reportSoc, stopPct, startPct);
+        if (emitOsdOnPause) {
+            char sub[64];
+            snprintf(sub, sizeof(sub), "Smart Charge • Paused %d%%", reportSoc);
+            pushPenOsdEvent("attach", sub);
         }
     }
 }
@@ -477,8 +601,10 @@ static bool hasPenInputDevice() {
 static void readInitialSysfsState() {
     int cachedSoc = readIntSysfs(kLastSocFile, -1);
     int hall3 = readIntSysfs("/sys/class/qcom-battery/pen_hall3", 1);
+    int hall4 = readIntSysfs("/sys/class/qcom-battery/pen_hall4", 1);
     int soc = readIntSysfs("/sys/class/qcom-battery/pen_soc", -1);
     int txSs = readIntSysfs("/sys/class/qcom-battery/pen_tx_ss", 0);
+    int txVout = readIntSysfs("/sys/class/qcom-battery/tx_vout", 0);
     int placeErr = readIntSysfs("/sys/class/qcom-battery/pen_place_err", 0);
     std::string mac = readFileTrim("/sys/class/qcom-battery/pen_mac");
 
@@ -489,32 +615,46 @@ static void readInitialSysfsState() {
     p = uev.find("POWER_SUPPLY_REVERSE_PEN_SOC=");
     if (p != std::string::npos) {
         int uSoc = atoi(uev.c_str() + p + 29);
-        if (uSoc > 0 && uSoc <= 100) soc = uSoc;
+        if (uSoc >= 0 && uSoc <= 100) soc = uSoc;
     }
 
-    if (soc < 0 || soc > 100) {
+    bool docked = (hall3 == 0 || hall4 == 0);
+    bool reversed = (hall3 != 0 && hall4 == 0);
+    bool validSoc = (soc >= 0 && soc <= 100);
+    bool wirelessFresh = docked && !reversed && txVout > 0 && validSoc;
+
+    if (!validSoc) {
         soc = (cachedSoc >= 0 && cachedSoc <= 100) ? cachedSoc : -1;
-    } else {
+    } else if (wirelessFresh) {
         saveLastSoc(soc);
     }
 
-    bool docked = (hall3 == 0);
-    bool charging = docked && (txSs > 0 || chgState > 0) && (placeErr == 0);
+    // Ensure wireless TX is not left stuck off on boot/daemon restart when docked normally
+    if (docked && !reversed && txVout == 0) {
+        enablePenWirelessTx();
+    }
+
+    bool charging = docked && !reversed && (txVout > 0 || (txSs > 0 && chgState == 4)) && (placeErr == 0);
     bool btConn = hasPenInputDevice();
+    int64_t tNow = nowMs();
 
     {
         std::lock_guard<std::mutex> lk(gMutex);
         gState.docked = docked;
+        gState.reversed = reversed;
         gState.charging = charging;
+        gState.wirelessSocFresh = wirelessFresh;
         if (soc >= 0 && soc <= 100) gState.soc = soc;
         gState.txSs = txSs;
+        gState.txVout = txVout;
         gState.chgState = chgState;
         gState.placeErr = placeErr;
+        if (docked && !reversed) gState.lastDockNormalMs = tNow;
         if (!mac.empty() && mac != "0") gState.mac = mac;
         gState.btConnected = btConn;
     }
-    LOGI("Initial pen state: docked=%d charging=%d soc=%d txSs=%d chgState=%d bt=%d mac=%s",
-         docked, charging, soc, txSs, chgState, btConn, mac.c_str());
+    LOGI("Initial pen state: docked=%d reversed=%d hall3=%d hall4=%d charging=%d soc=%d fresh=%d txVout=%d txSs=%d chgState=%d bt=%d mac=%s",
+         docked, reversed, hall3, hall4, charging, soc, wirelessFresh, txVout, txSs, chgState, btConn, mac.c_str());
 }
 
 static bool isCameraInForeground() {
@@ -659,25 +799,80 @@ static void *ueventThread(void *) {
             break;
         }
         if (rc == 0) {
-            bool prevDocked = false, prevBt = false;
+            bool prevDocked = false, prevReversed = false, prevBt = false, prevCharging = false, prevPaused = false;
             int prevSoc = -1;
             {
                 std::lock_guard<std::mutex> lk(gMutex);
-                prevDocked = gState.docked;
-                prevBt = gState.btConnected;
-                prevSoc = gState.soc;
+                prevDocked   = gState.docked;
+                prevReversed = gState.reversed;
+                prevBt       = gState.btConnected;
+                prevCharging = gState.charging;
+                prevPaused   = gState.smartChargePaused;
+                prevSoc      = gState.soc;
             }
-            bool btNow = hasPenInputDevice();
-            int socNow = prevDocked ? readIntSysfs("/sys/class/qcom-battery/pen_soc", -1) : -1;
-            bool validSoc = (socNow >= 0 && socNow <= 100);
+            int hall3Now = readIntSysfs("/sys/class/qcom-battery/pen_hall3", (prevDocked && !prevReversed) ? 0 : 1);
+            int hall4Now = readIntSysfs("/sys/class/qcom-battery/pen_hall4", (prevDocked && prevReversed) ? 0 : 1);
+            bool dockedNow   = (hall3Now == 0 || hall4Now == 0);
+            bool reversedNow = (hall3Now != 0 && hall4Now == 0);
+            bool btNow       = hasPenInputDevice();
+            int txVoutNow    = (dockedNow && !reversedNow) ? readIntSysfs("/sys/class/qcom-battery/tx_vout", 0) : 0;
+            int txSsNow      = (dockedNow && !reversedNow) ? readIntSysfs("/sys/class/qcom-battery/pen_tx_ss", 0) : 0;
+            int placeErrNow  = dockedNow ? readIntSysfs("/sys/class/qcom-battery/pen_place_err", 0) : 0;
+            int socNow       = (dockedNow && !reversedNow && txVoutNow > 0) ? readIntSysfs("/sys/class/qcom-battery/pen_soc", -1) : -1;
+            bool validSoc    = (socNow >= 0 && socNow <= 100);
             if (validSoc) saveLastSoc(socNow);
-            if (btNow != prevBt || (validSoc && socNow != prevSoc)) {
-                {
-                    std::lock_guard<std::mutex> lk(gMutex);
-                    gState.btConnected = btNow;
-                    if (validSoc) gState.soc = socNow;
+
+            bool dockChanged = (dockedNow != prevDocked);
+            bool revChanged  = (reversedNow != prevReversed);
+            if (dockedNow && !reversedNow && (dockChanged || revChanged)) {
+                enablePenWirelessTx();
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(gMutex);
+                gState.docked      = dockedNow;
+                gState.reversed    = reversedNow;
+                gState.btConnected = btNow;
+                gState.txVout      = txVoutNow;
+                gState.txSs        = txSsNow;
+                gState.placeErr    = placeErrNow;
+                if (dockedNow && !reversedNow && (dockChanged || revChanged)) {
+                    gState.lastDockNormalMs  = nowMs();
+                    gState.wirelessSocFresh  = false;
+                    gState.smartChargePaused = false;
+                    gState.smartProbeActive  = false;
+                } else if (!dockedNow || reversedNow) {
+                    gState.wirelessSocFresh  = false;
+                    gState.smartChargePaused = false;
+                    gState.smartProbeActive  = false;
                 }
-                applySmartChargingPolicy(false);
+                if (validSoc) {
+                    gState.soc = socNow;
+                    gState.wirelessSocFresh = true;
+                }
+                gState.charging = dockedNow && !reversedNow && !gState.smartChargePaused && (txVoutNow > 0) && (placeErrNow == 0);
+            }
+
+            applySmartChargingPolicy(!dockChanged);
+
+            bool curCharging = false, curPaused = false;
+            {
+                std::lock_guard<std::mutex> lk(gMutex);
+                curCharging = gState.charging;
+                curPaused   = gState.smartChargePaused;
+            }
+            if (dockChanged || (dockedNow && revChanged)) {
+                if (dockedNow) {
+                    sendUdpToOsd("R|144");
+                    std::string sub = reversedNow ? "Attached • Reversed"
+                            : (curCharging ? "Charging" : "Attached");
+                    pushPenOsdEvent("attach", sub);
+                } else {
+                    sendUdpToOsd("R|120");
+                    pushPenOsdEvent("detach", "Ready • 144 Hz Adaptive");
+                }
+                writeStateFileAndNotify();
+            } else if (btNow != prevBt || (validSoc && socNow != prevSoc) || curCharging != prevCharging || curPaused != prevPaused) {
                 writeStateFileAndNotify();
             }
             continue;
@@ -689,6 +884,7 @@ static void *ueventThread(void *) {
 
         bool isBatteryUevent = false;
         int hall3 = -1;
+        int hall4 = -1;
         int penSoc = -1;
         int chgState = -1;
         int placeErr = -1;
@@ -703,6 +899,7 @@ static void *ueventThread(void *) {
                 isBatteryUevent = true;
             }
             if (strncmp(line, "POWER_SUPPLY_PEN_HALL3=", 23) == 0) hall3 = atoi(line + 23);
+            else if (strncmp(line, "POWER_SUPPLY_PEN_HALL4=", 23) == 0) hall4 = atoi(line + 23);
             else if (strncmp(line, "POWER_SUPPLY_REVERSE_PEN_SOC=", 29) == 0) penSoc = atoi(line + 29);
             else if (strncmp(line, "POWER_SUPPLY_REVERSE_PEN_CHG_STATE=", 35) == 0) chgState = atoi(line + 35);
             else if (strncmp(line, "POWER_SUPPLY_PEN_PLACE_ERR=", 27) == 0) placeErr = atoi(line + 27);
@@ -712,59 +909,88 @@ static void *ueventThread(void *) {
 
         if (!isBatteryUevent) continue;
 
-        bool prevDocked, prevCharging;
+        bool prevDocked, prevReversed, prevCharging, prevPaused;
         int prevPlaceErr, prevSoc;
         {
             std::lock_guard<std::mutex> lk(gMutex);
-            prevDocked = gState.docked;
+            prevDocked   = gState.docked;
+            prevReversed = gState.reversed;
             prevCharging = gState.charging;
+            prevPaused   = gState.smartChargePaused;
             prevPlaceErr = gState.placeErr;
-            prevSoc = gState.soc;
+            prevSoc      = gState.soc;
         }
 
-        int txSs = readIntSysfs("/sys/class/qcom-battery/pen_tx_ss", 0);
-        if (hall3 < 0) hall3 = readIntSysfs("/sys/class/qcom-battery/pen_hall3", prevDocked ? 0 : 1);
+        if (hall3 < 0) hall3 = readIntSysfs("/sys/class/qcom-battery/pen_hall3", (prevDocked && !prevReversed) ? 0 : 1);
+        if (hall4 < 0) hall4 = readIntSysfs("/sys/class/qcom-battery/pen_hall4", (prevDocked && prevReversed) ? 0 : 1);
+        int txVout = readIntSysfs("/sys/class/qcom-battery/tx_vout", 0);
+        int txSs   = readIntSysfs("/sys/class/qcom-battery/pen_tx_ss", 0);
         if (penSoc < 0 || penSoc > 100) penSoc = readIntSysfs("/sys/class/qcom-battery/pen_soc", -1);
         if (placeErr < 0) placeErr = readIntSysfs("/sys/class/qcom-battery/pen_place_err", 0);
 
-        bool nowDocked = (hall3 == 0);
-        bool nowCharging = nowDocked && (txSs > 0 || chgState > 0) && (placeErr == 0);
-        bool btNow = hasPenInputDevice();
-        bool validSoc = (penSoc >= 0 && penSoc <= 100);
+        bool nowDocked   = (hall3 == 0 || hall4 == 0);
+        bool nowReversed = (hall3 != 0 && hall4 == 0);
+        bool btNow       = hasPenInputDevice();
+        bool validSoc    = (nowDocked && !nowReversed && txVout > 0 && penSoc >= 0 && penSoc <= 100);
         if (validSoc) saveLastSoc(penSoc);
 
-        bool dockChanged = (nowDocked != prevDocked);
+        bool dockChanged     = (nowDocked != prevDocked);
+        bool revChanged      = (nowReversed != prevReversed);
         bool placeErrChanged = (placeErr != prevPlaceErr && placeErr == 1);
-        bool socChanged = (validSoc && penSoc != prevSoc);
-        bool chgChanged = (nowCharging != prevCharging);
+        bool socChanged      = (validSoc && penSoc != prevSoc);
+
+        if (nowDocked && !nowReversed && (dockChanged || revChanged)) {
+            enablePenWirelessTx();
+        }
 
         {
             std::lock_guard<std::mutex> lk(gMutex);
-            gState.docked = nowDocked;
-            gState.charging = nowCharging;
-            if (validSoc) gState.soc = penSoc;
-            gState.txSs = txSs;
+            gState.docked   = nowDocked;
+            gState.reversed = nowReversed;
+            gState.txVout   = txVout;
+            gState.txSs     = txSs;
             if (chgState >= 0) gState.chgState = chgState;
             gState.placeErr = placeErr;
             if (!mac.empty() && mac != "0") gState.mac = mac;
             gState.btConnected = btNow;
+            if (nowDocked && !nowReversed && (dockChanged || revChanged)) {
+                gState.lastDockNormalMs  = nowMs();
+                gState.wirelessSocFresh  = false;
+                gState.smartChargePaused = false;
+                gState.smartProbeActive  = false;
+            } else if (!nowDocked || nowReversed) {
+                gState.wirelessSocFresh  = false;
+                gState.smartChargePaused = false;
+                gState.smartProbeActive  = false;
+            }
+            if (validSoc) {
+                gState.soc = penSoc;
+                gState.wirelessSocFresh = true;
+            }
+            gState.charging = nowDocked && !nowReversed && !gState.smartChargePaused
+                    && (txVout > 0 || (txSs > 0 && gState.chgState == 4)) && (placeErr == 0);
         }
 
         applySmartChargingPolicy(!dockChanged);
 
-        if (dockChanged) {
+        bool nowCharging = false, nowPaused = false;
+        int effSoc = -1;
+        {
+            std::lock_guard<std::mutex> lk(gMutex);
+            nowCharging = gState.charging;
+            nowPaused   = gState.smartChargePaused;
+            effSoc      = effectiveSocLocked();
+        }
+        bool chgChanged = (nowCharging != prevCharging || nowPaused != prevPaused);
+
+        if (dockChanged || (nowDocked && revChanged)) {
             if (nowDocked) {
                 sendUdpToOsd("R|144");
-                bool paused = false;
-                int effSoc = -1;
-                {
-                    std::lock_guard<std::mutex> lk(gMutex);
-                    paused = gState.smartChargePaused;
-                    effSoc = effectiveSocLocked();
-                }
-                std::string sub = paused
-                        ? ("Smart Charge • Paused " + (effSoc >= 0 ? std::to_string(effSoc) + "%" : ""))
-                        : (nowCharging ? "Charging" : "Attached");
+                std::string sub = nowReversed
+                        ? "Attached • Reversed"
+                        : (nowPaused
+                           ? ("Smart Charge • Paused " + (effSoc >= 0 ? std::to_string(effSoc) + "%" : ""))
+                           : (nowCharging ? "Charging" : "Attached"));
                 pushPenOsdEvent("attach", sub);
             } else {
                 sendUdpToOsd("R|120");
@@ -1300,18 +1526,31 @@ static void handleHttpClient(int cfd) {
 
     if (path == "/status") {
         int hall3 = readIntSysfs("/sys/class/qcom-battery/pen_hall3", -1);
+        int hall4 = readIntSysfs("/sys/class/qcom-battery/pen_hall4", -1);
+        int txVout = readIntSysfs("/sys/class/qcom-battery/tx_vout", 0);
         int soc = readIntSysfs("/sys/class/qcom-battery/pen_soc", -1);
         int txSs = readIntSysfs("/sys/class/qcom-battery/pen_tx_ss", 0);
         int placeErr = readIntSysfs("/sys/class/qcom-battery/pen_place_err", 0);
         bool btConn = hasPenInputDevice();
-        if (soc >= 0 && soc <= 100) saveLastSoc(soc);
         {
             std::lock_guard<std::mutex> lk(gMutex);
-            if (hall3 >= 0) gState.docked = (hall3 == 0);
+            if (hall3 >= 0 || hall4 >= 0) {
+                int h3 = (hall3 >= 0) ? hall3 : ((gState.docked && !gState.reversed) ? 0 : 1);
+                int h4 = (hall4 >= 0) ? hall4 : ((gState.docked && gState.reversed) ? 0 : 1);
+                gState.docked   = (h3 == 0 || h4 == 0);
+                gState.reversed = (h3 != 0 && h4 == 0);
+            }
+            gState.txVout = txVout;
             gState.txSs = txSs;
             gState.placeErr = placeErr;
-            gState.charging = gState.docked && !gState.smartChargePaused && (txSs > 0 || gState.chgState > 0) && (placeErr == 0);
-            if (soc >= 0 && soc <= 100) gState.soc = soc;
+            bool freshWireless = gState.docked && !gState.reversed && txVout > 0 && soc >= 0 && soc <= 100;
+            if (freshWireless) {
+                gState.soc = soc;
+                gState.wirelessSocFresh = true;
+                saveLastSoc(soc);
+            }
+            gState.charging = gState.docked && !gState.reversed && !gState.smartChargePaused
+                    && (txVout > 0 || (txSs > 0 && gState.chgState == 4)) && (placeErr == 0);
             gState.btConnected = btConn;
             respJson = buildStatusJsonLocked();
         }
@@ -1369,7 +1608,7 @@ static void handleHttpClient(int cfd) {
             std::lock_guard<std::mutex> lk(gMutex);
             if (bSoc >= 0 && bSoc <= 100) {
                 gState.bleSoc = bSoc;
-                gState.soc = bSoc;
+                if (!gState.wirelessSocFresh) gState.soc = bSoc;
             }
             if (!fw.empty()) gState.fwVersion = fw;
             if (!hw.empty()) gState.hwVersion = hw;
@@ -1508,7 +1747,7 @@ int main() {
     signal(SIGTERM, onSig);
     signal(SIGINT, onSig);
 
-    LOGI("MuyuFocusPen daemon v1.1.0 starting (144Hz Adaptive VRR + Smart Charging + HyperOS Controls)...");
+    LOGI("MuyuFocusPen daemon v1.2.3 starting (144Hz Adaptive VRR + Smart Charging + HyperOS Controls)...");
     loadConfig();
     readInitialSysfsState();
     applySmartChargingPolicy(false);

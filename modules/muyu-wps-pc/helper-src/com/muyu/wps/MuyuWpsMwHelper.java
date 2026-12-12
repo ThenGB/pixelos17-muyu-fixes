@@ -44,6 +44,7 @@ public final class MuyuWpsMwHelper {
     private static final int WINDOWING_MODE_FREEFORM = WpsDesktopLaunch.FREEFORM;
 
     private static volatile boolean sInstalled = false;
+    private static volatile boolean sEnteredDesktopMode = false;
     private static final Handler sHandler = new Handler(Looper.getMainLooper());
     private static final WeakHashMap<Activity, View.OnLayoutChangeListener> sListeners = new WeakHashMap<>();
     private static final WeakHashMap<Activity, PcFrameDesktopState> sDesktopStates = new WeakHashMap<>();
@@ -376,7 +377,12 @@ public final class MuyuWpsMwHelper {
         // In Android Desktop Mode (freeform), each window's PcFrameDesktopState manages its own
         // individual RAIL SNAP viewport; never pollute global sys.mslg.mw_size across windows.
         if (getDesktopBounds(activity) != null) {
+            sEnteredDesktopMode = true;
             resetFreeformSurfaceMargins(activity);
+            return;
+        }
+        if (sEnteredDesktopMode) {
+            // Avoid global WORKAREA resize flicker during Home/Desktop transitions.
             return;
         }
         PcFrameDesktopState desktop = sDesktopStates.get(activity);
@@ -514,7 +520,9 @@ public final class MuyuWpsMwHelper {
                         if (deskBounds != null && desktop != null) {
                             int action = ev.getActionMasked();
                             if (action == MotionEvent.ACTION_DOWN) {
-                                desktop.ensureWindowActivated(false);
+                                // Always send RAIL ACTIVATE before SessionView dispatches pointer events
+                                // so Weston raises this X11 window even if SC_RESTORE/SNAP lowered it.
+                                desktop.ensureWindowActivated(true);
                             }
                             if (action == MotionEvent.ACTION_DOWN && ev.getPointerCount() == 1) {
                                 View decor = window.getDecorView();
@@ -636,7 +644,8 @@ public final class MuyuWpsMwHelper {
             attachToActivity(activity);
             PcFrameDesktopState desktop = sDesktopStates.get(activity);
             if (desktop != null && getDesktopBounds(activity) != null) {
-                desktop.ensureWindowActivated(false);
+                sEnteredDesktopMode = true;
+                desktop.ensureWindowActivated(true);
             }
         }
 

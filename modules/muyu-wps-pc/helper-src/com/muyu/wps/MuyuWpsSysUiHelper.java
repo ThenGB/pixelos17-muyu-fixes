@@ -46,6 +46,7 @@ public final class MuyuWpsSysUiHelper {
     private static final int WINDOWING_MODE_FREEFORM = 5;
     private static final long AUTO_MOVE_COOLDOWN_MS = 2000L;
     private static final ConcurrentHashMap<Integer, Long> sLastAutoMoveMs = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, Long> sLastClampMs = new ConcurrentHashMap<>();
     private static final int MAX_BFS_NODES = 15000;
     private static final int MAX_BFS_DEPTH = 14;
 
@@ -472,6 +473,7 @@ public final class MuyuWpsSysUiHelper {
                             maybeAutoMoveToDesktop(desktopTasksController, fallbackHandler, taskId, info, comp.getClassName());
                         } else if (mode == WINDOWING_MODE_FREEFORM) {
                             sLastAutoMoveMs.remove(taskId);
+                            clampOversizedFreeformTask(defaultDecor, taskOrganizer, taskId, info);
                             if (hasActiveCaptionController(defaultDecor)) {
                                 Handler h = getDecorHandler(defaultDecor);
                                 if (h == null) h = fallbackHandler;
@@ -513,12 +515,17 @@ public final class MuyuWpsSysUiHelper {
                 }
                 if (mode == WINDOWING_MODE_FREEFORM) {
                     sLastAutoMoveMs.remove(taskId);
+                    clampOversizedFreeformTask(defaultDecor, taskOrganizer, taskId, info);
                     // Do NOT skip when captionController is currently null: get() is called
                     // right BEFORE DefaultWindowDecoration.relayout() recreates captionController!
                     Handler h = getDecorHandler(defaultDecor);
                     if (h == null) h = fallbackHandler;
                     final Runnable suppress = () -> suppressCaption(defaultDecor, taskOrganizer);
-                    h.post(suppress);
+                    if (android.os.Looper.myLooper() == h.getLooper()) {
+                        suppress.run();
+                    } else {
+                        h.post(suppress);
+                    }
                     h.postDelayed(suppress, 24L);
                     h.postDelayed(suppress, 80L);
                     h.postDelayed(suppress, 220L);
@@ -812,6 +819,48 @@ public final class MuyuWpsSysUiHelper {
         }
         sLastAutoMoveMs.put(taskId, now);
         fallbackHandler.post(() -> moveTaskToDesktop(desktopTasksController, taskId, clsName));
+    }
+
+    private static void clampOversizedFreeformTask(Object defaultDecor, Object taskOrganizer,
+                                                   int taskId, ActivityManager.RunningTaskInfo info) {
+        if (taskId <= 0 || taskId == sDragTaskId || taskOrganizer == null || info == null) return;
+        try {
+            Rect[] bm = getTaskBoundsAndMax(info);
+            if (bm == null) return;
+            Rect bounds = bm[0];
+            Rect maxBounds = bm[1];
+            if (bounds.isEmpty() || maxBounds.isEmpty()) return;
+            int statusH = Math.max(60, Math.min(120, bounds.top > 0 && bounds.top <= 120 ? bounds.top : 60));
+            int navH = 121;
+            Rect workArea = new Rect(0, statusH, maxBounds.width(), Math.max(statusH + 400, maxBounds.height() - navH));
+            boolean overflow = bounds.bottom > workArea.bottom + 4
+                    || bounds.right > workArea.right + 4
+                    || bounds.left < workArea.left - 4
+                    || bounds.top < workArea.top - 4;
+            if (!overflow) return;
+
+            long now = android.os.SystemClock.uptimeMillis();
+            Long prev = sLastClampMs.get(taskId);
+            if (prev != null && now - prev < 600L) return;
+            if (sLastClampMs.size() > 64) sLastClampMs.clear();
+            sLastClampMs.put(taskId, now);
+
+            Object token = getTaskToken(info);
+            if (token == null) return;
+            ensureDragReflectionCached(taskOrganizer);
+
+            int w = Math.min(bounds.width(), workArea.width()) & ~1;
+            int h = Math.min(bounds.height(), workArea.height()) & ~1;
+            int left = clampInt(bounds.left, workArea.left, Math.max(workArea.left, workArea.right - w));
+            int top = clampInt(bounds.top, workArea.top, Math.max(workArea.top, workArea.bottom - h));
+            Rect clamped = new Rect(left, top, left + w, top + h);
+            if (clamped.equals(bounds)) return;
+
+            Object wct = sCachedWctCtor.newInstance();
+            sCachedWctSetBounds.invoke(wct, token, clamped);
+            sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
+            Log.i(TAG, "Clamped oversized WPS freeform task " + taskId + " from " + bounds + " to " + clamped);
+        } catch (Throwable ignored) {}
     }
 
     private static void handleResizeTask(WpsCaptionSparseArray wrapped, Object taskOrganizer,

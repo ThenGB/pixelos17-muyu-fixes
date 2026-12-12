@@ -22,7 +22,7 @@ import java.util.concurrent.Executors;
 /** Follows PC Frame's window identity and semantic state while an Android workspace is visible. */
 final class PcFrameDesktopState implements Runnable {
     private static final String TAG = "MuyuPcFrameDesktop";
-    private static final long SAMPLE_INTERVAL_MS = 120;
+    private static final long SAMPLE_INTERVAL_MS = 90;
     private static final long REGISTRATION_REFRESH_MS = 3000;
     private static final int REPLY_TIMEOUT_MS = 500;
     private static final String CONTROL_SOCKET = "/dev/msl/rdp/.propctl";
@@ -62,6 +62,8 @@ final class PcFrameDesktopState implements Runnable {
     private boolean inFlight;
     private boolean started;
     private boolean ownsViewport;
+    private int pendingSnapW;
+    private int pendingSnapH;
 
     private PcFrameDesktopState(Activity activity, View host, Handler main)
             throws ReflectiveOperationException {
@@ -464,8 +466,19 @@ final class PcFrameDesktopState implements Runnable {
 
             // Keep Weston RAIL surface anchored at (0, 0) within each Android task so
             // touch input coordinates in SessionView map 1:1 without desktop offset drift.
-            boolean fits = deferSnapForPopup
-                    || (rl == 0 && rt == 0 && rw == width && rh == height);
+            boolean exactFit = (rl == 0 && rt == 0 && rw == width && rh == height);
+            boolean debounceResize = false;
+            if (!deferSnapForPopup && !exactFit) {
+                if (width != pendingSnapW || height != pendingSnapH) {
+                    pendingSnapW = width;
+                    pendingSnapH = height;
+                    debounceResize = true;
+                }
+            } else {
+                pendingSnapW = width;
+                pendingSnapH = height;
+            }
+            boolean fits = deferSnapForPopup || exactFit || debounceResize;
             String viewport = width >= 160 && width <= 8192 && height >= 120 && height <= 8192
                     ? " " + width + " " + height + (fits ? " 0 " : " 1 ")
                             + desktop.width() + " " + desktop.height() : "";
@@ -483,6 +496,10 @@ final class PcFrameDesktopState implements Runnable {
                             ownsViewport = "SNAP".equals(result);
                             acknowledged = command;
                             nextRefreshAt = SystemClock.uptimeMillis() + REGISTRATION_REFRESH_MS;
+                            if (ownsViewport && !exactFit && activity.hasWindowFocus()) {
+                                // SC_RESTORE/SNAP_ARRANGE can lower the X11 window in Weston; re-activate if focused.
+                                ensureWindowActivated(true);
+                            }
                             if (previouslyOwned && !ownsViewport) {
                                 MuyuWpsMwHelper.scheduleResize(width, height);
                             }

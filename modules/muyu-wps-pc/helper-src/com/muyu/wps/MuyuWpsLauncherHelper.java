@@ -203,13 +203,57 @@ public final class MuyuWpsLauncherHelper {
         try {
             Object stashCtrl = getFieldOrByType(controllers, "taskbarStashController", "TaskbarStashController");
             if (stashCtrl == null) return;
-            Object stashedObj = getField(stashCtrl, "mIsStashed");
-            if (!Boolean.TRUE.equals(stashedObj)) return;
             Object imeObj = getField(stashCtrl, "mIsImeVisible");
             if (Boolean.TRUE.equals(imeObj)) return;
 
+            // Suspend transient auto-hide while WPS Desktop Mode is active
+            try {
+                Object autoCtrl = getFieldOrByType(controllers, "taskbarAutohideSuspendController",
+                        "TaskbarAutohideSuspendController");
+                if (autoCtrl != null) {
+                    for (Method m : autoCtrl.getClass().getDeclaredMethods()) {
+                        if ("updateFlag".equals(m.getName()) && m.getParameterTypes().length == 2
+                                && m.getParameterTypes()[0] == int.class && m.getParameterTypes()[1] == boolean.class) {
+                            m.setAccessible(true);
+                            // FLAG_AUTOHIDE_SUSPEND_TRANSIENT_TASKBAR = 1 << 7 (128) or 1 << 4 (16)
+                            Field ff = findField(autoCtrl.getClass(), "FLAG_AUTOHIDE_SUSPEND_IN_LAUNCHER");
+                            int flagVal = (ff != null && ff.get(null) instanceof Number)
+                                    ? ((Number) ff.get(null)).intValue() : 16;
+                            m.invoke(autoCtrl, flagVal, true);
+                            break;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            Object stashedObj = getField(stashCtrl, "mIsStashed");
+            if (!Boolean.TRUE.equals(stashedObj)) return;
+
             Class<?> cls = stashCtrl.getClass();
-            boolean updated = false;
+            boolean calledTransient = false;
+            boolean updatedFlags = false;
+            boolean calledApply = false;
+
+            // 1. Try updateAndAnimateTransientTaskbar(false[, false]) via getDeclaredMethods
+            for (Class<?> c = cls; c != null && c != Object.class && !calledTransient; c = c.getSuperclass()) {
+                for (Method m : c.getDeclaredMethods()) {
+                    if ("updateAndAnimateTransientTaskbar".equals(m.getName())) {
+                        Class<?>[] pt = m.getParameterTypes();
+                        m.setAccessible(true);
+                        if (pt.length == 1 && pt[0] == boolean.class) {
+                            m.invoke(stashCtrl, false);
+                            calledTransient = true;
+                            break;
+                        } else if (pt.length == 2 && pt[0] == boolean.class && pt[1] == boolean.class) {
+                            m.invoke(stashCtrl, false, false);
+                            calledTransient = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 2. Clear FLAG_STASHED_IN_APP_AUTO / FLAG_STASHED_IN_OVERVIEW_FOR_TRANSLUCENT_APP via getDeclaredMethods
             for (String flagName : new String[]{
                     "FLAG_STASHED_IN_APP_AUTO",
                     "FLAG_STASHED_IN_OVERVIEW_FOR_TRANSLUCENT_APP",
@@ -219,37 +263,55 @@ public final class MuyuWpsLauncherHelper {
                 Object fVal = f.get(null);
                 if (!(fVal instanceof Number)) continue;
                 long flagLong = ((Number) fVal).longValue();
-                for (Method m : cls.getMethods()) {
-                    if ("updateStateForFlag".equals(m.getName()) && m.getParameterTypes().length == 2
-                            && m.getParameterTypes()[1] == boolean.class) {
-                        Class<?> p0 = m.getParameterTypes()[0];
-                        if (p0 == long.class) {
-                            m.invoke(stashCtrl, flagLong, false);
-                            updated = true;
-                            break;
-                        } else if (p0 == int.class) {
-                            m.invoke(stashCtrl, (int) flagLong, false);
-                            updated = true;
-                            break;
+                for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+                    boolean found = false;
+                    for (Method m : c.getDeclaredMethods()) {
+                        if ("updateStateForFlag".equals(m.getName()) && m.getParameterTypes().length == 2
+                                && m.getParameterTypes()[1] == boolean.class) {
+                            m.setAccessible(true);
+                            Class<?> p0 = m.getParameterTypes()[0];
+                            if (p0 == long.class) {
+                                m.invoke(stashCtrl, flagLong, false);
+                                updatedFlags = true;
+                                found = true;
+                                break;
+                            } else if (p0 == int.class) {
+                                m.invoke(stashCtrl, (int) flagLong, false);
+                                updatedFlags = true;
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (found) break;
+                }
+            }
+
+            if (updatedFlags) {
+                for (Class<?> c = cls; c != null && c != Object.class && !calledApply; c = c.getSuperclass()) {
+                    for (Method m : c.getDeclaredMethods()) {
+                        if ("applyState".equals(m.getName())) {
+                            Class<?>[] pt = m.getParameterTypes();
+                            m.setAccessible(true);
+                            if (pt.length == 0) {
+                                m.invoke(stashCtrl);
+                                calledApply = true;
+                                break;
+                            } else if (pt.length == 1 && pt[0] == long.class) {
+                                m.invoke(stashCtrl, 200L);
+                                calledApply = true;
+                                break;
+                            }
                         }
                     }
                 }
             }
-            if (updated) {
-                invokeNoArg(stashCtrl, "applyState");
-            }
-            for (Method m : cls.getMethods()) {
-                if ("updateAndAnimateTransientTaskbar".equals(m.getName())
-                        && m.getParameterTypes().length == 1
-                        && m.getParameterTypes()[0] == boolean.class) {
-                    m.invoke(stashCtrl, false);
-                    break;
-                }
-            }
+
             long now = android.os.SystemClock.uptimeMillis();
             if (now - sLastUnstashLogMs > 4000L) {
                 sLastUnstashLogMs = now;
-                Log.i(TAG, "Unstashed Desktop Taskbar while WPS is active");
+                Log.i(TAG, "Unstashed Desktop Taskbar (transient=" + calledTransient
+                        + " flags=" + updatedFlags + " apply=" + calledApply + ")");
             }
         } catch (Throwable e) {
             Log.w(TAG, "ensureTaskbarUnstashed failed: " + e);

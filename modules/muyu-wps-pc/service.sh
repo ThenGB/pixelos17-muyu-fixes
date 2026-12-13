@@ -136,25 +136,39 @@ log() {
 
     # 7. Mount read-only EROFS images (/usr & /opt/kingsoft) + core bind mounts
     if ! grep -q " $ROOTFS/usr " /proc/mounts; then
-        LOOP_USR=$(/system/bin/losetup -f)
-        /system/bin/losetup -r "$LOOP_USR" "$MODDIR/files/mslgusrimg" 2>>"$LOG"
-        mount -t erofs -o ro "$LOOP_USR" "$ROOTFS/usr" 2>>"$LOG"
-        setprop vendor.mslg.mslgusrimg "$LOOP_USR"
-        log "mounted $ROOTFS/usr via $LOOP_USR"
+        LOOP_USR=$(/system/bin/losetup -r -f --show "$MODDIR/files/mslgusrimg" 2>>"$LOG")
+        if [ -n "$LOOP_USR" ] && mount -t erofs -o ro "$LOOP_USR" "$ROOTFS/usr" 2>>"$LOG"; then
+            setprop vendor.mslg.mslgusrimg "$LOOP_USR"
+            log "mounted $ROOTFS/usr via $LOOP_USR"
+        else
+            [ -n "$LOOP_USR" ] && /system/bin/losetup -d "$LOOP_USR" 2>/dev/null || true
+            log "ERROR: failed to mount $ROOTFS/usr"
+        fi
     fi
 
     if ! grep -q " $ROOTFS/opt/kingsoft " /proc/mounts && [ -f "$ROOTFS/mslgkingsoftimg" ]; then
-        LOOP_KS=$(/system/bin/losetup -f)
-        /system/bin/losetup -r "$LOOP_KS" "$ROOTFS/mslgkingsoftimg" 2>>"$LOG"
-        mount -t erofs -o ro "$LOOP_KS" "$ROOTFS/opt/kingsoft" 2>>"$LOG"
-        setprop vendor.mslg.mslgkingsoftimg "$LOOP_KS"
-        log "mounted $ROOTFS/opt/kingsoft via $LOOP_KS"
+        LOOP_KS=$(/system/bin/losetup -r -f --show "$ROOTFS/mslgkingsoftimg" 2>>"$LOG")
+        if [ -n "$LOOP_KS" ] && mount -t erofs -o ro "$LOOP_KS" "$ROOTFS/opt/kingsoft" 2>>"$LOG"; then
+            setprop vendor.mslg.mslgkingsoftimg "$LOOP_KS"
+            log "mounted $ROOTFS/opt/kingsoft via $LOOP_KS"
+        else
+            [ -n "$LOOP_KS" ] && /system/bin/losetup -d "$LOOP_KS" 2>/dev/null || true
+            log "ERROR: failed to mount $ROOTFS/opt/kingsoft"
+        fi
     fi
 
-    grep -q " $ROOTFS/dev " /proc/mounts || mount --rbind /dev "$ROOTFS/dev" 2>>"$LOG"
-    grep -q " $ROOTFS/sys " /proc/mounts || mount --rbind /sys "$ROOTFS/sys" 2>>"$LOG"
-    grep -q " $ROOTFS/proc " /proc/mounts || mount --rbind /proc "$ROOTFS/proc" 2>>"$LOG"
-    grep -q " $ROOTFS/tmp/msl/rdp " /proc/mounts || mount --rbind /dev/msl/rdp "$ROOTFS/tmp/msl/rdp" 2>>"$LOG"
+    if ! grep -q " $ROOTFS/dev " /proc/mounts; then
+        mount --rbind /dev "$ROOTFS/dev" 2>>"$LOG" && mount --make-rslave "$ROOTFS/dev" 2>>"$LOG"
+    fi
+    if ! grep -q " $ROOTFS/sys " /proc/mounts; then
+        mount --rbind /sys "$ROOTFS/sys" 2>>"$LOG" && mount --make-rslave "$ROOTFS/sys" 2>>"$LOG"
+    fi
+    if ! grep -q " $ROOTFS/proc " /proc/mounts; then
+        mount --rbind /proc "$ROOTFS/proc" 2>>"$LOG" && mount --make-rslave "$ROOTFS/proc" 2>>"$LOG"
+    fi
+    if ! grep -q " $ROOTFS/tmp/msl/rdp " /proc/mounts; then
+        mount --rbind /dev/msl/rdp "$ROOTFS/tmp/msl/rdp" 2>>"$LOG" && mount --make-rslave "$ROOTFS/tmp/msl/rdp" 2>>"$LOG"
+    fi
 
     # Wait briefly for unlocked storage to bind /data/media/0 -> /tablet (native f2fs RW via gid 1023!)
     j=0
@@ -174,8 +188,10 @@ log() {
         mkdir -p "$ROOTFS/home/xiaomi/.fonts"
         if [ -d /data/media/0/HyperEngine/fonts ]; then
             mount --rbind /data/media/0/HyperEngine/fonts "$ROOTFS/home/xiaomi/.fonts" 2>>"$LOG"
+            mount --make-rslave "$ROOTFS/home/xiaomi/.fonts" 2>>"$LOG"
         elif [ -d /system/fonts ]; then
             mount --bind /system/fonts "$ROOTFS/home/xiaomi/.fonts" 2>>"$LOG"
+            mount --make-rslave "$ROOTFS/home/xiaomi/.fonts" 2>>"$LOG"
             mount -o remount,bind,ro "$ROOTFS/home/xiaomi/.fonts" 2>>"$LOG"
         fi
     fi

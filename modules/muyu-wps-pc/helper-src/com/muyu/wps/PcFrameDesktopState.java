@@ -449,6 +449,7 @@ final class PcFrameDesktopState implements Runnable {
     }
 
     private void drainMoves() {
+        int busyRetries = 0;
         while (true) {
             int dx;
             int dy;
@@ -464,6 +465,12 @@ final class PcFrameDesktopState implements Runnable {
             }
             String reply = exchange("MOVE " + taskId + " " + dx + " " + dy + "\n");
             if ("BUSY".equals(reply)) {
+                if (++busyRetries > 12) {
+                    synchronized (moveLock) {
+                        moveScheduled = false;
+                    }
+                    return;
+                }
                 synchronized (moveLock) {
                     pendingMoveDx += dx;
                     pendingMoveDy += dy;
@@ -476,6 +483,8 @@ final class PcFrameDesktopState implements Runnable {
                     }
                     return;
                 }
+            } else {
+                busyRetries = 0;
             }
         }
     }
@@ -598,12 +607,17 @@ final class PcFrameDesktopState implements Runnable {
             long expectedGeneration = generation;
             inFlight = true;
             IO.execute(() -> {
-                String result = exchange(command);
-                main.post(() -> {
-                    if (generation == expectedGeneration) {
-                        if ("SNAP".equals(result) || "OK".equals(result)) {
+                String result = null;
+                try {
+                    result = exchange(command);
+                } finally {
+                    final String finalResult = result;
+                    main.post(() -> {
+                        try {
+                            if (generation == expectedGeneration) {
+                        if ("SNAP".equals(finalResult) || "OK".equals(finalResult)) {
                             boolean previouslyOwned = ownsViewport;
-                            ownsViewport = "SNAP".equals(result);
+                            ownsViewport = "SNAP".equals(finalResult);
                             acknowledged = command;
                             // Retry quickly while X11 rail size still mismatches host size so corner/edge
                             // resizes settle automatically without requiring an extra tap inside the window.
@@ -621,14 +635,17 @@ final class PcFrameDesktopState implements Runnable {
                             if (previouslyOwned && !ownsViewport) {
                                 MuyuWpsMwHelper.scheduleResize(width, height);
                             }
-                        } else if ("DEFER".equals(result)) {
+                        } else if ("DEFER".equals(finalResult)) {
                             // Wait for WMShell to lay out the new dimensions.
                             acknowledged = command;
                             nextRefreshAt = SystemClock.uptimeMillis() + 180;
                         }
-                    }
-                    inFlight = false;
-                });
+                            }
+                        } finally {
+                            inFlight = false;
+                        }
+                    });
+                }
             });
         } catch (ReflectiveOperationException | RuntimeException e) {
             Log.w(TAG, "PC Frame window state could not be read", e);
@@ -664,7 +681,7 @@ final class PcFrameDesktopState implements Runnable {
             socket.getOutputStream().write(command.getBytes(StandardCharsets.US_ASCII));
             return new BufferedReader(new InputStreamReader(socket.getInputStream(),
                     StandardCharsets.US_ASCII)).readLine();
-        } catch (IOException ignored) {
+        } catch (Throwable ignored) {
             return null;
         }
     }

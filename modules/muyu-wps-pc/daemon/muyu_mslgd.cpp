@@ -358,7 +358,7 @@ static bool is_mounted(const char *target) {
 }
 
 static void ensure_tablet_mounts() {
-    if (!is_mounted("/data/vendor/rootfs/tablet")) {
+    if (access("/data/media/0/Android", F_OK) == 0 && !is_mounted("/data/vendor/rootfs/tablet")) {
         run_cmd("mount --rbind /data/media/0 /data/vendor/rootfs/tablet 2>/dev/null");
         run_cmd("mount --make-rslave /data/vendor/rootfs/tablet 2>/dev/null");
         run_cmd("mount --bind /data/vendor/rootfs/Android /data/vendor/rootfs/tablet/Android 2>/dev/null");
@@ -367,8 +367,10 @@ static void ensure_tablet_mounts() {
         run_cmd("mkdir -p /data/vendor/rootfs/home/xiaomi/.fonts");
         if (access("/data/media/0/HyperEngine/fonts", F_OK) == 0) {
             run_cmd("mount --rbind /data/media/0/HyperEngine/fonts /data/vendor/rootfs/home/xiaomi/.fonts 2>/dev/null");
+            run_cmd("mount --make-rslave /data/vendor/rootfs/home/xiaomi/.fonts 2>/dev/null");
         } else if (access("/system/fonts", F_OK) == 0) {
             run_cmd("mount --bind /system/fonts /data/vendor/rootfs/home/xiaomi/.fonts 2>/dev/null");
+            run_cmd("mount --make-rslave /data/vendor/rootfs/home/xiaomi/.fonts 2>/dev/null");
             run_cmd("mount -o remount,bind,ro /data/vendor/rootfs/home/xiaomi/.fonts 2>/dev/null");
         }
     }
@@ -442,6 +444,13 @@ static void stop_mslgd() {
     reap_children();
     g_mslg_pid = -1;
     strcpy(g_desktop_state, "unknown");
+    g_wps_titles[0] = '\0';
+    g_snap_session = 0;
+    g_snap_pid = 0;
+    g_snap_active = false;
+    g_desktop_area_width = 0;
+    g_desktop_area_height = 0;
+    memset(g_desktop_windows, 0, sizeof(g_desktop_windows));
 
     unlink(kRdpSock);
     run_cmd("rm -rf /dev/shm/weston* /dev/shm/pulse* /data/vendor/rootfs/tmp/.X11-unix/* /data/vendor/rootfs/mnt/mslg/runtime-dir/* 2>/dev/null");
@@ -450,6 +459,7 @@ static void stop_mslgd() {
 
 static void start_mslgd() {
     char cmd[256];
+    ensure_tablet_mounts();
     if (is_mslgd_alive() && access(kRdpSock, F_OK) == 0) {
         chmod(kRdpSock, 0777);
         snprintf(cmd, sizeof(cmd), "/system/bin/chcon %s %s 2>/dev/null", kMslgLabel, kRdpSock);
@@ -1095,6 +1105,9 @@ int main(int argc, char **argv) {
             usleep(100000);
             continue;
         }
+        struct timeval cli_tv = {2, 0};
+        setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &cli_tv, sizeof(cli_tv));
+        setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &cli_tv, sizeof(cli_tv));
         char buf[2100];
         ssize_t n = read(cli, buf, sizeof(buf) - 1);
         bool keep_open = false;
@@ -1299,7 +1312,7 @@ int main(int argc, char **argv) {
                             g_wps_titles[sizeof(g_wps_titles) - 1] = '\0';
                         }
                     } else if (strcmp(payload, "sys.mslg.mw_size") == 0) {
-                        ok = store_workarea(eq + 1);
+                        ok = is_trusted_prop_peer(cli) && store_workarea(eq + 1);
                     } else if (is_trusted_prop_peer(cli)) {
                         handle_prop(payload, eq + 1);
                     } else {

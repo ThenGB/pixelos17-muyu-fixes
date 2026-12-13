@@ -116,15 +116,24 @@ def is_maximized_flags(flags, keys):
             and keys["_NET_WM_STATE_MAXIMIZED_VERT"] in flags)
 
 
+_WATCHED_FRAMES = set()
+_WATCHED_WINDOWS = set()
+
+
 def scan_wps_windows(display, root, keys):
     active_prop = read_property(display, root, keys["_NET_ACTIVE_WINDOW"])
     active_win = active_prop[0] if active_prop else 0
     best = 0
     selected = None
     windows = []
+    live_frames = set()
+    live_windows = set()
     # Weston reparents Xwayland client windows under one frame.
     for frame in children(display, root):
-        select_input(display, frame, SUBSTRUCTURE_NOTIFY)
+        live_frames.add(frame)
+        if frame not in _WATCHED_FRAMES:
+            select_input(display, frame, SUBSTRUCTURE_NOTIFY)
+            _WATCHED_FRAMES.add(frame)
         for window in [frame, *children(display, frame)]:
             names = read_property(display, window, keys["WM_CLASS"])
             if not isinstance(names, bytes) or b"wpsoffice" not in names.lower().split(b"\0"):
@@ -138,7 +147,10 @@ def scan_wps_windows(display, root, keys):
                 continue
             if read_property(display, window, keys["WM_TRANSIENT_FOR"]):
                 continue
-            select_input(display, window, PROPERTY_CHANGE | SUBSTRUCTURE_NOTIFY)
+            live_windows.add(window)
+            if window not in _WATCHED_WINDOWS:
+                select_input(display, window, PROPERTY_CHANGE | SUBSTRUCTURE_NOTIFY)
+                _WATCHED_WINDOWS.add(window)
             w, h = geom(display, window)
             if w < 400 or h < 300:
                 continue
@@ -155,6 +167,8 @@ def scan_wps_windows(display, root, keys):
             if score > best:
                 best = score
                 selected = (window, flags)
+    _WATCHED_FRAMES.intersection_update(live_frames)
+    _WATCHED_WINDOWS.intersection_update(live_windows)
     return selected, windows
 
 
@@ -309,8 +323,11 @@ def main():
 
         if subscription is None:
             subscription = subscribe()
-        sockets = [fd] if subscription is None else [fd, subscription]
-        ready = [] if pending(display) else select.select(sockets, [], [], 8)[0]
+        if pending(display):
+            ready = select.select([subscription], [], [], 0)[0] if subscription is not None else []
+        else:
+            sockets = [fd] if subscription is None else [fd, subscription]
+            ready = select.select(sockets, [], [], 8)[0]
         if subscription is not None and subscription in ready:
             try:
                 data = subscription.recv(256)
@@ -318,11 +335,13 @@ def main():
                 data = b""
             if data:
                 buffer += data
+                if len(buffer) > 4096:
+                    buffer = buffer[-1024:]
                 *updates, buffer = buffer.split(b"\n")
                 for upd in updates:
                     if upd.startswith(b"MERGE_TAB "):
                         perform_merge_tab(display, root, keys, upd[10:])
-                    elif upd:
+                    elif upd and b"x" in upd:
                         viewport = upd
             else:
                 subscription.close()

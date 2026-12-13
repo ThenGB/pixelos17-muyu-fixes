@@ -13,6 +13,7 @@ import android.view.WindowManager;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
@@ -220,6 +221,22 @@ final class PcFrameDesktopState implements Runnable {
             Log.w(TAG, "getPopupLaunchBounds failed", e);
             return null;
         }
+    }
+
+    static String queryWpsTitles() {
+        try (LocalSocket sock = new LocalSocket()) {
+            sock.connect(new LocalSocketAddress(CONTROL_SOCKET, LocalSocketAddress.Namespace.FILESYSTEM));
+            sock.setSoTimeout(300);
+            OutputStream out = sock.getOutputStream();
+            out.write("GET_WPS_TITLES\n".getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            BufferedReader br = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8));
+            String line = br.readLine();
+            if (line != null && line.startsWith("TITLES=")) {
+                return line.substring("TITLES=".length());
+            }
+        } catch (Throwable ignored) {}
+        return "";
     }
 
     private static Rect computeWorkArea(Activity act) {
@@ -496,11 +513,16 @@ final class PcFrameDesktopState implements Runnable {
             // touch input coordinates in SessionView map 1:1 without desktop offset drift.
             boolean exactFit = (rl == 0 && rt == 0 && rw == width && rh == height);
             boolean debounceResize = false;
+            boolean largeJump = (lastHostW > 0 && lastHostH > 0)
+                    && (Math.abs(width - lastHostW) > 150 || Math.abs(height - lastHostH) > 150);
             if (!deferSnapForPopup && !exactFit) {
-                if (width != pendingSnapW || height != pendingSnapH) {
+                if (!largeJump && (width != pendingSnapW || height != pendingSnapH)) {
                     pendingSnapW = width;
                     pendingSnapH = height;
                     debounceResize = true;
+                } else {
+                    pendingSnapW = width;
+                    pendingSnapH = height;
                 }
             } else {
                 pendingSnapW = width;

@@ -1,9 +1,10 @@
 #!/usr/bin/python3
-"""Publish the main WPS window's standard X11 maximize state to the module daemon."""
+"""Publish WPS X11 maximize state and per-window titles to the module daemon."""
 import ctypes as c
 import select
 import socket
 import time
+import urllib.parse
 
 X11 = c.CDLL("libX11.so.6")
 Pointer = c.c_void_p
@@ -44,7 +45,7 @@ get_geometry = bind("XGetGeometry", Integer, Window, c.POINTER(Window),
 
 def read_property(display, window, key):
     actual, fmt, count, remaining, data = Window(), Integer(), Window(), Window(), Pointer()
-    status = property_value(display, window, key, 0, 64, 0, 0,
+    status = property_value(display, window, key, 0, 256, 0, 0,
                             c.byref(actual), c.byref(fmt), c.byref(count),
                             c.byref(remaining), c.byref(data))
     if status != 0 or not data:
@@ -71,17 +72,20 @@ def children(display, window):
             X11.XFree(result)
 
 
-def area(display, window):
+def geom(display, window):
     root, x, y, w, h, border, depth = Window(), Integer(), Integer(), UInt(), UInt(), UInt(), UInt()
     if get_geometry(display, window, c.byref(root), c.byref(x), c.byref(y),
                     c.byref(w), c.byref(h), c.byref(border), c.byref(depth)):
-        return w.value * h.value
-    return 0
+        return w.value, h.value
+    return 0, 0
 
 
-def main_window(display, root, keys):
+def scan_wps_windows(display, root, keys):
+    active_prop = read_property(display, root, keys["_NET_ACTIVE_WINDOW"])
+    active_win = active_prop[0] if active_prop else 0
     best = 0
     selected = None
+    windows = []
     # Weston reparents Xwayland client windows under one frame.
     for frame in children(display, root):
         select_input(display, frame, SUBSTRUCTURE_NOTIFY)
@@ -92,24 +96,43 @@ def main_window(display, root, keys):
             types = read_property(display, window, keys["_NET_WM_WINDOW_TYPE"])
             if not types or keys["_NET_WM_WINDOW_TYPE_NORMAL"] not in types:
                 continue
+            if keys["_NET_WM_WINDOW_TYPE_DIALOG"] in types or keys["_NET_WM_WINDOW_TYPE_SPLASH"] in types:
+                continue
             select_input(display, window, PROPERTY_CHANGE | SUBSTRUCTURE_NOTIFY)
-            size = area(display, window)
+            w, h = geom(display, window)
+            size = w * h
+            if w >= 400 and h >= 300:
+                raw_title = read_property(display, window, keys["_NET_WM_NAME"])
+                if not raw_title:
+                    raw_title = read_property(display, window, keys["WM_NAME"])
+                title = raw_title.decode("utf-8", errors="ignore").strip() if isinstance(raw_title, bytes) else ""
+                if title:
+                    is_active = 1 if (window == active_win or frame == active_win) else 0
+                    windows.append((window, w, h, is_active, title))
             if size > best:
                 best = size
                 flags = read_property(display, window, keys["_NET_WM_STATE"]) or []
                 selected = (window, flags)
-    return selected
+    return selected, windows
 
 
-def publish(state):
+def publish_prop(key, value):
     try:
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(1)
             client.connect("/dev/msl/rdp/.propctl")
-            client.sendall(f"SET sys.mslg.desktop_state={state}\n".encode("ascii"))
+            client.sendall(f"SET {key}={value}\n".encode("ascii", errors="ignore"))
             return client.recv(16).startswith(b"OK")
     except OSError:
         return False
+
+
+def format_titles(windows):
+    parts = []
+    for xid, w, h, is_active, title in windows:
+        enc = urllib.parse.quote(title[:160], safe="")
+        parts.append(f"{xid:x}:{w}x{h}:{is_active}:{enc}")
+    return "|".join(parts)[:1900]
 
 
 def subscribe():
@@ -146,26 +169,32 @@ def main():
     X11.XSetErrorHandler.argtypes = [type(error_handler)]
     X11.XSetErrorHandler(error_handler)
     names = ("WM_CLASS", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_NORMAL",
+             "_NET_WM_WINDOW_TYPE_DIALOG", "_NET_WM_WINDOW_TYPE_SPLASH",
+             "_NET_WM_NAME", "WM_NAME", "_NET_ACTIVE_WINDOW",
              "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT")
     keys = {name: atom(display, name.encode("ascii"), 0) for name in names}
     root = root_window(display)
-    select_input(display, root, SUBSTRUCTURE_NOTIFY)
+    select_input(display, root, SUBSTRUCTURE_NOTIFY | PROPERTY_CHANGE)
     fd = connection_number(display)
     event = (c.c_long * 24)()
     previous = None
+    prev_titles = None
     subscription = None
     viewport = b""
     buffer = b""
     fitted = None
     while True:
-        selected = main_window(display, root, keys)
+        selected, windows = scan_wps_windows(display, root, keys)
         state = "unknown"
         if selected is not None:
             window, flags = selected
             state = "maximized" if all(keys[name] in flags for name in names[-2:]) else "restored"
-        if state != previous and publish(state):
+        if state != previous and publish_prop("sys.mslg.desktop_state", state):
             previous = state
-        if state == "restored" and viewport:
+        encoded_titles = format_titles(windows)
+        if encoded_titles != prev_titles and publish_prop("sys.mslg.wps_titles", encoded_titles):
+            prev_titles = encoded_titles
+        if state == "restored" and viewport and selected is not None:
             target = (window, viewport)
             if fitted != target:
                 fit_restored_window(display, *target)

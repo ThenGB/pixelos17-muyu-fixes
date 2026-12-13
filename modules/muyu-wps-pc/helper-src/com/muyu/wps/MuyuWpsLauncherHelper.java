@@ -1,0 +1,469 @@
+package com.muyu.wps;
+
+import android.app.ActivityManager;
+import android.app.Application;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.TextUtils;
+import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.PopupWindow;
+import android.widget.TextView;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Loaded into com.google.android.apps.nexuslauncher via Zygisk.
+ * Splits running WPS Office desktop windows into separate Taskbar icons by document type
+ * (Writer / Spreadsheets / Presentation / PDF / Home), stacks multiple documents of the
+ * same type under one icon with a stack badge, and provides a long-press floating picker
+ * so the user can focus or directly maximize any window in the stack.
+ */
+public final class MuyuWpsLauncherHelper {
+    private static final String TAG = "MuyuWpsLauncher";
+    private static final String WPS_PACKAGE = "com.xiaomi.wpslauncher";
+    private static final AtomicBoolean sStarted = new AtomicBoolean(false);
+
+    private static final class WpsTaskEntry {
+        final int taskId;
+        final String docType;
+        final String title;
+        final Object groupTask;
+
+        WpsTaskEntry(int taskId, String docType, String title, Object groupTask) {
+            this.taskId = taskId;
+            this.docType = docType;
+            this.title = title;
+            this.groupTask = groupTask;
+        }
+    }
+
+    private static volatile PopupWindow sActivePicker;
+    private static volatile String sLastSignature = "";
+    private static volatile int sCycleIndex = 0;
+
+    private MuyuWpsLauncherHelper() {}
+
+    public static boolean install() {
+        if (!sStarted.compareAndSet(false, true)) return true;
+        try {
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            final Application app = (Application) atCls.getMethod("currentApplication").invoke(null);
+            if (app == null) {
+                sStarted.set(false);
+                return false;
+            }
+            final Handler main = new Handler(Looper.getMainLooper());
+            Runnable poller = new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        syncTaskbar(app);
+                    } catch (Throwable ignored) {}
+                    main.postDelayed(this, 450L);
+                }
+            };
+            main.postDelayed(poller, 1200L);
+            Log.i(TAG, "Installed WPS multi-instance Desktop Taskbar helper");
+            return true;
+        } catch (Throwable e) {
+            Log.w(TAG, "Failed to install MuyuWpsLauncherHelper", e);
+            sStarted.set(false);
+            return false;
+        }
+    }
+
+    private static void syncTaskbar(Application app) throws Exception {
+        View taskbarView = findTaskbarView();
+        if (taskbarView == null || !taskbarView.isAttachedToWindow()) return;
+
+        Object activityCtx = getField(taskbarView, "mActivityContext");
+        if (activityCtx == null) return;
+        Object controllers = getField(activityCtx, "mControllers");
+        if (controllers == null) return;
+        Object recentCtrl = getField(controllers, "taskbarRecentAppsController");
+        Object viewCtrl = getField(controllers, "taskbarViewController");
+        if (recentCtrl == null || viewCtrl == null) return;
+
+        @SuppressWarnings("unchecked")
+        List<Object> running = (List<Object>) getField(recentCtrl, "taskbarRunningTasks");
+        if (running == null || running.isEmpty()) {
+            if (!sLastSignature.isEmpty()) {
+                sLastSignature = "";
+            }
+            return;
+        }
+
+        // Collect all running WPS tasks grouped by docType
+        Map<String, List<WpsTaskEntry>> groups = new LinkedHashMap<>();
+        StringBuilder sig = new StringBuilder();
+        for (int i = 0; i < running.size(); i++) {
+            Object gt = running.get(i);
+            WpsTaskEntry entry = extractWpsEntry(gt);
+            if (entry == null) continue;
+            List<WpsTaskEntry> list = groups.get(entry.docType);
+            if (list == null) {
+                list = new ArrayList<>();
+                groups.put(entry.docType, list);
+            }
+            list.add(entry);
+            sig.append(entry.taskId).append(':').append(entry.docType).append(':').append(entry.title).append('|');
+        }
+
+        if (groups.isEmpty()) {
+            sLastSignature = "";
+            return;
+        }
+
+        // Only separate into per-doc-type running icons when 2+ WPS windows are open
+        // OR when a specific document type (Writer/Sheet/Slide/PDF) is open.
+        boolean hasDocType = groups.size() > 1 || !groups.containsKey(WpsDocIcons.TYPE_HOME);
+        if (!hasDocType) return;
+
+        // Ensure TaskbarRecentAppsController.shownTasks contains 1 representative GroupTask per docType group
+        @SuppressWarnings("unchecked")
+        List<Object> shownTasks = (List<Object>) getField(recentCtrl, "shownTasks");
+        List<Object> desiredShown = new ArrayList<>();
+        if (shownTasks != null) {
+            for (int i = 0; i < shownTasks.size(); i++) {
+                Object gt = shownTasks.get(i);
+                if (extractWpsEntry(gt) == null) {
+                    desiredShown.add(gt);
+                }
+            }
+        }
+        for (List<WpsTaskEntry> group : groups.values()) {
+            desiredShown.add(group.get(0).groupTask);
+        }
+
+        String newSig = sig.toString();
+        boolean needsCommit = !newSig.equals(sLastSignature) || !sameTaskIdList(shownTasks, desiredShown);
+        if (needsCommit) {
+            setField(recentCtrl, "shownTasks", desiredShown);
+            invokeNoArg(viewCtrl, "commitRunningAppsToUI");
+            sLastSignature = newSig;
+            Log.i(TAG, "Updated Taskbar WPS groups (" + groups.size() + " types): " + newSig);
+        }
+
+        // Decorate each WPS BubbleTextView with its per-doc-type icon, stack badge, and click/long-press handlers
+        decorateTaskbarIcons(taskbarView, groups);
+    }
+
+    private static void decorateTaskbarIcons(View taskbarView, Map<String, List<WpsTaskEntry>> groups) {
+        if (!(taskbarView instanceof ViewGroup)) return;
+        ViewGroup vg = (ViewGroup) taskbarView;
+        for (int i = 0; i < vg.getChildCount(); i++) {
+            View child = vg.getChildAt(i);
+            if (child == null) continue;
+            Object tag = child.getTag();
+            WpsTaskEntry tagEntry = extractWpsEntry(tag);
+            if (tagEntry == null) continue;
+            final List<WpsTaskEntry> group = groups.get(tagEntry.docType);
+            if (group == null || group.isEmpty()) continue;
+
+            applyDocIconToView(child, tagEntry.docType, group.size());
+            final String docType = tagEntry.docType;
+            final List<WpsTaskEntry> snapshot = new ArrayList<>(group);
+
+            child.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (snapshot.size() == 1) {
+                        sendWindowAction(v.getContext(), snapshot.get(0).taskId, "focus");
+                    } else {
+                        int idx = Math.abs(sCycleIndex++) % snapshot.size();
+                        sendWindowAction(v.getContext(), snapshot.get(idx).taskId, "focus");
+                    }
+                }
+            });
+            child.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override
+                public boolean onLongClick(View v) {
+                    showStackPickerPopup(v, docType, snapshot);
+                    return true;
+                }
+            });
+        }
+    }
+
+    private static void applyDocIconToView(View view, String docType, int stackCount) {
+        try {
+            int size = Math.max(96, Math.min(144, view.getWidth() > 0 ? view.getWidth() - 16 : 122));
+            Bitmap bmp = WpsDocIcons.createIconBitmap(docType, size, stackCount);
+            BitmapDrawable drawable = new BitmapDrawable(view.getResources(), bmp);
+            drawable.setBounds(0, 0, size, size);
+            if (view instanceof TextView) {
+                TextView tv = (TextView) view;
+                // BubbleTextView draws its icon via compound drawable (top) or mIcon field
+                tv.setCompoundDrawables(null, drawable, null, null);
+                Field mIcon = findField(view.getClass(), "mIcon");
+                if (mIcon != null) {
+                    mIcon.set(view, drawable);
+                }
+                view.invalidate();
+            } else if (view instanceof ImageView) {
+                ((ImageView) view).setImageDrawable(drawable);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void showStackPickerPopup(final View anchor, String docType, final List<WpsTaskEntry> entries) {
+        try {
+            if (sActivePicker != null && sActivePicker.isShowing()) {
+                sActivePicker.dismiss();
+            }
+            Context ctx = anchor.getContext();
+            float dp = ctx.getResources().getDisplayMetrics().density;
+
+            LinearLayout card = new LinearLayout(ctx);
+            card.setOrientation(LinearLayout.VERTICAL);
+            int padH = Math.round(14 * dp);
+            int padV = Math.round(12 * dp);
+            card.setPadding(padH, padV, padH, padV);
+
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(0xF51E222A);
+            bg.setCornerRadius(20 * dp);
+            bg.setStroke(Math.max(1, Math.round(1 * dp)), 0x33FFFFFF);
+            card.setBackground(bg);
+
+            TextView header = new TextView(ctx);
+            header.setText(WpsDocIcons.displayGroupName(docType) + " (" + entries.size() + ")");
+            header.setTextColor(0xFFB0BEC5);
+            header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            header.setTypeface(Typeface.DEFAULT_BOLD);
+            header.setPadding(Math.round(4 * dp), 0, Math.round(4 * dp), Math.round(8 * dp));
+            card.addView(header);
+
+            final PopupWindow popup = new PopupWindow(
+                    card,
+                    Math.round(320 * dp),
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    true);
+            popup.setOutsideTouchable(true);
+            popup.setElevation(14 * dp);
+
+            for (int i = 0; i < entries.size(); i++) {
+                final WpsTaskEntry item = entries.get(i);
+                LinearLayout row = new LinearLayout(ctx);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(Math.round(8 * dp), Math.round(8 * dp), Math.round(8 * dp), Math.round(8 * dp));
+                GradientDrawable rowBg = new GradientDrawable();
+                rowBg.setColor(0x18FFFFFF);
+                rowBg.setCornerRadius(12 * dp);
+                row.setBackground(rowBg);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (i > 0) rlp.topMargin = Math.round(6 * dp);
+                row.setLayoutParams(rlp);
+
+                ImageView icon = new ImageView(ctx);
+                icon.setImageBitmap(WpsDocIcons.createIconBitmap(item.docType, Math.round(32 * dp), 1));
+                LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                        Math.round(28 * dp), Math.round(28 * dp));
+                ilp.rightMargin = Math.round(10 * dp);
+                row.addView(icon, ilp);
+
+                TextView titleTv = new TextView(ctx);
+                titleTv.setText(item.title);
+                titleTv.setTextColor(Color.WHITE);
+                titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                titleTv.setSingleLine(true);
+                titleTv.setEllipsize(TextUtils.TruncateAt.END);
+                LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                tlp.rightMargin = Math.round(8 * dp);
+                row.addView(titleTv, tlp);
+
+                TextView maxBtn = new TextView(ctx);
+                maxBtn.setText("Maximize");
+                maxBtn.setTextColor(Color.WHITE);
+                maxBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+                maxBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                maxBtn.setPadding(Math.round(10 * dp), Math.round(5 * dp), Math.round(10 * dp), Math.round(5 * dp));
+                GradientDrawable btnBg = new GradientDrawable();
+                btnBg.setColor(WpsDocIcons.primaryColor(item.docType));
+                btnBg.setCornerRadius(10 * dp);
+                maxBtn.setBackground(btnBg);
+                maxBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        popup.dismiss();
+                        sendWindowAction(v.getContext(), item.taskId, "maximize");
+                    }
+                });
+                row.addView(maxBtn);
+
+                row.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        popup.dismiss();
+                        sendWindowAction(v.getContext(), item.taskId, "focus");
+                    }
+                });
+                card.addView(row);
+            }
+
+            card.measure(
+                    View.MeasureSpec.makeMeasureSpec(Math.round(320 * dp), View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            int popH = card.getMeasuredHeight();
+            int[] loc = new int[2];
+            anchor.getLocationOnScreen(loc);
+            int x = Math.max(Math.round(16 * dp), loc[0] + (anchor.getWidth() - Math.round(320 * dp)) / 2);
+            int y = Math.max(Math.round(80 * dp), loc[1] - popH - Math.round(12 * dp));
+            sActivePicker = popup;
+            popup.showAtLocation(anchor, Gravity.TOP | Gravity.START, x, y);
+        } catch (Throwable e) {
+            Log.w(TAG, "showStackPickerPopup failed", e);
+        }
+    }
+
+    private static void sendWindowAction(Context ctx, int taskId, String action) {
+        try {
+            Intent intent = new Intent(WpsDocIcons.ACTION_TASKBAR_WINDOW_ACTION);
+            intent.setPackage("com.android.systemui");
+            intent.putExtra(WpsDocIcons.EXTRA_TASK_ID, taskId);
+            intent.putExtra(WpsDocIcons.EXTRA_ACTION, action);
+            ctx.sendBroadcast(intent);
+        } catch (Throwable e) {
+            Log.w(TAG, "sendWindowAction failed", e);
+        }
+    }
+
+    private static WpsTaskEntry extractWpsEntry(Object groupTask) {
+        if (groupTask == null) return null;
+        try {
+            Object task = getField(groupTask, "task1");
+            if (task == null) {
+                Method getTask = findMethod(groupTask.getClass(), "getTask");
+                if (getTask != null) task = getTask.invoke(groupTask);
+            }
+            if (task == null) return null;
+            Object key = getField(task, "key");
+            if (key == null) return null;
+            String pkg = null;
+            Object baseIntent = getField(key, "baseIntent");
+            if (baseIntent instanceof Intent) {
+                Intent bi = (Intent) baseIntent;
+                if (bi.getComponent() != null) pkg = bi.getComponent().getPackageName();
+                else pkg = bi.getPackage();
+            }
+            if (!WPS_PACKAGE.equals(pkg)) return null;
+            int taskId = ((Number) getField(key, "id")).intValue();
+            String label = null;
+            Object td = getField(task, "taskDescription");
+            if (td instanceof ActivityManager.TaskDescription) {
+                label = ((ActivityManager.TaskDescription) td).getLabel();
+            }
+            String clean = WpsDocIcons.cleanTitle(label);
+            String docType = WpsDocIcons.classifyDocType(clean);
+            return new WpsTaskEntry(taskId, docType, clean, groupTask);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean sameTaskIdList(List<Object> a, List<Object> b) {
+        if (a == null || b == null || a.size() != b.size()) return false;
+        for (int i = 0; i < a.size(); i++) {
+            if (a.get(i) != b.get(i)) return false;
+        }
+        return true;
+    }
+
+    private static View findTaskbarView() {
+        try {
+            Class<?> wmgCls = Class.forName("android.view.WindowManagerGlobal");
+            Object wmg = wmgCls.getMethod("getInstance").invoke(null);
+            @SuppressWarnings("unchecked")
+            List<View> views = (List<View>) getField(wmg, "mViews");
+            if (views == null) return null;
+            for (int i = 0; i < views.size(); i++) {
+                View found = findViewByClassName(views.get(i), "com.android.launcher3.taskbar.TaskbarView");
+                if (found != null) return found;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static View findViewByClassName(View v, String className) {
+        if (v == null) return null;
+        if (className.equals(v.getClass().getName())) return v;
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View res = findViewByClassName(vg.getChildAt(i), className);
+                if (res != null) return res;
+            }
+        }
+        return null;
+    }
+
+    private static Field findField(Class<?> cls, String name) {
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f;
+            } catch (NoSuchFieldException ignored) {}
+        }
+        return null;
+    }
+
+    private static Object getField(Object target, String name) {
+        if (target == null) return null;
+        try {
+            Field f = findField(target.getClass(), name);
+            return f != null ? f.get(target) : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void setField(Object target, String name, Object value) {
+        if (target == null) return;
+        try {
+            Field f = findField(target.getClass(), name);
+            if (f != null) f.set(target, value);
+        } catch (Throwable ignored) {}
+    }
+
+    private static Method findMethod(Class<?> cls, String name) {
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                Method m = c.getDeclaredMethod(name);
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException ignored) {}
+        }
+        return null;
+    }
+
+    private static void invokeNoArg(Object target, String name) {
+        if (target == null) return;
+        try {
+            Method m = findMethod(target.getClass(), name);
+            if (m != null) m.invoke(target);
+        } catch (Throwable ignored) {}
+    }
+}

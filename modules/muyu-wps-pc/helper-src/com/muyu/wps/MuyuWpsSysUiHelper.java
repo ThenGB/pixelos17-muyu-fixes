@@ -2,6 +2,10 @@ package com.muyu.wps;
 
 import android.app.ActivityManager;
 import android.app.Application;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.ComponentName;
 import android.graphics.Rect;
 import android.graphics.Region;
@@ -12,6 +16,8 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import android.os.Handler;
+import android.os.SystemClock;
+import android.view.Choreographer;
 import android.os.Looper;
 import android.util.Log;
 import android.util.SparseArray;
@@ -103,7 +109,8 @@ public final class MuyuWpsSysUiHelper {
                 }
                 Object decorVm = findDecorViewModel(app);
                 if (decorVm != null && installDecorInterceptor(decorVm)) {
-                    sHooked.set(true);
+                    registerTaskbarActionReceiver(decorVm);
+        sHooked.set(true);
                     Log.i(TAG, "Attached WPS single-header policy to DesktopModeWindowDecorViewModel");
                     return;
                 }
@@ -1653,6 +1660,159 @@ public final class MuyuWpsSysUiHelper {
         } catch (Throwable ignored) {}
     }
 
+    private static volatile Method sCachedTxSetScale;
+    private static volatile Method sCachedTxSetCornerRadius;
+    private static final java.util.concurrent.ConcurrentHashMap<Integer, long[]> sBoundsAnimGen =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static void applySurfaceTransform(Object leash, float x, float y,
+                                              float sx, float sy, int cropW, int cropH, float cornerRadius) {
+        if (!isSurfaceValid(leash) || cropW <= 0 || cropH <= 0) return;
+        try {
+            Object tx = sCachedTxCtor.newInstance();
+            Class<?> scCls = Class.forName("android.view.SurfaceControl");
+            sCachedTxSetPosition.invoke(tx, leash, x, y);
+            Method scaleMid = sCachedTxSetScale;
+            if (scaleMid == null) {
+                scaleMid = tx.getClass().getMethod("setScale", scCls, float.class, float.class);
+                scaleMid.setAccessible(true);
+                sCachedTxSetScale = scaleMid;
+            }
+            scaleMid.invoke(tx, leash, sx, sy);
+            Method cropMid = sCachedTxSetWindowCrop;
+            if (cropMid == null) {
+                cropMid = tx.getClass().getMethod("setWindowCrop", scCls, int.class, int.class);
+                cropMid.setAccessible(true);
+                sCachedTxSetWindowCrop = cropMid;
+            }
+            cropMid.invoke(tx, leash, cropW, cropH);
+            if (cornerRadius >= 0f) {
+                try {
+                    Method crMid = sCachedTxSetCornerRadius;
+                    if (crMid == null) {
+                        crMid = tx.getClass().getMethod("setCornerRadius", scCls, float.class);
+                        crMid.setAccessible(true);
+                        sCachedTxSetCornerRadius = crMid;
+                    }
+                    crMid.invoke(tx, leash, cornerRadius);
+                } catch (Throwable ignored) {}
+            }
+            sCachedTxApply.invoke(tx);
+            sCachedTxClose.invoke(tx);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void animateTaskBounds(final Object taskOrganizer, final Handler shellHandler,
+                                          final int taskId, final Object token, final Object leash,
+                                          final Rect start, final Rect target, final Rect maxBounds) {
+        if (token == null || target == null || target.isEmpty()) return;
+        final boolean canAnimate = shellHandler != null
+                && isSurfaceValid(leash)
+                && start != null && !start.isEmpty()
+                && (Math.abs(start.width() - target.width()) > 24
+                    || Math.abs(start.height() - target.height()) > 24
+                    || Math.abs(start.left - target.left) > 24
+                    || Math.abs(start.top - target.top) > 24);
+
+        final long gen = SystemClock.uptimeMillis();
+        sBoundsAnimGen.put(taskId, new long[]{gen});
+
+        if (!canAnimate) {
+            try {
+                if (isSurfaceValid(leash)) {
+                    applySurfaceTransform(leash, target.left, target.top, 1f, 1f,
+                            target.width(), target.height(), -1f);
+                }
+                Object wct = sCachedWctCtor.newInstance();
+                sCachedWctSetBounds.invoke(wct, token, target);
+                sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
+            } catch (Throwable e) {
+                Log.w(TAG, "animateTaskBounds immediate commit failed for task " + taskId + ": " + e);
+            }
+            return;
+        }
+
+        final boolean toMaximized = maxBounds != null
+                && target.width() >= maxBounds.width() - 32
+                && target.height() >= maxBounds.height() - 220;
+        final float startCorner = toMaximized ? 28f : 0f;
+        final float endCorner = toMaximized ? 0f : 28f;
+        final long durationMs = 200L;
+        final long startNs = System.nanoTime();
+        final float sw = (float) start.width();
+        final float sh = (float) start.height();
+
+        final Choreographer choreographer;
+        Choreographer chTmp = null;
+        try {
+            chTmp = Choreographer.getInstance();
+        } catch (Throwable ignored) {}
+        choreographer = chTmp;
+
+        final Runnable finishCommit = new Runnable() {
+            @Override
+            public void run() {
+                long[] cur = sBoundsAnimGen.get(taskId);
+                if (cur == null || cur[0] != gen) return;
+                try {
+                    if (isSurfaceValid(leash)) {
+                        applySurfaceTransform(leash, target.left, target.top, 1f, 1f,
+                                target.width(), target.height(), endCorner);
+                    }
+                    Object wct = sCachedWctCtor.newInstance();
+                    sCachedWctSetBounds.invoke(wct, token, target);
+                    sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
+                    shellHandler.postDelayed(() -> {
+                        long[] c2 = sBoundsAnimGen.get(taskId);
+                        if (c2 != null && c2[0] == gen && isSurfaceValid(leash)) {
+                            applySurfaceTransform(leash, target.left, target.top, 1f, 1f,
+                                    target.width(), target.height(), endCorner);
+                        }
+                    }, 36L);
+                } catch (Throwable e) {
+                    Log.w(TAG, "animateTaskBounds commit failed for task " + taskId + ": " + e);
+                }
+            }
+        };
+
+        final Runnable stepRunner = new Runnable() {
+            @Override
+            public void run() {
+                long[] cur = sBoundsAnimGen.get(taskId);
+                if (cur == null || cur[0] != gen || !isSurfaceValid(leash)) return;
+                float elapsedMs = (System.nanoTime() - startNs) / 1_000_000f;
+                float rawT = Math.min(1f, Math.max(0f, elapsedMs / (float) durationMs));
+                // Material 3 emphasized decelerate curve: fast takeoff, silky landing
+                float inv = 1f - rawT;
+                float p = 1f - inv * inv * inv * (float) Math.sqrt(Math.max(0f, inv));
+                float curL = start.left + (target.left - start.left) * p;
+                float curT = start.top + (target.top - start.top) * p;
+                float curW = sw + (target.width() - sw) * p;
+                float curH = sh + (target.height() - sh) * p;
+                float sx = Math.max(0.1f, curW / sw);
+                float sy = Math.max(0.1f, curH / sh);
+                float cr = startCorner + (endCorner - startCorner) * p;
+                applySurfaceTransform(leash, curL, curT, sx, sy, start.width(), start.height(), cr);
+
+                if (rawT >= 1f) {
+                    finishCommit.run();
+                } else if (choreographer != null) {
+                    choreographer.postFrameCallback(frameTimeNanos -> this.run());
+                } else {
+                    shellHandler.postDelayed(this, 8L);
+                }
+            }
+        };
+
+        if (choreographer != null) {
+            choreographer.postFrameCallback(frameTimeNanos -> stepRunner.run());
+        } else {
+            shellHandler.post(stepRunner);
+        }
+        Log.i(TAG, "Animating WPS task " + taskId + " bounds " + start + " -> " + target
+                + " (" + durationMs + "ms, 120Hz)");
+    }
+
     private static void handleSetBounds(WpsCaptionSparseArray wrapped, Object taskOrganizer,
                                         Handler shellHandler, int taskId, int l, int t, int r, int b) {
         if (r - l < 160 || b - t < 120) return;
@@ -1668,14 +1828,10 @@ public final class MuyuWpsSysUiHelper {
             ensureDragReflectionCached(taskOrganizer);
             final Rect target = new Rect(l, t, r, b);
             final Object leash = getDecorTaskSurface(wrapper, defaultDecor);
-            applySurfaceBounds(leash, target);
-            Object wct = sCachedWctCtor.newInstance();
-            sCachedWctSetBounds.invoke(wct, token, target);
-            sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
-            if (shellHandler != null && leash != null) {
-                shellHandler.postDelayed(() -> applySurfaceBounds(leash, target), 40L);
-            }
-            Log.i(TAG, "Direct SET_BOUNDS WPS freeform task " + taskId + " to " + target);
+            Rect[] bm = getTaskBoundsAndMax(info);
+            Rect start = bm != null ? bm[0] : null;
+            Rect maxBounds = bm != null ? bm[1] : null;
+            animateTaskBounds(taskOrganizer, shellHandler, taskId, token, leash, start, target, maxBounds);
         } catch (Throwable e) {
             Log.w(TAG, "handleSetBounds failed for task " + taskId + ": " + e);
         }
@@ -1922,6 +2078,7 @@ public final class MuyuWpsSysUiHelper {
 
     private static void handleDragStart(WpsCaptionSparseArray wrapped, Object taskOrganizer,
                                         Handler shellHandler, int taskId, int dx, int dy) {
+        sBoundsAnimGen.remove(taskId);
         try {
             Object wrapper = wrapped.getRaw(taskId);
             if (wrapper == null) return;
@@ -2022,6 +2179,113 @@ public final class MuyuWpsSysUiHelper {
             sDragDefaultDecor = null;
             sDragStartBounds = null;
             sDragWorkArea = null;
+        }
+    }
+
+    private static volatile boolean sTaskbarReceiverRegistered = false;
+
+    private static void registerTaskbarActionReceiver(final Object decorVm) {
+        if (sTaskbarReceiverRegistered) return;
+        sTaskbarReceiverRegistered = true;
+        try {
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            Application app = (Application) atCls.getMethod("currentApplication").invoke(null);
+            if (app == null) return;
+            final Handler shellHandler = findShellHandler(decorVm);
+            Field dtcField = findField(decorVm.getClass(), "mDesktopTasksController");
+            final Object dtc = dtcField != null ? dtcField.get(decorVm) : null;
+            Field orgField = findField(decorVm.getClass(), "mTaskOrganizer");
+            final Object taskOrg = orgField != null ? orgField.get(decorVm) : null;
+            IntentFilter filter = new IntentFilter(WpsDocIcons.ACTION_TASKBAR_WINDOW_ACTION);
+            BroadcastReceiver rx = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null) return;
+                    final int taskId = intent.getIntExtra(WpsDocIcons.EXTRA_TASK_ID, -1);
+                    final String action = intent.getStringExtra(WpsDocIcons.EXTRA_ACTION);
+                    if (taskId <= 0 || action == null) return;
+                    Runnable task = new Runnable() {
+                        @Override
+                        public void run() {
+                            handleTaskbarWindowAction(app, decorVm, dtc, taskOrg, shellHandler, taskId, action);
+                        }
+                    };
+                    if (shellHandler != null) shellHandler.post(task);
+                    else task.run();
+                }
+            };
+            try {
+                Method reg3 = Context.class.getMethod("registerReceiver",
+                        BroadcastReceiver.class, IntentFilter.class, int.class);
+                reg3.invoke(app, rx, filter, 2); // Context.RECEIVER_EXPORTED
+            } catch (Throwable ignored) {
+                app.registerReceiver(rx, filter);
+            }
+            Log.i(TAG, "Registered Taskbar window action receiver");
+        } catch (Throwable e) {
+            Log.w(TAG, "Failed to register Taskbar window action receiver: " + e);
+        }
+    }
+
+    private static void handleTaskbarWindowAction(Application app, Object decorVm, Object dtc,
+                                                  Object taskOrg, Handler shellHandler,
+                                                  int taskId, String action) {
+        try {
+            Log.i(TAG, "Taskbar action=" + action + " for WPS task " + taskId);
+            if (dtc != null) {
+                moveTaskToDesktop(dtc, taskId, WPS_WORKSPACE);
+            }
+            if (!"maximize".equals(action) && !"restore".equals(action)) {
+                return;
+            }
+            if (taskOrg == null) return;
+            Method getInfo = findMethod(taskOrg.getClass(), "getRunningTaskInfo", int.class);
+            if (getInfo == null) return;
+            Object info = getInfo.invoke(taskOrg, taskId);
+            if (info == null) return;
+            Field tokField = findField(info.getClass(), "token");
+            Object token = tokField != null ? tokField.get(info) : null;
+            if (token == null) return;
+
+            android.util.DisplayMetrics dm = app.getResources().getDisplayMetrics();
+            int dw = Math.max(dm.widthPixels, dm.heightPixels);
+            int dh = Math.min(dm.widthPixels, dm.heightPixels);
+            Rect target;
+            if ("maximize".equals(action)) {
+                target = new Rect(0, 60, dw, Math.max(dh - 121, dh * 90 / 100));
+            } else {
+                int w = Math.round(dw * 0.72f);
+                int h = Math.round(dh * 0.66f);
+                int left = (dw - w) / 2;
+                int top = Math.max(80, (dh - 121 - h) / 2 + 40);
+                target = new Rect(left, top, left + w, top + h);
+            }
+            ensureDragReflectionCached(taskOrg);
+            Object leash = null;
+            Rect startBounds = null;
+            Rect maxBounds = new Rect(0, 0, dw, dh);
+            try {
+                if (info instanceof ActivityManager.RunningTaskInfo) {
+                    Rect[] bm = getTaskBoundsAndMax((ActivityManager.RunningTaskInfo) info);
+                    if (bm != null) {
+                        startBounds = bm[0];
+                        maxBounds = bm[1];
+                    }
+                }
+                Field mapField = findField(decorVm.getClass(), "mWindowDecorByTaskId");
+                Object mapObj = mapField != null ? mapField.get(decorVm) : null;
+                if (mapObj instanceof WpsCaptionSparseArray) {
+                    Object wrapper = ((WpsCaptionSparseArray) mapObj).getRaw(taskId);
+                    if (wrapper != null) {
+                        Object defaultDecor = unwrapDefaultDecoration(wrapper);
+                        leash = getDecorTaskSurface(wrapper, defaultDecor);
+                    }
+                }
+            } catch (Throwable ignored) {}
+            animateTaskBounds(taskOrg, shellHandler, taskId, token, leash, startBounds, target, maxBounds);
+            Log.i(TAG, "Animated Taskbar " + action + " bounds " + target + " to task " + taskId);
+        } catch (Throwable e) {
+            Log.w(TAG, "handleTaskbarWindowAction failed for task " + taskId + ": " + e);
         }
     }
 }

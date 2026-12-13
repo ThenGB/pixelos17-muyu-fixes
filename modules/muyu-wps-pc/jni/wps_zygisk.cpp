@@ -31,6 +31,7 @@ static bool propctl_rpc(const char *req, char *out_buf, size_t out_sz);
 static bool g_is_wps_launcher = false;
 static bool g_is_mslg_rdp = false;
 static bool g_is_systemui = false;
+static bool g_is_nexus_launcher = false;
 
 static void (*orig_native_set)(JNIEnv *, jclass, jstring, jstring) = nullptr;
 static jstring (*orig_native_get)(JNIEnv *, jclass, jstring, jstring) = nullptr;
@@ -191,6 +192,69 @@ static void try_install_sysui_helper(JNIEnv *env) {
     if (atCls) env->DeleteLocalRef(atCls);
 
     pthread_mutex_unlock(&g_sysui_helper_mtx);
+}
+
+static std::atomic<bool> g_launcher_helper_installed{false};
+static pthread_mutex_t g_launcher_helper_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static void try_install_launcher_helper(JNIEnv *env) {
+    if (!g_is_nexus_launcher || g_launcher_helper_installed.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (env == nullptr || env->ExceptionCheck()) {
+        return;
+    }
+    if (pthread_mutex_trylock(&g_launcher_helper_mtx) != 0) {
+        return;
+    }
+    if (g_launcher_helper_installed.load(std::memory_order_relaxed)) {
+        pthread_mutex_unlock(&g_launcher_helper_mtx);
+        return;
+    }
+    jclass atCls = env->FindClass("android/app/ActivityThread");
+    jmethodID curAppMid = atCls ? env->GetStaticMethodID(atCls, "currentApplication", "()Landroid/app/Application;") : nullptr;
+    jobject app = curAppMid ? env->CallStaticObjectMethod(atCls, curAppMid) : nullptr;
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        app = nullptr;
+    }
+    if (app == nullptr) {
+        if (atCls) env->DeleteLocalRef(atCls);
+        pthread_mutex_unlock(&g_launcher_helper_mtx);
+        return;
+    }
+    jclass objCls = env->GetObjectClass(app);
+    jmethodID getClMid = objCls ? env->GetMethodID(objCls, "getClassLoader", "()Ljava/lang/ClassLoader;") : nullptr;
+    jobject parentCl = getClMid ? env->CallObjectMethod(app, getClMid) : nullptr;
+    jclass dexClCls = env->FindClass("dalvik/system/InMemoryDexClassLoader");
+    jmethodID dexCtor = dexClCls ? env->GetMethodID(dexClCls, "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V") : nullptr;
+    jobject buf = env->NewDirectByteBuffer(const_cast<unsigned char *>(kMwHelperDex), sizeof(kMwHelperDex));
+    jobject dexCl = (dexCtor && buf && parentCl) ? env->NewObject(dexClCls, dexCtor, buf, parentCl) : nullptr;
+    jmethodID loadClassMid = dexClCls ? env->GetMethodID(dexClCls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") : nullptr;
+    jstring clsName = env->NewStringUTF("com.muyu.wps.MuyuWpsLauncherHelper");
+    jclass helperCls = (dexCl && loadClassMid && clsName)
+            ? static_cast<jclass>(env->CallObjectMethod(dexCl, loadClassMid, clsName))
+            : nullptr;
+    jmethodID installMid = helperCls ? env->GetStaticMethodID(helperCls, "install", "()Z") : nullptr;
+    jboolean ok = (helperCls && installMid) ? env->CallStaticBooleanMethod(helperCls, installMid) : JNI_FALSE;
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        ok = JNI_FALSE;
+    }
+    if (ok == JNI_TRUE) {
+        g_launcher_helper_installed.store(true, std::memory_order_release);
+        LOGI("Installed MuyuWpsLauncherHelper into NexusLauncher");
+    }
+    if (helperCls) env->DeleteLocalRef(helperCls);
+    if (clsName) env->DeleteLocalRef(clsName);
+    if (dexCl) env->DeleteLocalRef(dexCl);
+    if (buf) env->DeleteLocalRef(buf);
+    if (dexClCls) env->DeleteLocalRef(dexClCls);
+    if (parentCl) env->DeleteLocalRef(parentCl);
+    if (objCls) env->DeleteLocalRef(objCls);
+    if (app) env->DeleteLocalRef(app);
+    if (atCls) env->DeleteLocalRef(atCls);
+    pthread_mutex_unlock(&g_launcher_helper_mtx);
 }
 
 // ============================================================================
@@ -879,7 +943,7 @@ static void hooked_native_set(JNIEnv *env, jclass clazz, jstring jkey, jstring j
 static jstring hooked_native_get(JNIEnv *env, jclass clazz, jstring jkey, jstring jdef) {
     if (g_is_wps_launcher && !g_mw_helper_installed.load(std::memory_order_acquire)) {
         try_install_mw_helper(env);
-    } else if (g_is_systemui) {
+    } else if (g_is_systemui || g_is_nexus_launcher) {
         if (!g_sysui_helper_installed.load(std::memory_order_acquire)) {
             try_install_sysui_helper(env);
         }
@@ -980,6 +1044,10 @@ public:
                     target = true;
                     g_is_systemui = true;
                     LOGI("Matched SystemUI process for WPS single-header policy");
+                } else if (strcmp(name, "com.google.android.apps.nexuslauncher") == 0) {
+                    target = true;
+                    g_is_nexus_launcher = true;
+                    LOGI("Matched NexusLauncher process for WPS Desktop Taskbar multi-instance");
                 }
                 env_->ReleaseStringUTFChars(args->nice_name, name);
             }

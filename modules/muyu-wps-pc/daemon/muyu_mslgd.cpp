@@ -70,6 +70,7 @@ static DesktopWindowState *find_desktop_window(int task) {
 }
 
 static char g_desktop_state[12] = "unknown";
+static char g_wps_titles[2048] = {0};
 static int64_t g_last_maximize_ms = 0;
 
 static int64_t monotonic_ms() {
@@ -996,7 +997,7 @@ int main(int argc, char **argv) {
             usleep(100000);
             continue;
         }
-        char buf[512];
+        char buf[2100];
         ssize_t n = read(cli, buf, sizeof(buf) - 1);
         bool keep_open = false;
         if (n > 0) {
@@ -1076,6 +1077,10 @@ int main(int argc, char **argv) {
                     add_mw_subscriber(cli, pid);
                     keep_open = true;
                 }
+            } else if (strcmp(buf, "GET_WPS_TITLES") == 0) {
+                char reply[sizeof(g_wps_titles) + 16];
+                int rlen = snprintf(reply, sizeof(reply), "TITLES=%s\n", g_wps_titles);
+                if (rlen > 0) (void)write(cli, reply, static_cast<size_t>(rlen));
             } else if (strncmp(buf, "GET ", 4) == 0) {
                 char val[PROP_VALUE_MAX] = {0};
                 if (strcmp(buf + 4, "sys.mslg.mw_size") == 0) {
@@ -1121,6 +1126,15 @@ int main(int argc, char **argv) {
                                     strcpy(g_desktop_state, value);
                                 }
                             }
+                        }
+                    } else if (strcmp(payload, "sys.mslg.wps_titles") == 0) {
+                        struct ucred peer = {};
+                        socklen_t len = sizeof(peer);
+                        ok = getsockopt(cli, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0
+                                && (peer.uid == g_app_uid || peer.uid == g_launcher_uid || peer.uid == 0);
+                        if (ok) {
+                            strncpy(g_wps_titles, eq + 1, sizeof(g_wps_titles) - 1);
+                            g_wps_titles[sizeof(g_wps_titles) - 1] = '\0';
                         }
                     } else if (strcmp(payload, "sys.mslg.mw_size") == 0) {
                         ok = store_workarea(eq + 1);

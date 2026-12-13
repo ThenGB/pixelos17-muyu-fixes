@@ -1,6 +1,9 @@
 package com.muyu.wps;
 
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.graphics.Bitmap;
+import java.net.URLDecoder;
 import android.app.Application;
 import android.app.ActivityOptions;
 import android.app.Instrumentation;
@@ -50,6 +53,9 @@ public final class MuyuWpsMwHelper {
     private static final WeakHashMap<Activity, PcFrameDesktopState> sDesktopStates = new WeakHashMap<>();
     private static final WeakHashMap<Activity, Long> sLastDragMoveMs = new WeakHashMap<>();
     private static final WeakHashMap<Activity, Boolean> sDragCallbacks = new WeakHashMap<>();
+    private static final WeakHashMap<Activity, String> sLastTaskDescKey = new WeakHashMap<>();
+    private static volatile long sLastTearOffMs = 0L;
+    private static volatile Rect sLastTearOffParentBounds = null;
     private static final WeakHashMap<Activity, Runnable> sRevealRunnables = new WeakHashMap<>();
     private static final WeakHashMap<Activity, Rect> sCachedDesktopBounds = new WeakHashMap<>();
     private static volatile WeakReference<Activity> sLastResumedActivity = new WeakReference<>(null);
@@ -157,6 +163,17 @@ public final class MuyuWpsMwHelper {
                             ? desktop.getPopupLaunchBounds(winId, source) : null;
                     boolean forceBounds = popupBounds != null;
                     Rect launchBounds = forceBounds ? popupBounds : bounds;
+                    if (!forceBounds && independent && (SystemClock.uptimeMillis() - sLastTearOffMs) < 3000L
+                            && sLastTearOffParentBounds != null) {
+                        Rect base = new Rect(sLastTearOffParentBounds);
+                        base.offset(96, 72);
+                        Rect full = defaultFreeformBounds(source);
+                        if (base.right > full.right + 120) base.offsetTo(Math.max(48, full.left), base.top);
+                        if (base.bottom > full.bottom + 100) base.offsetTo(base.left, Math.max(80, full.top));
+                        launchBounds = base;
+                        forceBounds = true;
+                        sLastTearOffMs = 0L;
+                    }
                     int origFlags = intent.getFlags();
                     if (WpsDesktopLaunch.prepare(sourceClass, intent, launchBounds, options, independent, forceBounds)) {
                         if (options != null) {
@@ -563,6 +580,7 @@ public final class MuyuWpsMwHelper {
             desktop.start();
         }
         installTitleBarDragProxy(activity);
+        if (isMain) startTaskDescriptionPoller(activity);
         syncFreeformReveal(activity);
 
         if (target.getWidth() >= 320 && target.getHeight() >= 240) {
@@ -593,6 +611,8 @@ public final class MuyuWpsMwHelper {
                 private boolean tracking = false;
                 private boolean dragging = false;
                 private boolean downInTabStrip = false;
+                private boolean tabTearCandidate = false;
+                private boolean tabTearTriggered = false;
                 private float downRawX = 0f;
                 private float downRawY = 0f;
                 private long lastFlushMs = 0L;
@@ -625,6 +645,7 @@ public final class MuyuWpsMwHelper {
                             desktop.ensureWindowActivated(true);
                             desktop.onHostSizeChanged();
                         }
+                        scheduleTaskDescriptionSync(activity);
                         return method.invoke(orig, args);
                     }
                     if ("dispatchTouchEvent".equals(mName)
@@ -653,10 +674,23 @@ public final class MuyuWpsMwHelper {
                                     downRawX = ev.getRawX();
                                     downRawY = ev.getRawY();
                                     lastFlushMs = SystemClock.uptimeMillis();
+                                    tabTearCandidate = downInTabStrip;
+                                    tabTearTriggered = false;
                                 } else {
                                     tracking = false;
                                     dragging = false;
                                     downInTabStrip = false;
+                                    // Track left/center tab strip drags for straight-down tab tear-off.
+                                    float ex = ev.getX();
+                                    float ey = ev.getY();
+                                    tabTearCandidate = !modal
+                                            && ey >= 5f * density && ey <= 46f * density
+                                            && ex >= 56f * density && ex <= vw - 155f * density;
+                                    tabTearTriggered = false;
+                                    if (tabTearCandidate) {
+                                        downRawX = ev.getRawX();
+                                        downRawY = ev.getRawY();
+                                    }
                                 }
                             } else if (tracking && action == MotionEvent.ACTION_MOVE) {
                                 float rx = ev.getRawX();
@@ -692,12 +726,45 @@ public final class MuyuWpsMwHelper {
                                     }
                                     return Boolean.TRUE;
                                 }
+                            } else if (tabTearCandidate && !tracking && !tabTearTriggered
+                                    && (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP)) {
+                                int totalDx = Math.round(ev.getRawX() - downRawX);
+                                int totalDy = Math.round(ev.getRawY() - downRawY);
+                                if (totalDy >= Math.round(92f * density)
+                                        && totalDy > Math.abs(totalDx) * 1.15f
+                                        && hasActiveTabDragPopup()) {
+                                    tabTearTriggered = true;
+                                    tabTearCandidate = false;
+                                    sLastTearOffMs = SystemClock.uptimeMillis();
+                                    sLastTearOffParentBounds = new Rect(deskBounds);
+                                    Log.i(TAG, "Triggering straight-down WPS tab tear-off (dy=" + totalDy + ")");
+                                    float localY = Math.max(180f, ev.getY());
+                                    MotionEvent m1 = MotionEvent.obtain(ev);
+                                    m1.setAction(MotionEvent.ACTION_MOVE);
+                                    m1.setLocation(-180f, localY);
+                                    MotionEvent m2 = MotionEvent.obtain(ev);
+                                    m2.setAction(MotionEvent.ACTION_MOVE);
+                                    m2.setLocation(-210f, localY + 12f);
+                                    try {
+                                        method.invoke(orig, m1);
+                                        method.invoke(orig, m2);
+                                    } finally {
+                                        m1.recycle();
+                                        m2.recycle();
+                                    }
+                                }
+                                if (action == MotionEvent.ACTION_UP) {
+                                    tabTearCandidate = false;
+                                    tabTearTriggered = false;
+                                }
                             } else if (tracking && (action == MotionEvent.ACTION_UP
                                     || action == MotionEvent.ACTION_CANCEL
                                     || action == MotionEvent.ACTION_POINTER_DOWN)) {
                                 boolean wasDragging = dragging;
                                 tracking = false;
                                 dragging = false;
+                                tabTearCandidate = false;
+                                tabTearTriggered = false;
                                 if (wasDragging) {
                                     int totalDx = Math.round(ev.getRawX() - downRawX);
                                     int totalDy = Math.round(ev.getRawY() - downRawY);
@@ -805,5 +872,111 @@ public final class MuyuWpsMwHelper {
             if (rev != null) sHandler.removeCallbacks(rev);
             if (isLinuxVirtualActivity(activity)) sHandler.removeCallbacks(sFlushRunnable);
         }
+    }
+
+    private static boolean hasActiveTabDragPopup() {
+        try {
+            Class<?> wmgCls = Class.forName("android.view.WindowManagerGlobal");
+            Object wmg = wmgCls.getMethod("getInstance").invoke(null);
+            Field viewsField = wmgCls.getDeclaredField("mViews");
+            viewsField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            java.util.List<View> views = (java.util.List<View>) viewsField.get(wmg);
+            if (views == null) return false;
+            for (int i = 0; i < views.size(); i++) {
+                View v = views.get(i);
+                if (v == null || v.getVisibility() != View.VISIBLE) continue;
+                String clsName = v.getClass().getName();
+                int w = v.getWidth();
+                int h = v.getHeight();
+                if ((clsName.contains("PopupDecorView") || clsName.contains("PopupWindow"))
+                        && w >= 120 && w <= 800 && h >= 30 && h <= 160) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static void startTaskDescriptionPoller(final Activity activity) {
+        final View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+        if (decor == null) return;
+        Runnable r = new Runnable() {
+            @Override
+            public void run() {
+                if (activity.isFinishing() || activity.isDestroyed()) return;
+                scheduleTaskDescriptionSync(activity);
+                decor.postDelayed(this, 1000L);
+            }
+        };
+        decor.postDelayed(r, 600L);
+    }
+
+    private static void scheduleTaskDescriptionSync(final Activity activity) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        if (!isLinuxVirtualActivity(activity)) return;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                syncTaskDescriptionFromTitles(activity);
+            }
+        }, "MuyuWpsTitleSync").start();
+    }
+
+    private static void syncTaskDescriptionFromTitles(final Activity activity) {
+        try {
+            String raw = PcFrameDesktopState.queryWpsTitles();
+            if (raw == null || raw.isEmpty()) return;
+            String[] entries = raw.split("\\|");
+            Rect b = getDesktopBounds(activity);
+            int curW = b != null ? b.width() : 0;
+            int curH = b != null ? b.height() : 0;
+            boolean focused = activity.hasWindowFocus();
+
+            String bestTitle = null;
+            int bestScore = -1;
+            for (String entry : entries) {
+                String[] parts = entry.split(":", 4);
+                if (parts.length < 4) continue;
+                String[] wh = parts[1].split("x");
+                if (wh.length != 2) continue;
+                int w = Integer.parseInt(wh[0]);
+                int h = Integer.parseInt(wh[1]);
+                boolean isActive = "1".equals(parts[2]);
+                String decoded = URLDecoder.decode(parts[3], "UTF-8");
+                if (decoded == null || decoded.isEmpty()) continue;
+
+                int score = 0;
+                if (focused && isActive) score += 100;
+                if (!focused && !isActive) score += 20;
+                if (curW > 0 && curH > 0 && Math.abs(w - curW) <= 16 && Math.abs(h - curH) <= 16) {
+                    score += 50;
+                }
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestTitle = decoded;
+                }
+            }
+            if (bestTitle == null) return;
+            final String clean = WpsDocIcons.cleanTitle(bestTitle);
+            final String docType = WpsDocIcons.classifyDocType(clean);
+            final String key = docType + "|" + clean;
+            synchronized (sLastTaskDescKey) {
+                if (key.equals(sLastTaskDescKey.get(activity))) return;
+                sLastTaskDescKey.put(activity, key);
+            }
+            final Bitmap icon = WpsDocIcons.createIconBitmap(docType, 128, 1);
+            activity.runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    if (activity.isFinishing() || activity.isDestroyed()) return;
+                    try {
+                        activity.setTaskDescription(new ActivityManager.TaskDescription(clean, icon));
+                        Log.i(TAG, "Updated TaskDescription for task " + activity.getTaskId()
+                                + ": [" + docType + "] " + clean);
+                    } catch (Throwable ignored) {}
+                }
+            });
+        } catch (Throwable ignored) {}
     }
 }

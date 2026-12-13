@@ -1051,6 +1051,49 @@ int main(int argc, char **argv) {
                 } else {
                     (void)write(cli, "ERR\n", 4);
                 }
+            } else if (strncmp(buf, "SET_BOUNDS ", 11) == 0) {
+                pid_t launcher;
+                if (!peer_with_uid(cli, g_launcher_uid, &launcher)) {
+                    (void)write(cli, "ERR\n", 4);
+                } else {
+                    int task = 0, l = 0, t = 0, r = 0, b = 0;
+                    char extra;
+                    if (sscanf(buf + 11, "%9d %5d %5d %5d %5d %c", &task, &l, &t, &r, &b, &extra) == 5
+                            && task > 0 && r - l >= 160 && b - t >= 120) {
+                        bool sent = false;
+                        if (g_sysui_fd >= 0) {
+                            char msg[96];
+                            int n = snprintf(msg, sizeof(msg), "SET_BOUNDS %d %d %d %d %d\n", task, l, t, r, b);
+                            if (n > 0 && send(g_sysui_fd, msg, static_cast<size_t>(n), MSG_NOSIGNAL) == n) {
+                                sent = true;
+                            }
+                        }
+                        if (!sent) {
+                            pid_t worker = fork();
+                            if (worker == 0) {
+                                char a0[16], a1[16], a2[16], a3[16], a4[16];
+                                snprintf(a0, sizeof(a0), "%d", task);
+                                snprintf(a1, sizeof(a1), "%d", l);
+                                snprintf(a2, sizeof(a2), "%d", t);
+                                snprintf(a3, sizeof(a3), "%d", r);
+                                snprintf(a4, sizeof(a4), "%d", b);
+                                int nullfd = open("/dev/null", O_RDWR | O_CLOEXEC);
+                                if (nullfd >= 0) {
+                                    dup2(nullfd, STDOUT_FILENO);
+                                    dup2(nullfd, STDERR_FILENO);
+                                    close(nullfd);
+                                }
+                                execl("/system/bin/cmd", "cmd", "activity", "task", "resize", a0, a1, a2, a3, a4, nullptr);
+                                _exit(127);
+                            }
+                            sent = (worker > 0);
+                        }
+                        LOGI("SET_BOUNDS task=%d -> %d,%d-%d,%d ok=%d", task, l, t, r, b, sent);
+                        (void)write(cli, sent ? "OK\n" : "ERR\n", sent ? 3 : 4);
+                    } else {
+                        (void)write(cli, "ERR\n", 4);
+                    }
+                }
             } else if (strncmp(buf, "RESIZE_TASK ", 12) == 0) {
                 pid_t launcher;
                 if (!peer_with_uid(cli, g_launcher_uid, &launcher)) {

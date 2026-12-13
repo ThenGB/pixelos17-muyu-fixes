@@ -778,13 +778,13 @@ public final class MuyuWpsMwHelper {
                                 if (isInDragZone(ev, vw, modal)) {
                                     tracking = true;
                                     dragging = false;
-                                    downInTabStrip = !modal && ev.getY() > 8f * density;
+                                    downInTabStrip = false;
                                     downRawX = ev.getRawX();
                                     downRawY = ev.getRawY();
                                     downLocalX = ev.getX();
                                     downLocalY = ev.getY();
                                     lastFlushMs = SystemClock.uptimeMillis();
-                                    tabTearCandidate = downInTabStrip;
+                                    tabTearCandidate = false;
                                     tabTearTriggered = false;
                                 } else {
                                     tracking = false;
@@ -898,9 +898,28 @@ public final class MuyuWpsMwHelper {
                                                         targetDesk.getActiveWindow(), dstX, dstY);
                                                 final Activity tgtRef = targetAct;
                                                 final Activity srcRef = activity;
+                                                final PcFrameDesktopState srcDeskRef = desktop;
+                                                final Rect savedTargetRect = new Rect(targetRect);
+                                                final boolean[] boundsApplied = new boolean[1];
+                                                Runnable preserveTargetBounds = new Runnable() {
+                                                    @Override
+                                                    public void run() {
+                                                        if (boundsApplied[0]) return;
+                                                        boolean tgtGone = tgtRef.isFinishing() || tgtRef.isDestroyed()
+                                                                || !sDesktopStates.containsKey(tgtRef);
+                                                        boolean srcAlive = !srcRef.isFinishing() && !srcRef.isDestroyed();
+                                                        if (tgtGone && srcAlive) {
+                                                            boundsApplied[0] = true;
+                                                            srcDeskRef.setTaskBounds(savedTargetRect);
+                                                        }
+                                                    }
+                                                };
+                                                sHandler.postDelayed(preserveTargetBounds, 260L);
+                                                sHandler.postDelayed(preserveTargetBounds, 550L);
                                                 sHandler.postDelayed(new Runnable() {
                                                     @Override
                                                     public void run() {
+                                                        preserveTargetBounds.run();
                                                         scheduleTaskDescriptionSync(tgtRef, true);
                                                         scheduleTaskDescriptionSync(srcRef, true);
                                                     }
@@ -922,34 +941,6 @@ public final class MuyuWpsMwHelper {
                                     int totalDx = Math.round(ev.getRawX() - downRawX);
                                     int totalDy = Math.round(ev.getRawY() - downRawY);
                                     desktop.sendDragEnd(totalDx, totalDy);
-                                    if (action == MotionEvent.ACTION_UP
-                                            && totalDx * totalDx + totalDy * totalDy >= Math.round(44f * density) * Math.round(44f * density)) {
-                                        Activity targetAct = findOtherWpsTabBarTarget(activity, ev.getRawX(), ev.getRawY(), density);
-                                        if (targetAct != null) {
-                                            PcFrameDesktopState targetDesk = sDesktopStates.get(targetAct);
-                                            Rect targetRect = getDesktopBounds(targetAct);
-                                            if (targetDesk != null && targetRect != null && targetDesk.getActiveWindow() > 0) {
-                                                int srcX = Math.max(90, Math.round(downLocalX));
-                                                int srcY = Math.max(36, Math.min(58, Math.round(downLocalY)));
-                                                int dstX = Math.max(140, Math.min(Math.max(200, targetRect.width() - 180),
-                                                        Math.round(ev.getRawX() - targetRect.left)));
-                                                int dstY = 46;
-                                                desktop.suppressSnap(1600L);
-                                                targetDesk.suppressSnap(1600L);
-                                                desktop.sendMergeTab(srcX, srcY, targetAct.getTaskId(),
-                                                        targetDesk.getActiveWindow(), dstX, dstY);
-                                                final Activity tgtRef = targetAct;
-                                                final Activity srcRef = activity;
-                                                sHandler.postDelayed(new Runnable() {
-                                                    @Override
-                                                    public void run() {
-                                                        scheduleTaskDescriptionSync(tgtRef, true);
-                                                        scheduleTaskDescriptionSync(srcRef, true);
-                                                    }
-                                                }, 950L);
-                                            }
-                                        }
-                                    }
                                     return Boolean.TRUE;
                                 }
                             }

@@ -313,6 +313,14 @@ final class PcFrameDesktopState implements Runnable {
         return 0;
     }
 
+    void setTaskBounds(android.graphics.Rect bounds) {
+        if (bounds == null || taskId <= 0 || bounds.width() < 160 || bounds.height() < 120) return;
+        final String cmd = "SET_BOUNDS " + taskId + " " + bounds.left + " " + bounds.top
+                + " " + bounds.right + " " + bounds.bottom + "\n";
+        Log.i(TAG, "Preserving merge target bounds: " + cmd.trim());
+        IO.execute(() -> exchange(cmd));
+    }
+
     void suppressSnap(long durationMs) {
         suppressSnapUntilMs = Math.max(suppressSnapUntilMs, SystemClock.uptimeMillis() + durationMs);
         acknowledged = null;

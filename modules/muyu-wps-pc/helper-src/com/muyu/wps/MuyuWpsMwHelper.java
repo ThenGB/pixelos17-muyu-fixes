@@ -1207,25 +1207,30 @@ public final class MuyuWpsMwHelper {
         }
         final int capW = Math.min(sw, 640);
         final int capH = Math.min(sh, 130);
+        Bitmap bmp = null;
         try {
-            final Bitmap bmp = Bitmap.createBitmap(capW, capH, Bitmap.Config.ARGB_8888);
+            bmp = Bitmap.createBitmap(capW, capH, Bitmap.Config.ARGB_8888);
+            final Bitmap capBmp = bmp;
             final Rect srcRect = new Rect(0, 0, capW, capH);
-            PixelCopy.request(sv, srcRect, bmp, new PixelCopy.OnPixelCopyFinishedListener() {
+            PixelCopy.request(sv, srcRect, capBmp, new PixelCopy.OnPixelCopyFinishedListener() {
                 @Override
                 public void onPixelCopyFinished(int copyResult) {
                     try {
                         if (copyResult == PixelCopy.SUCCESS) {
-                            String docType = classifyWpsHeaderBitmap(bmp);
+                            String docType = classifyWpsHeaderBitmap(capBmp);
                             applyDetectedDocType(activity, docType, WpsDocIcons.displayGroupName(docType));
                         } else {
                             fallbackTitleSync(activity);
                         }
                     } finally {
-                        bmp.recycle();
+                        capBmp.recycle();
                     }
                 }
             }, sHandler);
         } catch (Throwable e) {
+            if (bmp != null && !bmp.isRecycled()) {
+                bmp.recycle();
+            }
             fallbackTitleSync(activity);
         }
     }
@@ -1316,7 +1321,12 @@ public final class MuyuWpsMwHelper {
                 int w = Integer.parseInt(wh[0]);
                 int h = Integer.parseInt(wh[1]);
                 boolean isActive = "1".equals(parts[2]);
-                String decoded = URLDecoder.decode(parts[3], "UTF-8");
+                String decoded;
+                try {
+                    decoded = URLDecoder.decode(parts[3], "UTF-8");
+                } catch (IllegalArgumentException badPct) {
+                    decoded = parts[3];
+                }
                 if (decoded == null || decoded.isEmpty()) continue;
 
                 int score = 0;

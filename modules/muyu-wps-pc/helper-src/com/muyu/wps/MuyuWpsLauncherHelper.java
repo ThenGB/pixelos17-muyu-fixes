@@ -625,6 +625,14 @@ public final class MuyuWpsLauncherHelper {
             int maxX = Math.max(Math.round(16 * dp), screenW - popW - Math.round(16 * dp));
             int x = Math.max(Math.round(16 * dp), Math.min(maxX, loc[0] + (anchor.getWidth() - popW) / 2));
             int y = Math.max(Math.round(80 * dp), loc[1] - popH - Math.round(12 * dp));
+            popup.setOnDismissListener(new PopupWindow.OnDismissListener() {
+                @Override
+                public void onDismiss() {
+                    if (sActivePicker == popup) {
+                        sActivePicker = null;
+                    }
+                }
+            });
             sActivePicker = popup;
             popup.showAtLocation(anchor, Gravity.TOP | Gravity.START, x, y);
         } catch (Throwable e) {
@@ -712,7 +720,8 @@ public final class MuyuWpsLauncherHelper {
         try {
             Set<Integer> runningIds = new HashSet<>();
             Object rIdsObj = invokeNoArgRet(recentCtrl, "getRunningTaskIds");
-            if (rIdsObj instanceof Iterable) {
+            boolean hasRunningIds = (rIdsObj instanceof Iterable);
+            if (hasRunningIds) {
                 for (Object idObj : (Iterable<?>) rIdsObj) {
                     if (idObj instanceof Number) runningIds.add(((Number) idObj).intValue());
                 }
@@ -733,7 +742,7 @@ public final class MuyuWpsLauncherHelper {
                             Object t = inner.get(j);
                             WpsTaskEntry probe = extractWpsEntry(t);
                             if (probe == null || seenIds.contains(probe.taskId)) continue;
-                            if (!runningIds.isEmpty() && !runningIds.contains(probe.taskId)) continue;
+                            if (hasRunningIds && !runningIds.contains(probe.taskId)) continue;
                             Object wrapped = wrapAsSingleTask(t, singleTaskCls);
                             if (wrapped != null) {
                                 WpsTaskEntry e = new WpsTaskEntry(probe.taskId, probe.docType, probe.title, wrapped);
@@ -746,6 +755,11 @@ public final class MuyuWpsLauncherHelper {
             }
         } catch (Throwable ignored) {}
 
+        if (result.isEmpty()) {
+            sLiveTaskMeta.clear();
+        } else if (sLiveTaskMeta.size() > result.size()) {
+            sLiveTaskMeta.keySet().retainAll(seenIds);
+        }
         return result;
     }
 
@@ -834,10 +848,28 @@ public final class MuyuWpsLauncherHelper {
         }
     }
 
+    private static int extractTaskId(Object groupTask) {
+        if (groupTask == null) return -1;
+        try {
+            Object task = unwrapTaskObject(groupTask);
+            if (task == null) return -1;
+            Object key = getField(task, "key");
+            if (key == null) return -1;
+            Object idObj = getField(key, "id");
+            if (idObj instanceof Number) return ((Number) idObj).intValue();
+        } catch (Throwable ignored) {}
+        return -1;
+    }
+
     private static boolean sameTaskIdList(List<Object> a, List<Object> b) {
         if (a == null || b == null || a.size() != b.size()) return false;
         for (int i = 0; i < a.size(); i++) {
-            if (a.get(i) != b.get(i)) return false;
+            Object oa = a.get(i);
+            Object ob = b.get(i);
+            if (oa == ob) continue;
+            int idA = extractTaskId(oa);
+            int idB = extractTaskId(ob);
+            if (idA <= 0 || idA != idB) return false;
         }
         return true;
     }

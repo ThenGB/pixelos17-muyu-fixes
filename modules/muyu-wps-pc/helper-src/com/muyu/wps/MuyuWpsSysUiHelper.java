@@ -487,10 +487,14 @@ public final class MuyuWpsSysUiHelper {
         }
 
         @Override
-        public void remove(int key) {
-            super.remove(key);
-            onTaskRemoved(key);
+        public void removeAt(int index) {
+            int key = (index >= 0 && index < size()) ? keyAt(index) : -1;
+            super.removeAt(index);
+            if (key >= 0) {
+                onTaskRemoved(key);
+            }
         }
+
 
         @Override
         public void put(int key, Object value) {
@@ -1225,7 +1229,7 @@ public final class MuyuWpsSysUiHelper {
                                                     final Handler handler, final long delayMs) {
         final Object savedWct = sLastRemoveInsetsWct.get(taskId);
         if (savedWct == null || handler == null) return;
-        long now = System.currentTimeMillis();
+        long now = SystemClock.uptimeMillis();
         Long prev = sLastReapplyMs.get(taskId);
         if (prev != null && now - prev < 100L) return;
         sLastReapplyMs.put(taskId, now);
@@ -1484,9 +1488,12 @@ public final class MuyuWpsSysUiHelper {
                             Object sc = getSc.invoke(vh);
                             if (isSurfaceValid(sc)) {
                                 Object tx = sCachedTxCtor.newInstance();
-                                hideSurfaceOnTx(tx, sc);
-                                sCachedTxApply.invoke(tx);
-                                sCachedTxClose.invoke(tx);
+                                try {
+                                    hideSurfaceOnTx(tx, sc);
+                                    sCachedTxApply.invoke(tx);
+                                } finally {
+                                    try { sCachedTxClose.invoke(tx); } catch (Throwable ignored2) {}
+                                }
                             }
                         }
                     }
@@ -1557,7 +1564,7 @@ public final class MuyuWpsSysUiHelper {
     private static volatile Method sCachedGetTaskSurfaceMethod;
     private static volatile Field sCachedTokenField;
 
-    private static int sDragTaskId = -1;
+    private static volatile int sDragTaskId = -1;
     private static Object sDragLeash = null;
     private static Object sDragToken = null;
     private static Object sDragDefaultDecor = null;

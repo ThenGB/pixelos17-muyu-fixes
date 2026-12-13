@@ -362,15 +362,15 @@ static uint32_t hooked_rail_handshake_common(void *rail, void *order,
     }
     uint32_t rc = orig_fn ? orig_fn(rail, order) : 0;
     if (rc == 0) {
+        int w = g_default_w;
+        int h = g_default_h;
+        read_mw_size_from_daemon(&w, &h);
         int64_t session = 0;
         pthread_mutex_lock(&g_rail_mtx);
         if (g_active_rail == rail) {
             g_snap_supported |= (flags & 0x04u) != 0;
             g_rail_ready = true;
             session = supported_snap_session_locked();
-            int w = g_default_w;
-            int h = g_default_h;
-            read_mw_size_from_daemon(&w, &h);
             send_workarea_locked(rail, w, h, true);
         }
         pthread_mutex_unlock(&g_rail_mtx);
@@ -821,6 +821,7 @@ static jobjectArray hooked_unix_list0(JNIEnv *env, jobject thiz, jobject jfile) 
     if (!fileCls) return nullptr;
     jmethodID getPathMid = env->GetMethodID(fileCls, "getPath", "()Ljava/lang/String;");
     jmethodID isDirMid = env->GetMethodID(fileCls, "isDirectory", "()Z");
+    env->DeleteLocalRef(fileCls);
     if (!getPathMid || !isDirMid) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         return nullptr;
@@ -830,7 +831,11 @@ static jobjectArray hooked_unix_list0(JNIEnv *env, jobject thiz, jobject jfile) 
     if (!isDir) return nullptr;
 
     jstring jpath = (jstring)env->CallObjectMethod(jfile, getPathMid);
-    if (env->ExceptionCheck() || !jpath) { if (env->ExceptionCheck()) env->ExceptionClear(); return nullptr; }
+    if (env->ExceptionCheck() || !jpath) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (jpath) env->DeleteLocalRef(jpath);
+        return nullptr;
+    }
     const char *path = env->GetStringUTFChars(jpath, nullptr);
     bool isExtStorage = false;
     if (path != nullptr) {
@@ -839,11 +844,14 @@ static jobjectArray hooked_unix_list0(JNIEnv *env, jobject thiz, jobject jfile) 
                         strncmp(path, "/mnt/", 5) == 0);
         env->ReleaseStringUTFChars(jpath, path);
     }
+    env->DeleteLocalRef(jpath);
     if (!isExtStorage) return nullptr;
 
     jclass strCls = env->FindClass("java/lang/String");
     if (!strCls) return nullptr;
-    return env->NewObjectArray(0, strCls, nullptr);
+    jobjectArray empty = env->NewObjectArray(0, strCls, nullptr);
+    env->DeleteLocalRef(strCls);
+    return empty;
 }
 
 static bool is_mslg_prop(const char *key) {
@@ -885,11 +893,18 @@ static bool propctl_rpc(const char *req, char *out_buf, size_t out_sz) {
     size_t sent = 0;
     while (sent < len) {
         ssize_t w = write(fd, req + sent, len - sent);
-        if (w <= 0) break;
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (w == 0) break;
         sent += static_cast<size_t>(w);
     }
 
-    ssize_t r = read(fd, out_buf, out_sz - 1);
+    ssize_t r = -1;
+    do {
+        r = read(fd, out_buf, out_sz - 1);
+    } while (r < 0 && errno == EINTR);
     close(fd);
     if (r > 0) {
         out_buf[r] = '\0';
@@ -1073,7 +1088,7 @@ public:
     void postAppSpecialize(const zygisk::AppSpecializeArgs * /*args*/) override {
         if (!is_target_) return;
 
-        if (g_is_systemui) {
+        if (g_is_systemui || g_is_nexus_launcher) {
             JNINativeMethod sysuiMethods[] = {
                 {"native_get", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
                  reinterpret_cast<void *>(hooked_native_get)},

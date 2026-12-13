@@ -51,8 +51,14 @@ public final class MuyuWpsMwHelper {
     private static final WeakHashMap<Activity, Long> sLastDragMoveMs = new WeakHashMap<>();
     private static final WeakHashMap<Activity, Boolean> sDragCallbacks = new WeakHashMap<>();
     private static final WeakHashMap<Activity, Runnable> sRevealRunnables = new WeakHashMap<>();
+    private static final WeakHashMap<Activity, Rect> sCachedDesktopBounds = new WeakHashMap<>();
     private static volatile WeakReference<Activity> sLastResumedActivity = new WeakReference<>(null);
     private static Method sSysPropSet;
+    private static volatile Method sGetCurWinMetrics;
+    private static volatile Method sGetMaxWinMetrics;
+    private static volatile Method sWinMetricsGetBounds;
+    private static volatile Field sWinConfigField;
+    private static volatile Method sGetWindowingMode;
 
     private static int sLastSentW = 0;
     private static int sLastSentH = 0;
@@ -191,16 +197,40 @@ public final class MuyuWpsMwHelper {
     }
 
     static Rect getDesktopBounds(Activity activity) {
-        if (!activity.isInMultiWindowMode()) return null;
+        if (!activity.isInMultiWindowMode()) {
+            sCachedDesktopBounds.remove(activity);
+            return null;
+        }
         try {
-            Object metrics = WindowManager.class.getMethod("getCurrentWindowMetrics")
-                    .invoke(activity.getWindowManager());
-            Rect bounds = (Rect) metrics.getClass().getMethod("getBounds").invoke(metrics);
+            Method curMetrics = sGetCurWinMetrics;
+            if (curMetrics == null) {
+                curMetrics = WindowManager.class.getMethod("getCurrentWindowMetrics");
+                sGetCurWinMetrics = curMetrics;
+            }
+            Object metrics = curMetrics.invoke(activity.getWindowManager());
+            Method getBounds = sWinMetricsGetBounds;
+            if (getBounds == null) {
+                getBounds = metrics.getClass().getMethod("getBounds");
+                sWinMetricsGetBounds = getBounds;
+            }
+            Rect bounds = (Rect) getBounds.invoke(metrics);
             try {
-                Object config = Configuration.class.getField("windowConfiguration")
-                        .get(activity.getResources().getConfiguration());
-                int mode = (int) config.getClass().getMethod("getWindowingMode").invoke(config);
-                return mode == WINDOWING_MODE_FREEFORM ? bounds : null;
+                Field wcField = sWinConfigField;
+                if (wcField == null) {
+                    wcField = Configuration.class.getField("windowConfiguration");
+                    sWinConfigField = wcField;
+                }
+                Object config = wcField.get(activity.getResources().getConfiguration());
+                Method getMode = sGetWindowingMode;
+                if (getMode == null) {
+                    getMode = config.getClass().getMethod("getWindowingMode");
+                    sGetWindowingMode = getMode;
+                }
+                int mode = (int) getMode.invoke(config);
+                Rect res = mode == WINDOWING_MODE_FREEFORM ? bounds : null;
+                if (res != null) sCachedDesktopBounds.put(activity, res);
+                else sCachedDesktopBounds.remove(activity);
+                return res;
             } catch (ReflectiveOperationException ignored) {
                 // The caption is a fallback on ROMs that hide WindowConfiguration.
             }
@@ -209,11 +239,39 @@ public final class MuyuWpsMwHelper {
             int caption = (int) types.getMethod("captionBar").invoke(null);
             Object inset = WindowInsets.class.getMethod("getInsetsIgnoringVisibility", int.class)
                     .invoke(insets, caption);
-            if (inset.getClass().getField("top").getInt(inset) == 0) return null;
-
+            if (inset.getClass().getField("top").getInt(inset) == 0) {
+                sCachedDesktopBounds.remove(activity);
+                return null;
+            }
+            sCachedDesktopBounds.put(activity, bounds);
             return bounds;
         } catch (ReflectiveOperationException | RuntimeException e) {
             Log.w(TAG, "Cannot read the desktop bounds", e);
+            return null;
+        }
+    }
+
+    private static Rect getCachedDesktopBounds(Activity activity) {
+        Rect cached = sCachedDesktopBounds.get(activity);
+        if (cached != null) return cached;
+        return getDesktopBounds(activity);
+    }
+
+    private static Rect getMaxDisplayBounds(Activity activity) {
+        try {
+            Method maxMetrics = sGetMaxWinMetrics;
+            if (maxMetrics == null) {
+                maxMetrics = WindowManager.class.getMethod("getMaximumWindowMetrics");
+                sGetMaxWinMetrics = maxMetrics;
+            }
+            Object metrics = maxMetrics.invoke(activity.getWindowManager());
+            Method getBounds = sWinMetricsGetBounds;
+            if (getBounds == null) {
+                getBounds = metrics.getClass().getMethod("getBounds");
+                sWinMetricsGetBounds = getBounds;
+            }
+            return (Rect) getBounds.invoke(metrics);
+        } catch (Throwable ignored) {
             return null;
         }
     }
@@ -251,7 +309,15 @@ public final class MuyuWpsMwHelper {
             if (w == null) return;
             final View decor = w.getDecorView();
             if (decor == null) return;
-            if (getDesktopBounds(activity) != null) {
+            Rect desk = getDesktopBounds(activity);
+            boolean transientOversized = false;
+            if (desk != null && decor.getAlpha() < 1f) {
+                Rect maxB = getMaxDisplayBounds(activity);
+                if (maxB != null && desk.bottom > maxB.height()) {
+                    transientOversized = true;
+                }
+            }
+            if (desk != null && !transientOversized) {
                 Runnable pending = sRevealRunnables.remove(activity);
                 if (pending != null) sHandler.removeCallbacks(pending);
                 if (decor.getAlpha() < 1f) {
@@ -473,7 +539,12 @@ public final class MuyuWpsMwHelper {
                 adjustChromeForMultiWindow(activity);
                 syncFreeformReveal(activity);
                 PcFrameDesktopState desk = sDesktopStates.get(activity);
-                if (desk != null) desk.start();
+                if (desk != null) {
+                    desk.start();
+                    if ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop)) {
+                        desk.onHostSizeChanged();
+                    }
+                }
                 forwardTitleDragToTask(activity, v);
                 scheduleWorkspaceResize(activity, v);
                 if (isDlg && getDesktopBounds(activity) == null) {
@@ -518,6 +589,7 @@ public final class MuyuWpsMwHelper {
             InvocationHandler handler = new InvocationHandler() {
                 private boolean tracking = false;
                 private boolean dragging = false;
+                private boolean downInTabStrip = false;
                 private float downRawX = 0f;
                 private float downRawY = 0f;
                 private long lastFlushMs = 0L;
@@ -525,8 +597,8 @@ public final class MuyuWpsMwHelper {
                 private boolean isInDragZone(MotionEvent ev, int viewW, boolean modal) {
                     float x = ev.getX();
                     float y = ev.getY();
-                    float topStrip = 22f * density;
-                    float barHeight = 46f * density;
+                    float topRim = 5f * density;
+                    float barHeight = modal ? 46f * density : 34f * density;
                     if (y < 0f || y > barHeight) return false;
                     if (modal) {
                         return x >= 16f * density && x <= viewW - 72f * density;
@@ -534,8 +606,10 @@ public final class MuyuWpsMwHelper {
                     float leftKeep = 60f * density;
                     float rightKeep = 155f * density;
                     if (x < leftKeep || x > viewW - rightKeep) return false;
-                    if (y <= topStrip) return true;
-                    return x >= viewW * 0.42f;
+                    // Only intercept the thin 5dp rim above the tab strip or the empty right half
+                    // of the title bar so WPS tabs remain draggable for tab reorder & tear-off.
+                    if (y <= topRim) return true;
+                    return x >= viewW * 0.50f;
                 }
 
                 @Override
@@ -546,16 +620,20 @@ public final class MuyuWpsMwHelper {
                         PcFrameDesktopState desktop = sDesktopStates.get(activity);
                         if (desktop != null && getDesktopBounds(activity) != null) {
                             desktop.ensureWindowActivated(true);
+                            desktop.onHostSizeChanged();
                         }
                         return method.invoke(orig, args);
                     }
                     if ("dispatchTouchEvent".equals(mName)
                             && args != null && args.length == 1 && args[0] instanceof MotionEvent) {
                         MotionEvent ev = (MotionEvent) args[0];
-                        Rect deskBounds = getDesktopBounds(activity);
+                        int action = ev.getActionMasked();
+                        // Avoid per-frame reflection/IPC on ACTION_MOVE for smooth 120Hz drag-and-drop.
+                        Rect deskBounds = (action == MotionEvent.ACTION_DOWN)
+                                ? getDesktopBounds(activity)
+                                : getCachedDesktopBounds(activity);
                         PcFrameDesktopState desktop = sDesktopStates.get(activity);
                         if (deskBounds != null && desktop != null) {
-                            int action = ev.getActionMasked();
                             if (action == MotionEvent.ACTION_DOWN) {
                                 // Always send RAIL ACTIVATE before SessionView dispatches pointer events
                                 // so Weston raises this X11 window even if SC_RESTORE/SNAP lowered it.
@@ -568,12 +646,14 @@ public final class MuyuWpsMwHelper {
                                 if (isInDragZone(ev, vw, modal)) {
                                     tracking = true;
                                     dragging = false;
+                                    downInTabStrip = !modal && ev.getY() > 5f * density;
                                     downRawX = ev.getRawX();
                                     downRawY = ev.getRawY();
                                     lastFlushMs = SystemClock.uptimeMillis();
                                 } else {
                                     tracking = false;
                                     dragging = false;
+                                    downInTabStrip = false;
                                 }
                             } else if (tracking && action == MotionEvent.ACTION_MOVE) {
                                 float rx = ev.getRawX();
@@ -582,6 +662,13 @@ public final class MuyuWpsMwHelper {
                                 int totalDy = Math.round(ry - downRawY);
                                 if (!dragging) {
                                     if (totalDx * totalDx + totalDy * totalDy >= touchSlop * touchSlop) {
+                                        // If the user drags a tab steeply downward out of the tab strip,
+                                        // yield to WPS so tab tear-off creates a new independent window.
+                                        if (downInTabStrip && totalDy > 0 && totalDy > Math.abs(totalDx) * 1.35f) {
+                                            tracking = false;
+                                            downInTabStrip = false;
+                                            return method.invoke(orig, args);
+                                        }
                                         dragging = true;
                                         MotionEvent cancel = MotionEvent.obtain(ev);
                                         cancel.setAction(MotionEvent.ACTION_CANCEL);
@@ -707,6 +794,7 @@ public final class MuyuWpsMwHelper {
             if (desktop != null) desktop.stop();
             sLastDragMoveMs.remove(activity);
             sDragCallbacks.remove(activity);
+            sCachedDesktopBounds.remove(activity);
             Runnable rev = sRevealRunnables.remove(activity);
             if (rev != null) sHandler.removeCallbacks(rev);
             if (isLinuxVirtualActivity(activity)) sHandler.removeCallbacks(sFlushRunnable);

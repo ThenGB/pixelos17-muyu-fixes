@@ -22,7 +22,8 @@ import java.util.concurrent.Executors;
 /** Follows PC Frame's window identity and semantic state while an Android workspace is visible. */
 final class PcFrameDesktopState implements Runnable {
     private static final String TAG = "MuyuPcFrameDesktop";
-    private static final long SAMPLE_INTERVAL_MS = 40;
+    private static final long SAMPLE_INTERVAL_MS = 80;
+    private static final long MISMATCH_RETRY_MS = 140;
     private static final long REGISTRATION_REFRESH_MS = 3000;
     private static final int REPLY_TIMEOUT_MS = 500;
     private static final String CONTROL_SOCKET = "/dev/msl/rdp/.propctl";
@@ -112,6 +113,16 @@ final class PcFrameDesktopState implements Runnable {
         if (started) return;
         started = true;
         main.post(this);
+    }
+
+    void onHostSizeChanged() {
+        if (!started) return;
+        pendingSnapW = host.getWidth() & ~1;
+        pendingSnapH = host.getHeight() & ~1;
+        acknowledged = null;
+        nextRefreshAt = 0L;
+        main.removeCallbacks(this);
+        main.postDelayed(this, 35L);
     }
 
     void pause() {
@@ -508,9 +519,15 @@ final class PcFrameDesktopState implements Runnable {
                             boolean previouslyOwned = ownsViewport;
                             ownsViewport = "SNAP".equals(result);
                             acknowledged = command;
-                            nextRefreshAt = SystemClock.uptimeMillis() + REGISTRATION_REFRESH_MS;
-                            if (ownsViewport && !exactFit && activity.hasWindowFocus()) {
-                                // SC_RESTORE/SNAP_ARRANGE can lower the X11 window in Weston; re-activate if focused.
+                            // Retry quickly while X11 rail size still mismatches host size so corner/edge
+                            // resizes settle automatically without requiring an extra tap inside the window.
+                            nextRefreshAt = SystemClock.uptimeMillis()
+                                    + (exactFit ? REGISTRATION_REFRESH_MS : MISMATCH_RETRY_MS);
+                            if (ownsViewport && !exactFit
+                                    && host.getWindowVisibility() == View.VISIBLE
+                                    && !activity.isFinishing()) {
+                                // SystemUI's resize handle holds focus during border/corner resize; always
+                                // re-activate Weston's X11 window so WPS repaints at the new size immediately.
                                 ensureWindowActivated(true);
                             }
                             if (previouslyOwned && !ownsViewport) {

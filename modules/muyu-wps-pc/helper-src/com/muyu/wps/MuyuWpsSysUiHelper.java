@@ -1363,11 +1363,23 @@ public final class MuyuWpsSysUiHelper {
             if (token == null) return;
             ensureDragReflectionCached(taskOrganizer);
 
-            int w = Math.min(bounds.width(), workArea.width()) & ~1;
-            int h = Math.min(bounds.height(), workArea.height()) & ~1;
-            int left = clampInt(bounds.left, workArea.left, Math.max(workArea.left, workArea.right - w));
-            int top = clampInt(bounds.top, workArea.top, Math.max(workArea.top, workArea.bottom - h));
-            Rect clamped = new Rect(left, top, left + w, top + h);
+            Rect clamped;
+            if (bounds.bottom > maxBounds.height() && bounds.width() >= workArea.width() - 8) {
+                // PixelOS moveTaskToDefaultDeskAndActivate initially places cold-launched WPS at
+                // full display height shifted by status bar (e.g. 0,60-3200,2196). Place it directly
+                // into clean centered windowed freeform bounds so it never flashes huge then shrinks.
+                int w = ((workArea.width() * 72) / 100) & ~1;
+                int h = ((workArea.height() * 72) / 100) & ~1;
+                int left = workArea.left + ((workArea.width() - w) / 2);
+                int top = workArea.top + ((workArea.height() - h) / 2);
+                clamped = new Rect(left, top, left + w, top + h);
+            } else {
+                int w = Math.min(bounds.width(), workArea.width()) & ~1;
+                int h = Math.min(bounds.height(), workArea.height()) & ~1;
+                int left = clampInt(bounds.left, workArea.left, Math.max(workArea.left, workArea.right - w));
+                int top = clampInt(bounds.top, workArea.top, Math.max(workArea.top, workArea.bottom - h));
+                clamped = new Rect(left, top, left + w, top + h);
+            }
             if (clamped.equals(bounds)) return;
 
             Object wct = sCachedWctCtor.newInstance();

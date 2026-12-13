@@ -56,7 +56,9 @@ public final class MuyuWpsSysUiHelper {
             "com.android.wm.shell.windowdecor.DesktopModeWindowDecorViewModel";
     private static final int WINDOWING_MODE_FULLSCREEN = 1;
     private static final int WINDOWING_MODE_FREEFORM = 5;
-    private static final long AUTO_MOVE_COOLDOWN_MS = 2000L;
+    private static final long AUTO_MOVE_COOLDOWN_MS = 900L;
+    private static volatile int sLastActivateDeskId = -1;
+    private static volatile long sLastActivateDeskMs = 0L;
     private static final ConcurrentHashMap<Integer, Long> sLastAutoMoveMs = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, Object> sLastRemoveInsetsWct = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, Long> sLastReapplyMs = new ConcurrentHashMap<>();
@@ -971,6 +973,10 @@ public final class MuyuWpsSysUiHelper {
             int visibleWpsFreeformId = -1;
             int visibleWpsDeskId = -1;
             String visibleWpsCls = null;
+            ActivityManager.RunningTaskInfo visibleWpsInfo = null;
+            int visibleWpsFullscreenId = -1;
+            String visibleWpsFullscreenCls = null;
+            ActivityManager.RunningTaskInfo visibleWpsFullscreenInfo = null;
             boolean desktopWallpaperVisible = false;
             boolean homeVisible = false;
 
@@ -999,31 +1005,52 @@ public final class MuyuWpsSysUiHelper {
                         visibleWpsFreeformId = tid;
                         visibleWpsDeskId = minimizedDeskIds.contains(pDesk) ? -1 : pDesk;
                         visibleWpsCls = cls;
+                        visibleWpsInfo = ti;
+                    } else if (mode == WINDOWING_MODE_FULLSCREEN) {
+                        visibleWpsFullscreenId = tid;
+                        visibleWpsFullscreenCls = cls;
+                        visibleWpsFullscreenInfo = ti;
                     }
                 }
+            }
+
+            if (visibleWpsFullscreenId > 0 && visibleWpsFullscreenInfo != null) {
+                maybeAutoMoveToDesktop(desktopTasksController, fallbackHandler,
+                        visibleWpsFullscreenId, visibleWpsFullscreenInfo, visibleWpsFullscreenCls);
+                return;
             }
 
             boolean needsDesktopRecovery = visibleWpsFreeformId > 0
                     && (!desktopWallpaperVisible || visibleWpsDeskId <= 0);
             if (needsDesktopRecovery) {
                 long now = android.os.SystemClock.uptimeMillis();
-                if (now - sLastDeskReactivateMs < 2000L) return;
+                if (now - sLastDeskReactivateMs < 900L) return;
                 sLastDeskReactivateMs = now;
                 final int wpsId = visibleWpsFreeformId;
                 final int deskId = visibleWpsDeskId;
                 final String wpsCls = visibleWpsCls;
+                final ActivityManager.RunningTaskInfo wpsInfo = visibleWpsInfo;
+                // If activateDesk was already attempted for this deskId within 6s and Desktop
+                // Mode is STILL inactive (e.g., deskId is actually a MinimizedDesk container),
+                // bypass activateDesk and call moveTaskToDesktop directly.
+                final boolean skipActivate = deskId <= 0
+                        || (deskId == sLastActivateDeskId && now - sLastActivateDeskMs < 6000L);
                 Log.i(TAG, "Desktop Mode inactive or task orphaned for visible WPS task " + wpsId
                         + " (deskId=" + deskId + ", wallpaperVis=" + desktopWallpaperVisible
-                        + ", homeVis=" + homeVisible + "); recovering Desk");
+                        + ", homeVis=" + homeVisible + ", skipActivate=" + skipActivate + "); recovering Desk");
                 fallbackHandler.postAtFrontOfQueue(() -> {
                     boolean ok = false;
-                    if (deskId > 0) {
+                    if (!skipActivate) {
+                        sLastActivateDeskId = deskId;
+                        sLastActivateDeskMs = android.os.SystemClock.uptimeMillis();
                         ok = activateDesk(desktopTasksController, deskId, wpsId);
                     }
                     if (!ok) {
-                        moveTaskToDesktop(desktopTasksController, wpsId, wpsCls);
+                        moveTaskToDesktop(desktopTasksController, wpsId, wpsInfo, wpsCls);
                     }
                 });
+            } else if (desktopWallpaperVisible) {
+                sLastActivateDeskId = -1;
             }
         } catch (Throwable e) {
             Log.w(TAG, "ensureDesktopModeActiveForVisibleWps failed: " + e);
@@ -1343,75 +1370,121 @@ public final class MuyuWpsSysUiHelper {
         }
     }
 
+    private static final java.util.concurrent.ConcurrentHashMap<Integer, String> sTrimDiagLogged =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static void logTrimDiagOnce(int taskId, String msg) {
+        if (!msg.equals(sTrimDiagLogged.put(taskId, msg))) {
+            Log.i(TAG, "trimDragResize[task=" + taskId + "]: " + msg);
+        }
+    }
+
     private static void trimDragResizeTopRightCorner(Object defaultDecor) {
         try {
+            ActivityManager.RunningTaskInfo info = getDecorTaskInfo(defaultDecor);
+            int taskId = info != null ? getTaskId(info) : -1;
             Field drField = findField(defaultDecor.getClass(), "dragResizeListener");
             if (drField == null) drField = findField(defaultDecor.getClass(), "mDragResizeListener");
-            if (drField == null) return;
+            if (drField == null) {
+                logTrimDiagOnce(taskId, "no dragResizeListener field on " + defaultDecor.getClass().getName());
+                return;
+            }
             drField.setAccessible(true);
             Object dr = drField.get(defaultDecor);
-            if (dr == null) return;
+            if (dr == null) {
+                logTrimDiagOnce(taskId, "dragResizeListener is null on " + defaultDecor.getClass().getSimpleName());
+                return;
+            }
 
-            ActivityManager.RunningTaskInfo info = getDecorTaskInfo(defaultDecor);
             if (info == null) return;
-            Object cfg = info.getClass().getField("configuration").get(info);
-            if (cfg == null) return;
-            Object winCfg = cfg.getClass().getField("windowConfiguration").get(cfg);
-            if (winCfg == null) return;
-            Rect bounds = (Rect) winCfg.getClass().getMethod("getBounds").invoke(winCfg);
-            if (bounds == null || bounds.width() < 160 || bounds.height() < 160) return;
+            Rect[] bm = getTaskBoundsAndMax(info);
+            Rect bounds = (bm != null && bm.length > 0) ? bm[0] : null;
+            if (bounds == null || bounds.width() < 160 || bounds.height() < 160) {
+                logTrimDiagOnce(taskId, "invalid bounds=" + bounds);
+                return;
+            }
             int taskW = bounds.width();
 
             Field trField = findField(dr.getClass(), "mTouchRegion");
-            if (trField == null) return;
+            if (trField == null) {
+                logTrimDiagOnce(taskId, "no mTouchRegion field on " + dr.getClass().getName());
+                return;
+            }
             trField.setAccessible(true);
             Region touchRegion = (Region) trField.get(dr);
-            if (touchRegion == null || touchRegion.isEmpty()) return;
+            if (touchRegion == null || touchRegion.isEmpty()) {
+                logTrimDiagOnce(taskId, "mTouchRegion empty/null");
+                return;
+            }
 
-            // Check if mTouchRegion actually intersects the interior top-right 64x64 X-button zone
-            Rect cutout = new Rect(Math.max(0, taskW - 64), 0, taskW, 64);
+            // Check if mTouchRegion intersects the interior top-right 96x64 WPS window control zone
+            // (X / Maximize / Minimize buttons). Outer corner outside task bounds stays resizable.
+            Rect cutout = new Rect(Math.max(0, taskW - 96), 0, taskW, 64);
             Region overlap = new Region(touchRegion);
-            if (overlap.op(cutout, Region.Op.INTERSECT) && !overlap.isEmpty()) {
-                Region trimmed = new Region(touchRegion);
-                trimmed.op(cutout, Region.Op.DIFFERENCE);
-                trField.set(dr, trimmed);
+            if (!overlap.op(cutout, Region.Op.INTERSECT) || overlap.isEmpty()) {
+                logTrimDiagOnce(taskId, "no overlap: taskW=" + taskW + " trBounds=" + touchRegion.getBounds());
+                return;
+            }
+            {
+                // Mutate mTouchRegion in place (final field shared with mInputEventReceiver.mTouchRegion)
+                touchRegion.op(cutout, Region.Op.DIFFERENCE);
 
                 Field wsField = findField(dr.getClass(), "mWindowSession");
+                Field ierField = findField(dr.getClass(), "mInputEventReceiver");
                 Field ctField = findField(dr.getClass(), "mClientToken");
                 Field didField = findField(dr.getClass(), "mDisplayId");
                 Field dsField = findField(dr.getClass(), "mDecorationSurface");
-                if (wsField != null && ctField != null && didField != null && dsField != null) {
+                if (wsField != null && didField != null && dsField != null) {
                     wsField.setAccessible(true);
-                    ctField.setAccessible(true);
                     didField.setAccessible(true);
                     dsField.setAccessible(true);
                     Object ws = wsField.get(dr);
-                    Object ct = ctField.get(dr);
                     int did = didField.getInt(dr);
                     Object ds = dsField.get(dr);
-                    if (ws != null && ct != null && ds != null) {
+                    Object token = null;
+                    if (ierField != null) {
+                        ierField.setAccessible(true);
+                        Object ier = ierField.get(dr);
+                        if (ier != null) {
+                            Method getTok = findMethod(ier.getClass(), "getToken");
+                            if (getTok != null) {
+                                getTok.setAccessible(true);
+                                token = getTok.invoke(ier);
+                            }
+                        }
+                    }
+                    if (token == null && ctField != null) {
+                        ctField.setAccessible(true);
+                        token = ctField.get(dr);
+                    }
+                    if (ws == null || token == null || ds == null) {
+                        logTrimDiagOnce(taskId, "null handle: ws=" + (ws != null)
+                                + " token=" + (token != null) + " ds=" + (ds != null));
+                    } else {
                         boolean updated = false;
                         try {
                             Class<?> paramsCls = Class.forName("android.view.WindowInputChannelParams");
                             Object p = paramsCls.getConstructor().newInstance();
-                            paramsCls.getField("channelToken").set(p, ct);
+                            paramsCls.getField("channelToken").set(p, token);
                             paramsCls.getField("displayId").set(p, did);
                             paramsCls.getField("surface").set(p, ds);
                             paramsCls.getField("flags").set(p, android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
                             paramsCls.getField("privateFlags").set(p, 0x20000000); // PRIVATE_FLAG_TRUSTED_OVERLAY
                             paramsCls.getField("inputFeatures").set(p, 0);
-                            paramsCls.getField("region").set(p, trimmed);
+                            paramsCls.getField("region").set(p, touchRegion);
                             Method upd = ws.getClass().getMethod("updateInputChannel", paramsCls);
                             upd.invoke(ws, p);
                             updated = true;
-                        } catch (Throwable ignored) {}
+                        } catch (Throwable t) {
+                            Log.w(TAG, "updateInputChannel(Params) failed: " + t);
+                        }
                         if (!updated) {
                             for (Method m : ws.getClass().getMethods()) {
                                 if ("updateInputChannel".equals(m.getName()) && m.getParameterCount() == 7) {
-                                    m.invoke(ws, ct, did, ds,
+                                    m.invoke(ws, token, did, ds,
                                             android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                                             0x20000000,
-                                            0, trimmed);
+                                            0, touchRegion);
                                     updated = true;
                                     break;
                                 }
@@ -1425,7 +1498,7 @@ public final class MuyuWpsSysUiHelper {
                 Method updSink = findMethod(dr.getClass(), "updateSinkInputChannel", Region.class);
                 if (updSink != null) {
                     updSink.setAccessible(true);
-                    updSink.invoke(dr, trimmed);
+                    updSink.invoke(dr, touchRegion);
                 }
             }
         } catch (Throwable e) {

@@ -69,6 +69,9 @@ final class PcFrameDesktopState implements Runnable {
     private long lastSizeChangeMs;
     private long suppressSnapUntilMs;
     private long firstWindowSeenMs;
+    private int popupAnchorAttempts;
+    private int popupAnchorW;
+    private int popupAnchorH;
 
     private PcFrameDesktopState(Activity activity, View host, Handler main)
             throws ReflectiveOperationException {
@@ -524,6 +527,9 @@ final class PcFrameDesktopState implements Runnable {
                 lastAutoFitRailH = 0;
                 lastHostW = 0;
                 lastHostH = 0;
+                popupAnchorAttempts = 0;
+                popupAnchorW = 0;
+                popupAnchorH = 0;
                 firstWindowSeenMs = SystemClock.uptimeMillis();
             }
             if (popWindow.getBoolean(info) || modal.getBoolean(info)) {
@@ -535,7 +541,8 @@ final class PcFrameDesktopState implements Runnable {
             // While SystemUI's duplicate caption bar inset (~104px) is still clearing, host height
             // is transiently shorter than desktop bounds; skip snapping so dialogs (e.g. Sign In)
             // are never shrunk by 104px vertically and clipped.
-            if (desktop.height() - height >= 40) {
+            if (desktop.height() - height >= 40
+                    && (SystemClock.uptimeMillis() - firstWindowSeenMs < 800L)) {
                 return;
             }
             int rl = railLeft.getInt(info);
@@ -594,15 +601,20 @@ final class PcFrameDesktopState implements Runnable {
                 }
             }
 
-            // Keep Weston RAIL surface anchored at (0, 0) within each Android task so
-            // touch input coordinates in SessionView map 1:1 without MslDragLayout drift.
-            // Modal/popup windows keep Weston's parent-relative (rl, rt), so size equality alone
-            // means exactFit (prevents continuous 160ms RAIL viewport + ACTIVATE spam on Sign-In).
+            // Keep Weston RAIL surface anchored at (0, 0) within EVERY Android task (including
+            // popups/modals like Sign-In) so MslSurfaceView and touch coordinates map 1:1.
+            // Cap origin-only retries at 4 per (window, width, height) in case Weston refuses
+            // to move an immovable dialog, avoiding infinite 160ms RAIL snap spam.
             boolean mergeInProgress = SystemClock.uptimeMillis() < suppressSnapUntilMs;
+            boolean originFit = Math.abs(rl) <= 4 && Math.abs(rt) <= 4;
             boolean sizeFit = Math.abs(rw - width) <= 4 && Math.abs(rh - height) <= 4;
-            boolean exactFit = knownPopupOrModal
-                    ? sizeFit
-                    : (Math.abs(rl) <= 4 && Math.abs(rt) <= 4 && sizeFit);
+            if (!knownPopupOrModal || width != popupAnchorW || height != popupAnchorH) {
+                popupAnchorAttempts = 0;
+                popupAnchorW = width;
+                popupAnchorH = height;
+            }
+            final boolean isPopupOriginRetry = !(originFit && sizeFit) && knownPopupOrModal && sizeFit;
+            final boolean exactFit = (originFit && sizeFit) || (isPopupOriginRetry && popupAnchorAttempts >= 4);
             boolean debounceResize = false;
             boolean largeJump = (prevHostW > 0 && prevHostH > 0)
                     && (Math.abs(width - prevHostW) > 150 || Math.abs(height - prevHostH) > 150);
@@ -640,6 +652,9 @@ final class PcFrameDesktopState implements Runnable {
                         if ("SNAP".equals(finalResult) || "OK".equals(finalResult)) {
                             boolean previouslyOwned = ownsViewport;
                             ownsViewport = "SNAP".equals(finalResult);
+                            if (ownsViewport && isPopupOriginRetry) {
+                                popupAnchorAttempts++;
+                            }
                             acknowledged = command;
                             // Retry quickly while X11 rail size still mismatches host size so corner/edge
                             // resizes settle automatically without requiring an extra tap inside the window.

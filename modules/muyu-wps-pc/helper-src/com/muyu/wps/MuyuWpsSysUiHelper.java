@@ -1227,9 +1227,10 @@ public final class MuyuWpsSysUiHelper {
     private static Object wrapHiddenViewHost(final Object realHost) {
         if (realHost == null || Proxy.isProxyClass(realHost.getClass())) return realHost;
         try {
-            Class<?> hostIface = Class.forName("com.android.wm.shell.windowdecor.common.viewhost.WindowDecorViewHost");
+            ClassLoader cl = realHost.getClass().getClassLoader();
+            Class<?> hostIface = cl.loadClass("com.android.wm.shell.windowdecor.common.viewhost.WindowDecorViewHost");
             return Proxy.newProxyInstance(
-                    hostIface.getClassLoader(),
+                    cl,
                     new Class<?>[]{hostIface},
                     (proxy, method, args) -> {
                         String name = method.getName();
@@ -1247,7 +1248,8 @@ public final class MuyuWpsSysUiHelper {
                         }
                         return method.invoke(realHost, args);
                     });
-        } catch (Throwable ignored) {
+        } catch (Throwable e) {
+            Log.w(TAG, "wrapHiddenViewHost failed: " + e);
             return realHost;
         }
     }

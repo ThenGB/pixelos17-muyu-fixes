@@ -523,7 +523,12 @@ public final class MuyuWpsSysUiHelper {
                         int mode = getTaskWindowingMode(info);
                         if (mode == WINDOWING_MODE_FULLSCREEN) {
                             hasFullscreenWps = true;
-                            maybeAutoMoveToDesktop(desktopTasksController, fallbackHandler, taskId, info, comp.getClassName());
+                            int parentId = getTaskParentId(info);
+                            if (parentId > 0 && repairDeskRootTaskIfCorrupted(taskOrganizer, parentId)) {
+                                // Repaired corrupted parent Desk root task back to FREEFORM.
+                            } else {
+                                maybeAutoMoveToDesktop(desktopTasksController, fallbackHandler, taskId, info, comp.getClassName());
+                            }
                         } else if (mode == WINDOWING_MODE_FREEFORM) {
                             sLastAutoMoveMs.remove(taskId);
                             clampOversizedFreeformTask(defaultDecor, taskOrganizer, taskId, info);
@@ -572,7 +577,12 @@ public final class MuyuWpsSysUiHelper {
                 neuterCaptionVisibilityHelper(taskId, defaultDecor);
                 int mode = getTaskWindowingMode(info);
                 if (mode == WINDOWING_MODE_FULLSCREEN) {
-                    maybeAutoMoveToDesktop(desktopTasksController, fallbackHandler, taskId, info, comp.getClassName());
+                    int parentId = getTaskParentId(info);
+                    if (parentId > 0 && repairDeskRootTaskIfCorrupted(taskOrganizer, parentId)) {
+                        // Repaired corrupted parent Desk root task back to FREEFORM.
+                    } else {
+                        maybeAutoMoveToDesktop(desktopTasksController, fallbackHandler, taskId, info, comp.getClassName());
+                    }
                     return;
                 }
                 if (mode == WINDOWING_MODE_FREEFORM) {
@@ -623,6 +633,62 @@ public final class MuyuWpsSysUiHelper {
     private static volatile Method sCachedMoveToDeskMethod;
     private static volatile Object sCachedTransitionSource;
     private static volatile Method sCachedGetRunningTasksMethod;
+    private static volatile Method sCachedGetRunningTaskInfoMethod;
+    private static volatile Method sCachedWctSetWindowingMode;
+    private static volatile long sLastDeskRepairMs = 0L;
+
+    private static boolean repairDeskRootTaskIfCorrupted(Object taskOrganizer, int deskId) {
+        if (taskOrganizer == null || deskId <= 0) return false;
+        try {
+            Method getInfo = sCachedGetRunningTaskInfoMethod;
+            if (getInfo == null) {
+                getInfo = findMethod(taskOrganizer.getClass(), "getRunningTaskInfo", int.class);
+                if (getInfo != null) {
+                    getInfo.setAccessible(true);
+                    sCachedGetRunningTaskInfoMethod = getInfo;
+                }
+            }
+            if (getInfo == null) return false;
+            Object raw = getInfo.invoke(taskOrganizer, deskId);
+            if (!(raw instanceof ActivityManager.RunningTaskInfo)) return false;
+            ActivityManager.RunningTaskInfo deskInfo = (ActivityManager.RunningTaskInfo) raw;
+            int mode = getTaskWindowingMode(deskInfo);
+            Rect[] bm = getTaskBoundsAndMax(deskInfo);
+            boolean badBounds = bm != null && !bm[0].isEmpty() && !bm[1].isEmpty()
+                    && (bm[0].width() < bm[1].width() - 8 || bm[0].height() < bm[1].height() - 8);
+            if (mode == WINDOWING_MODE_FREEFORM && !badBounds) return false;
+
+            long now = android.os.SystemClock.uptimeMillis();
+            if (now - sLastDeskRepairMs < 800L) return true;
+            sLastDeskRepairMs = now;
+
+            Object token = getTaskToken(deskInfo);
+            if (token == null) return false;
+            ensureDragReflectionCached(taskOrganizer);
+            Method setMode = sCachedWctSetWindowingMode;
+            if (setMode == null) {
+                setMode = sCachedWctCtor.getDeclaringClass().getMethod(
+                        "setWindowingMode", token.getClass().getSuperclass() != null
+                                && token.getClass().getSuperclass().getName().equals("android.window.WindowContainerToken")
+                                ? token.getClass().getSuperclass()
+                                : Class.forName("android.window.WindowContainerToken"),
+                        int.class);
+                setMode.setAccessible(true);
+                sCachedWctSetWindowingMode = setMode;
+            }
+            Object wct = sCachedWctCtor.newInstance();
+            setMode.invoke(wct, token, WINDOWING_MODE_FREEFORM);
+            sCachedWctSetBounds.invoke(wct, token, new Rect());
+            sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
+            Log.i(TAG, "Repaired corrupted Desk root task " + deskId
+                    + " (was mode=" + mode + ", bounds=" + (bm != null ? bm[0] : "null")
+                    + ") back to FREEFORM full display");
+            return true;
+        } catch (Throwable e) {
+            Log.w(TAG, "repairDeskRootTaskIfCorrupted failed for desk " + deskId + ": " + e);
+            return false;
+        }
+    }
     private static volatile Method sCachedActivateDeskMethod;
     private static volatile Object sCachedEnterReason;
     private static volatile long sLastDeskReactivateMs = 0L;

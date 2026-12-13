@@ -126,6 +126,10 @@ public final class SunshineHostDaemon {
     private static volatile boolean sAutoPairEnabled = false;
     private static volatile String sFixedAutoPin = "1234";
     private static volatile boolean sGamesOnVirtualDisplay = true; // Launch Moonlight games on exact-aspect 2nd Virtual Display!
+    private static volatile String sVdResolution = "auto";         // "auto" or "WxH" (e.g. "2560x1440")
+    private static volatile int sVdRefreshRate = 0;                // 0=Auto (client), or 60/90/120/144
+    private static volatile String sVdColorMode = "auto";          // "auto", "sdr_709", "sdr_full", "vivid_p3", "hdr10"
+    private static volatile int sVdDpi = 0;                        // 0=Auto, or 160..480
 
     private static volatile PairingState sActivePair = null;
     private static volatile LaunchSession sActiveSession = null;
@@ -137,7 +141,7 @@ public final class SunshineHostDaemon {
 
     public static void main(String[] args) {
         try {
-            System.out.println("=== MuyuSunshineHostDaemon v1.1.0 starting (SM8635 Ultra-Low-Latency + 2nd Screen VD) ===");
+            System.out.println("=== MuyuSunshineHostDaemon v1.2.0 starting (SM8635 Ultra-Low-Latency + External 2nd Screen VD) ===");
             Looper.prepareMainLooper();
 
             Class<?> atCls = Class.forName("android.app.ActivityThread");
@@ -253,6 +257,7 @@ public final class SunshineHostDaemon {
 
     private static void startStreamingNow(LaunchSession sess, CapturePipeline.StreamParams p) {
         synchronized (sStateLock) {
+            p.fps = Math.max(30, Math.min(sMaxFps, p.fps));
             p.fecPercentage = sFecPct;
             p.muteLocalAudio = sMuteLocalAudio && p.muteLocalAudio;
             p.turnOffLocalScreen = sTurnOffScreen;
@@ -262,6 +267,7 @@ public final class SunshineHostDaemon {
             //   ID 2 = Always Independent 2nd Screen Virtual Display
             //   ID 100+ (Games) = Respects sGamesOnVirtualDisplay setting!
             p.useVirtualDisplay = (sess.appId == 2) || (sess.appId >= 100 && sGamesOnVirtualDisplay);
+            applyVdConfigToParams(p);
 
             boolean nativeOk = sNative.startSession(
                     PORT_VIDEO, PORT_AUDIO, PORT_CONTROL,
@@ -282,8 +288,9 @@ public final class SunshineHostDaemon {
             int targetDisplayId = sCapture.getActiveDisplayId();
             launchAppOnDisplay(sess.appId, targetDisplayId);
 
-            sLastStatusNote = sCapture.getActiveDisplayLabel() + " • " + p.fps + "fps "
-                    + (p.useHevc ? (p.useHdr10 ? "HEVC HDR10" : "HEVC") : "H.264");
+            sLastStatusNote = sCapture.getActiveDisplayLabel() + " • " + sCapture.getEffectiveFps() + "fps "
+                    + (p.useHevc || "hdr10".equals(p.vdColorMode) || "vivid_p3".equals(p.vdColorMode)
+                        ? ("HEVC " + sCapture.getEffectiveColorLabel()) : ("H.264 " + sCapture.getEffectiveColorLabel()));
         }
     }
 
@@ -403,13 +410,28 @@ public final class SunshineHostDaemon {
         sb.append("<ServerCodecModeSupport>").append(codecModes).append("</ServerCodecModeSupport>");
         sb.append("<SupportedDisplayMode>");
         appendMode(sb, 1920, 1080, 60);
+        appendMode(sb, 1920, 1080, 90);
         appendMode(sb, 1920, 1080, 120);
         appendMode(sb, 1920, 1080, 144);
         appendMode(sb, 2560, 1440, 60);
+        appendMode(sb, 2560, 1440, 90);
         appendMode(sb, 2560, 1440, 120);
+        appendMode(sb, 2560, 1440, 144);
+        appendMode(sb, 2560, 1600, 60);
+        appendMode(sb, 2560, 1600, 90);
+        appendMode(sb, 2560, 1600, 120);
         appendMode(sb, 3200, 2136, 60);
+        appendMode(sb, 3200, 2136, 90);
         appendMode(sb, 3200, 2136, 120);
         appendMode(sb, 3200, 2136, 144);
+        appendMode(sb, 3840, 2160, 60);
+        appendMode(sb, 3840, 2160, 90);
+        appendMode(sb, 3840, 2160, 120);
+        int[] customWh = parseResolution(sVdResolution);
+        if (customWh != null) {
+            int hz = sVdRefreshRate >= 30 ? Math.min(sMaxFps, sVdRefreshRate) : Math.min(sMaxFps, 120);
+            appendMode(sb, customWh[0], customWh[1], hz);
+        }
         sb.append("</SupportedDisplayMode>");
         sb.append("<PairStatus>").append(paired ? "1" : "0").append("</PairStatus>");
         sb.append("<currentgame>").append(sCurrentAppId).append("</currentgame>");
@@ -677,14 +699,12 @@ public final class SunshineHostDaemon {
     private static void launchAppOnDisplay(int appId, int displayId) {
         try {
             if (displayId <= 0) {
-                Runtime.getRuntime().exec(new String[]{"/system/bin/input", "keyevent", "KEYCODE_WAKEUP"});
+                execDetached("/system/bin/input", "keyevent", "KEYCODE_WAKEUP");
             }
             if (appId == 2 && displayId > 0) {
                 // Launch secondary/home launcher directly onto our independent 2nd Screen Virtual Display!
-                Runtime.getRuntime().exec(new String[]{
-                    "/system/bin/am", "start", "--display", String.valueOf(displayId),
-                    "-a", "android.intent.action.MAIN", "-c", "android.intent.category.SECONDARY_HOME"
-                });
+                execDetached("/system/bin/am", "start", "--display", String.valueOf(displayId),
+                        "-a", "android.intent.action.MAIN", "-c", "android.intent.category.SECONDARY_HOME");
                 System.out.println("[SunshineHost] Launched 2nd Screen Desktop on displayId=" + displayId);
                 return;
             }
@@ -694,10 +714,7 @@ public final class SunshineHostDaemon {
                         Intent li = sCtx.getPackageManager().getLaunchIntentForPackage(e.pkg);
                         if (li != null && li.getComponent() != null) {
                             String cmp = li.getComponent().flattenToShortString();
-                            Runtime.getRuntime().exec(new String[]{
-                                "/system/bin/am", "start", "--display", String.valueOf(displayId),
-                                "-n", cmp
-                            });
+                            execDetached("/system/bin/am", "start", "--display", String.valueOf(displayId), "-n", cmp);
                             System.out.println("[SunshineHost] Launched game " + cmp + " on displayId=" + displayId);
                         }
                         break;
@@ -785,7 +802,54 @@ public final class SunshineHostDaemon {
                 if (q.containsKey("autoPair")) sAutoPairEnabled = "1".equals(q.get("autoPair"));
                 if (q.containsKey("autoPin") && q.get("autoPin").length() == 4) sFixedAutoPin = q.get("autoPin");
                 if (q.containsKey("gamesOnVd")) sGamesOnVirtualDisplay = !"0".equals(q.get("gamesOnVd"));
+                boolean vdChanged = false;
+                if (q.containsKey("vdRes")) {
+                    String nv = sanitizeResolution(q.get("vdRes"));
+                    if (!nv.equals(sVdResolution)) { sVdResolution = nv; vdChanged = true; }
+                }
+                if (q.containsKey("vdFps")) {
+                    int nf = parseInt(q.get("vdFps"), sVdRefreshRate);
+                    nf = (nf == 0) ? 0 : Math.max(30, Math.min(144, nf));
+                    if (nf != sVdRefreshRate) { sVdRefreshRate = nf; vdChanged = true; }
+                }
+                if (q.containsKey("vdColor")) {
+                    String nc = sanitizeColorMode(q.get("vdColor"));
+                    if (!nc.equals(sVdColorMode)) { sVdColorMode = nc; vdChanged = true; }
+                }
+                if (q.containsKey("vdDpi")) {
+                    int nd = parseInt(q.get("vdDpi"), sVdDpi);
+                    nd = (nd == 0) ? 0 : Math.max(120, Math.min(480, nd));
+                    if (nd != sVdDpi) { sVdDpi = nd; vdChanged = true; }
+                }
                 saveConfig();
+                if (vdChanged && sCapture != null && sCapture.isRunning() && sCapture.isVirtualDisplayActive()) {
+                    int[] wh = parseResolution(sVdResolution);
+                    int rw = wh != null ? wh[0] : 0;
+                    int rh = wh != null ? wh[1] : 0;
+                    if (sCapture.reconfigureVirtualDisplay(rw, rh, sVdRefreshRate, sVdDpi, sVdColorMode)) {
+                        sLastStatusNote = sCapture.getActiveDisplayLabel() + " • " + sCapture.getEffectiveFps()
+                                + "fps " + sCapture.getEffectiveColorLabel();
+                    }
+                }
+            } else if ("/preview_vd".equals(path)) {
+                boolean on = !"0".equals(q.get("on"));
+                synchronized (sStateLock) {
+                    if (on) {
+                        CapturePipeline.StreamParams pp = new CapturePipeline.StreamParams();
+                        pp.useVirtualDisplay = true;
+                        pp.width = 1920;
+                        pp.height = 1080;
+                        pp.fps = Math.min(sMaxFps, sVdRefreshRate >= 30 ? sVdRefreshRate : 120);
+                        pp.muteLocalAudio = false;
+                        applyVdConfigToParams(pp);
+                        if (sCapture != null && sCapture.start(pp)) {
+                            launchAppOnDisplay(2, sCapture.getActiveDisplayId());
+                            sLastStatusNote = sCapture.getActiveDisplayLabel() + " (Preview)";
+                        }
+                    } else {
+                        stopActiveStream();
+                    }
+                }
             }
 
             byte[] json = buildLocalStatusJson().getBytes(StandardCharsets.UTF_8);
@@ -812,6 +876,14 @@ public final class SunshineHostDaemon {
             o.put("autoPairEnabled", sAutoPairEnabled);
             o.put("autoPin", sFixedAutoPin);
             o.put("gamesOnVirtualDisplay", sGamesOnVirtualDisplay);
+            o.put("vdResolution", sVdResolution);
+            o.put("vdRefreshRate", sVdRefreshRate);
+            o.put("vdColorMode", sVdColorMode);
+            o.put("vdDpi", sVdDpi);
+            o.put("vdResolution", sVdResolution);
+            o.put("vdRefreshRate", sVdRefreshRate);
+            o.put("vdColorMode", sVdColorMode);
+            o.put("vdDpi", sVdDpi);
 
             PairingState ps = sActivePair;
             o.put("pairPending", ps != null && ps.submittedPin == null && !ps.cancelled);
@@ -868,6 +940,10 @@ public final class SunshineHostDaemon {
             sAutoPairEnabled = o.optBoolean("autoPairEnabled", sAutoPairEnabled);
             sFixedAutoPin = o.optString("autoPin", sFixedAutoPin);
             sGamesOnVirtualDisplay = o.optBoolean("gamesOnVirtualDisplay", sGamesOnVirtualDisplay);
+            sVdResolution = sanitizeResolution(o.optString("vdResolution", sVdResolution));
+            sVdRefreshRate = o.optInt("vdRefreshRate", sVdRefreshRate);
+            sVdColorMode = sanitizeColorMode(o.optString("vdColorMode", sVdColorMode));
+            sVdDpi = o.optInt("vdDpi", sVdDpi);
         } catch (Throwable ignored) {}
     }
 
@@ -886,6 +962,54 @@ public final class SunshineHostDaemon {
             try (FileOutputStream out = new FileOutputStream(CONFIG_FILE)) {
                 out.write(o.toString(2).getBytes(StandardCharsets.UTF_8));
             }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void applyVdConfigToParams(CapturePipeline.StreamParams p) {
+        int[] wh = parseResolution(sVdResolution);
+        if (wh != null) {
+            p.vdWidth = wh[0];
+            p.vdHeight = wh[1];
+        } else {
+            p.vdWidth = 0;
+            p.vdHeight = 0;
+        }
+        p.vdRefreshRate = sVdRefreshRate;
+        p.virtualDisplayDpi = sVdDpi;
+        p.vdColorMode = sVdColorMode;
+    }
+
+    private static String sanitizeResolution(String v) {
+        if (v == null) return "auto";
+        String s = v.trim().toLowerCase(Locale.US);
+        if (s.isEmpty() || "auto".equals(s)) return "auto";
+        int[] wh = parseResolution(s);
+        return wh != null ? (wh[0] + "x" + wh[1]) : "auto";
+    }
+
+    private static int[] parseResolution(String s) {
+        if (s == null || s.isEmpty() || "auto".equalsIgnoreCase(s)) return null;
+        String[] parts = s.toLowerCase(Locale.US).split("x");
+        if (parts.length != 2) return null;
+        int w = parseInt(parts[0].trim(), 0);
+        int h = parseInt(parts[1].trim(), 0);
+        if (w < 640 || w > 4096 || h < 480 || h > 4096) return null;
+        return new int[]{(w + 1) & ~1, (h + 1) & ~1};
+    }
+
+    private static String sanitizeColorMode(String v) {
+        if (v == null) return "auto";
+        String s = v.trim().toLowerCase(Locale.US);
+        if ("sdr_709".equals(s) || "sdr_full".equals(s) || "vivid_p3".equals(s) || "hdr10".equals(s)) return s;
+        return "auto";
+    }
+
+    private static void execDetached(String... cmd) {
+        try {
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+            pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+            pb.start();
         } catch (Throwable ignored) {}
     }
 

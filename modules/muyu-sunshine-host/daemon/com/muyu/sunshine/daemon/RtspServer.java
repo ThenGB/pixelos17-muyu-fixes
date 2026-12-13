@@ -158,6 +158,7 @@ public final class RtspServer {
                 parseInt(kv.get("x-nv-video[0].initialBitrateKbps"), p.bitrateKbps));
         int bitStreamFmt = parseInt(kv.get("x-nv-vqos[0].bitStreamFormat"), 0); // 0=H264, 1=HEVC, 2=AV1
         int dynRange = parseInt(kv.get("x-nv-video[0].dynamicRangeMode"), 0);   // 1=HDR10
+        int cscMode = parseInt(kv.get("x-nv-video[0].encoderCscMode"), -1);     // 0/1=601, 2/3=709, 4/5=2020
         int encEnabled = parseInt(kv.get("x-ss-general.encryptionEnabled"), 1);
         int hqAudio = parseInt(kv.get("x-nv-aqos.packetDuration"), 5);
 
@@ -168,6 +169,7 @@ public final class RtspServer {
         if (br >= 1000 && br <= 100000) p.bitrateKbps = br;
         p.useHevc = (bitStreamFmt == 1);
         p.useHdr10 = (bitStreamFmt == 1 && dynRange == 1);
+        p.clientCscMode = cscMode;
         p.encFlags = encEnabled;
         p.audioBitrate = (p.bitrateKbps >= 15000 && hqAudio <= 5) ? 192000 : 128000;
 

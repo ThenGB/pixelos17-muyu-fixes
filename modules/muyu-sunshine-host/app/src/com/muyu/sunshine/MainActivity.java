@@ -2,6 +2,7 @@ package com.muyu.sunshine;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
@@ -54,6 +55,11 @@ public final class MainActivity extends Activity {
     private TextView mFps60, mFps90, mFps120, mFps144;
     private TextView mFec0, mFec10, mFec20;
     private Switch mSwGamesOnVd, mSwMuteLocal, mSwScreenOff, mSwAutoBoot, mSwAutoPair;
+    private TextView mVdResSub, mVdColorSub;
+    private TextView mVdResAuto, mVdRes1080, mVdRes1440, mVdRes1600, mVdRes4k, mVdResCustom;
+    private TextView mVdFpsAuto, mVdFps60, mVdFps90, mVdFps120, mVdFps144;
+    private TextView mVdColAuto, mVdColSrgb, mVdColFull, mVdColP3, mVdColHdr10;
+    private TextView mVdDpiAuto, mVdDpi160, mVdDpi240, mVdDpi320, mVdDpi400;
     private TextView mPairedSummary;
     private TextView mBtnUnpairAll;
 
@@ -395,6 +401,141 @@ public final class MainActivity extends Activity {
         cfgLp.bottomMargin = dp(16);
         col.addView(cfg, cfgLp);
 
+        // 4b. 2nd Screen External Display Parameters Card
+        LinearLayout vdCard = new LinearLayout(this);
+        vdCard.setOrientation(LinearLayout.VERTICAL);
+        vdCard.setBackground(roundRect(COL_CARD, COL_BORDER, dp(24), dp(1)));
+        vdCard.setPadding(dp(20), dp(18), dp(20), dp(18));
+
+        LinearLayout vdHdr = new LinearLayout(this);
+        vdHdr.setOrientation(LinearLayout.HORIZONTAL);
+        vdHdr.setGravity(Gravity.CENTER_VERTICAL);
+        vdHdr.setPadding(0, 0, 0, dp(10));
+        LinearLayout vdTitleCol = new LinearLayout(this);
+        vdTitleCol.setOrientation(LinearLayout.VERTICAL);
+        TextView vdTitle = new TextView(this);
+        vdTitle.setText("2nd Screen Display Settings");
+        vdTitle.setTextColor(COL_TEXT_PRI);
+        vdTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        vdTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        TextView vdHint = new TextView(this);
+        vdHint.setText("Appears in Settings → Connected devices → External display • Applies live");
+        vdHint.setTextColor(COL_TEXT_SEC);
+        vdHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        vdTitleCol.addView(vdTitle);
+        vdTitleCol.addView(vdHint);
+        vdHdr.addView(vdTitleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView extDispBtn = makePillButton("System Display", COL_CARD_ELEV, COL_SKY);
+        extDispBtn.setOnClickListener(v -> openExternalDisplaySettings());
+        vdHdr.addView(extDispBtn);
+        vdCard.addView(vdHdr);
+        vdCard.addView(makeDivider());
+
+        // 2nd Screen Resolution
+        TextView resTitle = new TextView(this);
+        resTitle.setText("Resolution");
+        resTitle.setTextColor(COL_TEXT_PRI);
+        resTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        resTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        resTitle.setPadding(0, dp(12), 0, dp(2));
+        vdCard.addView(resTitle);
+        mVdResSub = new TextView(this);
+        mVdResSub.setText("Client Auto (matches Moonlight)");
+        mVdResSub.setTextColor(COL_TEXT_SEC);
+        mVdResSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        mVdResSub.setPadding(0, 0, 0, dp(8));
+        vdCard.addView(mVdResSub);
+
+        LinearLayout resRow1 = new LinearLayout(this);
+        resRow1.setOrientation(LinearLayout.HORIZONTAL);
+        resRow1.setPadding(0, 0, 0, dp(6));
+        mVdResAuto = makeSegPill("Auto", () -> sendCfg("vdRes=auto"));
+        mVdRes1080 = makeSegPill("1080p", () -> sendCfg("vdRes=1920x1080"));
+        mVdRes1440 = makeSegPill("1440p", () -> sendCfg("vdRes=2560x1440"));
+        addRowPills(resRow1, mVdResAuto, mVdRes1080, mVdRes1440);
+        vdCard.addView(resRow1);
+
+        LinearLayout resRow2 = new LinearLayout(this);
+        resRow2.setOrientation(LinearLayout.HORIZONTAL);
+        resRow2.setPadding(0, 0, 0, dp(12));
+        mVdRes1600 = makeSegPill("2560×1600", () -> sendCfg("vdRes=2560x1600"));
+        mVdRes4k = makeSegPill("4K UHD", () -> sendCfg("vdRes=3840x2160"));
+        mVdResCustom = makeSegPill("Custom…", this::showCustomResDialog);
+        addRowPills(resRow2, mVdRes1600, mVdRes4k, mVdResCustom);
+        vdCard.addView(resRow2);
+        vdCard.addView(makeDivider());
+
+        // 2nd Screen Refresh Rate
+        TextView vdFpsTitle = new TextView(this);
+        vdFpsTitle.setText("Refresh Rate (Virtual Display Vsync)");
+        vdFpsTitle.setTextColor(COL_TEXT_PRI);
+        vdFpsTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        vdFpsTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        vdFpsTitle.setPadding(0, dp(12), 0, dp(8));
+        vdCard.addView(vdFpsTitle);
+
+        LinearLayout vdFpsRow = new LinearLayout(this);
+        vdFpsRow.setOrientation(LinearLayout.HORIZONTAL);
+        vdFpsRow.setPadding(0, 0, 0, dp(12));
+        mVdFpsAuto = makeSegPill("Auto", () -> sendCfg("vdFps=0"));
+        mVdFps60   = makeSegPill("60 Hz", () -> sendCfg("vdFps=60"));
+        mVdFps90   = makeSegPill("90 Hz", () -> sendCfg("vdFps=90"));
+        mVdFps120  = makeSegPill("120 Hz", () -> sendCfg("vdFps=120"));
+        mVdFps144  = makeSegPill("144 Hz", () -> sendCfg("vdFps=144"));
+        addRowPills(vdFpsRow, mVdFpsAuto, mVdFps60, mVdFps90, mVdFps120, mVdFps144);
+        vdCard.addView(vdFpsRow);
+        vdCard.addView(makeDivider());
+
+        // 2nd Screen Color Profile
+        TextView vdColTitle = new TextView(this);
+        vdColTitle.setText("Color Profile & Dynamic Range");
+        vdColTitle.setTextColor(COL_TEXT_PRI);
+        vdColTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        vdColTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        vdColTitle.setPadding(0, dp(12), 0, dp(2));
+        vdCard.addView(vdColTitle);
+        mVdColorSub = new TextView(this);
+        mVdColorSub.setText("Auto (Follows Moonlight SDR / HDR10 & CSC)");
+        mVdColorSub.setTextColor(COL_TEXT_SEC);
+        mVdColorSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        mVdColorSub.setPadding(0, 0, 0, dp(8));
+        vdCard.addView(mVdColorSub);
+
+        LinearLayout vdColRow = new LinearLayout(this);
+        vdColRow.setOrientation(LinearLayout.HORIZONTAL);
+        vdColRow.setPadding(0, 0, 0, dp(12));
+        mVdColAuto  = makeSegPill("Auto", () -> sendCfg("vdColor=auto"));
+        mVdColSrgb  = makeSegPill("sRGB", () -> sendCfg("vdColor=sdr_709"));
+        mVdColFull  = makeSegPill("Full", () -> sendCfg("vdColor=sdr_full"));
+        mVdColP3    = makeSegPill("P3 10b", () -> sendCfg("vdColor=vivid_p3"));
+        mVdColHdr10 = makeSegPill("HDR10", () -> sendCfg("vdColor=hdr10"));
+        addRowPills(vdColRow, mVdColAuto, mVdColSrgb, mVdColFull, mVdColP3, mVdColHdr10);
+        vdCard.addView(vdColRow);
+        vdCard.addView(makeDivider());
+
+        // 2nd Screen DPI / Scale
+        TextView vdDpiTitle = new TextView(this);
+        vdDpiTitle.setText("Display Scale (DPI)");
+        vdDpiTitle.setTextColor(COL_TEXT_PRI);
+        vdDpiTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        vdDpiTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        vdDpiTitle.setPadding(0, dp(12), 0, dp(8));
+        vdCard.addView(vdDpiTitle);
+
+        LinearLayout vdDpiRow = new LinearLayout(this);
+        vdDpiRow.setOrientation(LinearLayout.HORIZONTAL);
+        mVdDpiAuto = makeSegPill("Auto", () -> sendCfg("vdDpi=0"));
+        mVdDpi160  = makeSegPill("160", () -> sendCfg("vdDpi=160"));
+        mVdDpi240  = makeSegPill("240", () -> sendCfg("vdDpi=240"));
+        mVdDpi320  = makeSegPill("320", () -> sendCfg("vdDpi=320"));
+        mVdDpi400  = makeSegPill("400", () -> sendCfg("vdDpi=400"));
+        addRowPills(vdDpiRow, mVdDpiAuto, mVdDpi160, mVdDpi240, mVdDpi320, mVdDpi400);
+        vdCard.addView(vdDpiRow);
+
+        LinearLayout.LayoutParams vdLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vdLp.bottomMargin = dp(16);
+        col.addView(vdCard, vdLp);
+
         // 5. Paired Clients Card
         LinearLayout pairInfoCard = new LinearLayout(this);
         pairInfoCard.setOrientation(LinearLayout.HORIZONTAL);
@@ -451,6 +592,43 @@ public final class MainActivity extends Activity {
         stylePill(mFec10,  st.fecPct == 10);
         stylePill(mFec20,  st.fecPct >= 20);
 
+        String vr = st.vdResolution != null ? st.vdResolution : "auto";
+        boolean isPresetRes = "auto".equals(vr) || "1920x1080".equals(vr)
+                || "2560x1440".equals(vr) || "2560x1600".equals(vr) || "3840x2160".equals(vr);
+        stylePill(mVdResAuto,   "auto".equals(vr));
+        stylePill(mVdRes1080,   "1920x1080".equals(vr));
+        stylePill(mVdRes1440,   "2560x1440".equals(vr));
+        stylePill(mVdRes1600,   "2560x1600".equals(vr));
+        stylePill(mVdRes4k,     "3840x2160".equals(vr));
+        stylePill(mVdResCustom, !isPresetRes);
+        mVdResSub.setText("auto".equals(vr)
+                ? "Client Auto (matches Moonlight requested aspect ratio)"
+                : "Locked 2nd Screen: " + vr.replace("x", "×") + " px");
+
+        stylePill(mVdFpsAuto, st.vdRefreshRate == 0);
+        stylePill(mVdFps60,   st.vdRefreshRate == 60);
+        stylePill(mVdFps90,   st.vdRefreshRate == 90);
+        stylePill(mVdFps120,  st.vdRefreshRate == 120);
+        stylePill(mVdFps144,  st.vdRefreshRate == 144);
+
+        String vc = st.vdColorMode != null ? st.vdColorMode : "auto";
+        stylePill(mVdColAuto,  "auto".equals(vc));
+        stylePill(mVdColSrgb,  "sdr_709".equals(vc));
+        stylePill(mVdColFull,  "sdr_full".equals(vc));
+        stylePill(mVdColP3,    "vivid_p3".equals(vc));
+        stylePill(mVdColHdr10, "hdr10".equals(vc));
+        if ("sdr_709".equals(vc)) mVdColorSub.setText("SDR Rec.709 Limited (accurate standard sRGB)");
+        else if ("sdr_full".equals(vc)) mVdColorSub.setText("SDR Rec.709 Full 0–255 (sharper desktop UI & text)");
+        else if ("vivid_p3".equals(vc)) mVdColorSub.setText("Wide Gamut 10-bit HEVC (BT.2020 Full Range SDR)");
+        else if ("hdr10".equals(vc)) mVdColorSub.setText("HDR10 10-bit HEVC (BT.2020 + ST2084 PQ)");
+        else mVdColorSub.setText("Auto (follows Moonlight SDR / HDR10 & color space)");
+
+        stylePill(mVdDpiAuto, st.vdDpi == 0);
+        stylePill(mVdDpi160,  st.vdDpi == 160);
+        stylePill(mVdDpi240,  st.vdDpi == 240);
+        stylePill(mVdDpi320,  st.vdDpi == 320);
+        stylePill(mVdDpi400,  st.vdDpi == 400);
+
         if (st.pairPending) {
             mPairCard.setVisibility(View.VISIBLE);
             mPairTitle.setText("Pairing Request from " + (st.pairClientIp.isEmpty() ? "Moonlight" : st.pairClientIp));
@@ -497,6 +675,40 @@ public final class MainActivity extends Activity {
             HostClient.Status st = HostClient.setConfig(q);
             mMain.post(() -> applyStatus(st));
         });
+    }
+
+    private void openExternalDisplaySettings() {
+        try {
+            Intent i = new Intent();
+            i.setClassName("com.android.settings", "com.android.settings.Settings$ConnectedDeviceDashboardActivity");
+            startActivity(i);
+        } catch (Throwable t) {
+            try {
+                startActivity(new Intent(android.provider.Settings.ACTION_DISPLAY_SETTINGS));
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void showCustomResDialog() {
+        EditText et = new EditText(this);
+        et.setHint("e.g. 3200x2136 or 2560x1080");
+        et.setText("auto".equals(mLast.vdResolution) ? "3200x2136" : mLast.vdResolution);
+        et.setInputType(InputType.TYPE_CLASS_TEXT);
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Custom 2nd Screen Resolution")
+                .setMessage("Enter Width x Height (640–4096 px):")
+                .setView(et)
+                .setPositiveButton("Apply", (d, w) -> {
+                    String s = et.getText().toString().trim().toLowerCase(Locale.US).replace("×", "x");
+                    if (s.matches("^\\d{3,4}x\\d{3,4}$")) {
+                        sendCfg("vdRes=" + HostClient.enc(s));
+                    } else {
+                        Toast.makeText(this, "Use format WxH (e.g. 2560x1440)", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNeutralButton("Client Auto", (d, w) -> sendCfg("vdRes=auto"))
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private void showRenameDialog() {

@@ -18,6 +18,7 @@ public final class MdnsAdvertiser {
     private volatile String mHostName;
     private final int mHttpPort;
     private MulticastSocket mSock;
+    private volatile String mBoundIfName = null;
     private Thread mThread;
 
     public MdnsAdvertiser(String hostName, int httpPort) {
@@ -54,17 +55,7 @@ public final class MdnsAdvertiser {
             mSock.setTimeToLive(255);
             mSock.setSoTimeout(3000);
             InetAddress group = InetAddress.getByName(MDNS_GROUP);
-            try {
-                NetworkInterface wlan = findBestWifiInterface();
-                if (wlan != null) {
-                    mSock.setNetworkInterface(wlan);
-                    mSock.joinGroup(new InetSocketAddress(group, MDNS_PORT), wlan);
-                } else {
-                    mSock.joinGroup(group);
-                }
-            } catch (Throwable t) {
-                try { mSock.joinGroup(group); } catch (Throwable ignored) {}
-            }
+            rebindWifiMulticast(group);
 
             // Initial burst announcement for instant Moonlight discovery
             sendAnnouncement(120);
@@ -84,6 +75,7 @@ public final class MdnsAdvertiser {
                 }
                 long now = System.currentTimeMillis();
                 if (now - lastAnnounce >= 18000L) {
+                    rebindWifiMulticast(group);
                     sendAnnouncement(120);
                     lastAnnounce = now;
                 }
@@ -91,6 +83,23 @@ public final class MdnsAdvertiser {
         } catch (Throwable t) {
             System.err.println("[MdnsAdvertiser] warn: " + t.getMessage());
         }
+    }
+
+    private void rebindWifiMulticast(InetAddress group) {
+        try {
+            if (mSock == null) return;
+            NetworkInterface wlan = findBestWifiInterface();
+            if (wlan != null) {
+                String ifName = wlan.getName();
+                if (!ifName.equals(mBoundIfName)) {
+                    mSock.setNetworkInterface(wlan);
+                    try { mSock.joinGroup(new InetSocketAddress(group, MDNS_PORT), wlan); } catch (Throwable ignored) {}
+                    mBoundIfName = ifName;
+                }
+            } else if (mBoundIfName == null) {
+                try { mSock.joinGroup(group); } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
     }
 
     private boolean isNvstreamQuery(byte[] buf, int len) {

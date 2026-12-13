@@ -33,6 +33,10 @@ public final class HostClient {
         public boolean autoStartOnBoot = true;
         public boolean autoPairEnabled = false;
         public boolean gamesOnVirtualDisplay = true;
+        public String vdResolution = "auto";
+        public int vdRefreshRate = 0;
+        public String vdColorMode = "auto";
+        public int vdDpi = 0;
         public String autoPin = "1234";
         public boolean pairPending = false;
         public String pairClientIp = "";
@@ -99,6 +103,10 @@ public final class HostClient {
             st.autoStartOnBoot = o.optBoolean("autoStartOnBoot", true);
             st.autoPairEnabled = o.optBoolean("autoPairEnabled", false);
             st.gamesOnVirtualDisplay = o.optBoolean("gamesOnVirtualDisplay", true);
+            st.vdResolution = o.optString("vdResolution", "auto");
+            st.vdRefreshRate = o.optInt("vdRefreshRate", 0);
+            st.vdColorMode = o.optString("vdColorMode", "auto");
+            st.vdDpi = o.optInt("vdDpi", 0);
             st.autoPin = o.optString("autoPin", "1234");
             st.pairPending = o.optBoolean("pairPending", false);
             st.pairClientIp = o.optString("pairClientIp", "");

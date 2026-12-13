@@ -156,6 +156,9 @@ public final class MuyuWpsLauncherHelper {
             return;
         }
 
+        // Keep Desktop Taskbar persistently visible (never auto-stashed) while any WPS Desktop window is running
+        ensureTaskbarUnstashed(controllers);
+
         // Only separate into per-doc-type running icons when 2+ WPS windows are open
         // OR when a specific document type (Writer/Sheet/Slide/PDF) is open.
         boolean hasDocType = groups.size() > 1 || !groups.containsKey(WpsDocIcons.TYPE_HOME);
@@ -192,6 +195,65 @@ public final class MuyuWpsLauncherHelper {
 
         // Decorate each WPS BubbleTextView with its per-doc-type icon, stack badge, and click/long-press handlers
         decorateTaskbarIcons(taskbarView, groups);
+    }
+
+    private static volatile long sLastUnstashLogMs = 0L;
+
+    private static void ensureTaskbarUnstashed(Object controllers) {
+        try {
+            Object stashCtrl = getFieldOrByType(controllers, "taskbarStashController", "TaskbarStashController");
+            if (stashCtrl == null) return;
+            Object stashedObj = getField(stashCtrl, "mIsStashed");
+            if (!Boolean.TRUE.equals(stashedObj)) return;
+            Object imeObj = getField(stashCtrl, "mIsImeVisible");
+            if (Boolean.TRUE.equals(imeObj)) return;
+
+            Class<?> cls = stashCtrl.getClass();
+            boolean updated = false;
+            for (String flagName : new String[]{
+                    "FLAG_STASHED_IN_APP_AUTO",
+                    "FLAG_STASHED_IN_OVERVIEW_FOR_TRANSLUCENT_APP",
+                    "FLAG_STASHED_IN_APP_MANUAL"}) {
+                Field f = findField(cls, flagName);
+                if (f == null) continue;
+                Object fVal = f.get(null);
+                if (!(fVal instanceof Number)) continue;
+                long flagLong = ((Number) fVal).longValue();
+                for (Method m : cls.getMethods()) {
+                    if ("updateStateForFlag".equals(m.getName()) && m.getParameterTypes().length == 2
+                            && m.getParameterTypes()[1] == boolean.class) {
+                        Class<?> p0 = m.getParameterTypes()[0];
+                        if (p0 == long.class) {
+                            m.invoke(stashCtrl, flagLong, false);
+                            updated = true;
+                            break;
+                        } else if (p0 == int.class) {
+                            m.invoke(stashCtrl, (int) flagLong, false);
+                            updated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (updated) {
+                invokeNoArg(stashCtrl, "applyState");
+            }
+            for (Method m : cls.getMethods()) {
+                if ("updateAndAnimateTransientTaskbar".equals(m.getName())
+                        && m.getParameterTypes().length == 1
+                        && m.getParameterTypes()[0] == boolean.class) {
+                    m.invoke(stashCtrl, false);
+                    break;
+                }
+            }
+            long now = android.os.SystemClock.uptimeMillis();
+            if (now - sLastUnstashLogMs > 4000L) {
+                sLastUnstashLogMs = now;
+                Log.i(TAG, "Unstashed Desktop Taskbar while WPS is active");
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "ensureTaskbarUnstashed failed: " + e);
+        }
     }
 
     private static void decorateTaskbarIcons(View taskbarView, Map<String, List<WpsTaskEntry>> groups) {

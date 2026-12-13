@@ -177,8 +177,12 @@ public final class MuyuWpsLauncherHelper {
             desiredShown.add(group.get(0).groupTask);
         }
 
+        if (sActivePicker != null && sActivePicker.isShowing()) {
+            return;
+        }
         String newSig = sig.toString();
-        boolean needsCommit = !newSig.equals(sLastSignature) || !sameTaskIdList(shownTasks, desiredShown);
+        boolean needsCommit = !newSig.equals(sLastSignature)
+                || (shownTasks != null && !sameTaskIdList(shownTasks, desiredShown));
         if (needsCommit) {
             setField(recentCtrl, "shownTasks", desiredShown);
             invokeNoArg(viewCtrl, "commitRunningAppsToUI");

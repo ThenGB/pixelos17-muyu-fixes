@@ -129,12 +129,15 @@ public final class MuyuWpsMwHelper {
                     Rect bounds = getDesktopBounds(source);
                     if (bounds == null && WpsDesktopLaunch.WELCOME.equals(sourceClass)
                             && WpsDesktopLaunch.WORKSPACE.equals(targetClass)) {
-                        // Launching from Home (outside Desktop Mode): let MuyuWpsSysUiHelper
-                        // activate PixelOS Desktop Mode via DesktopTasksController cleanly.
+                        // Launching from Home (outside Desktop Mode): pre-seed 72% floating bounds
+                        // without forcing windowingMode so MuyuWpsSysUiHelper activates Desktop Mode
+                        // directly into 72% freeform (zero initial maximized flash).
                         if (options != null) {
-                            options.putAll(ActivityOptions.makeCustomAnimation(source, 0, 0).toBundle());
+                            ActivityOptions ao = ActivityOptions.makeCustomAnimation(source, 0, 0);
+                            ao.setLaunchBounds(defaultFreeformBounds(source));
+                            options.putAll(ao.toBundle());
                         }
-                        Log.i(TAG, "Deferring Welcome -> Workspace desktop entry to MuyuWpsSysUiHelper");
+                        Log.i(TAG, "Deferring Welcome -> Workspace desktop entry with pre-seeded 72% bounds");
                         return null;
                     }
                     if (bounds == null) {

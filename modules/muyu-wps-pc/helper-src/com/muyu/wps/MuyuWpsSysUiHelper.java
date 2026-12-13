@@ -532,6 +532,7 @@ public final class MuyuWpsSysUiHelper {
                         } else if (mode == WINDOWING_MODE_FREEFORM) {
                             sLastAutoMoveMs.remove(taskId);
                             clampOversizedFreeformTask(defaultDecor, taskOrganizer, taskId, info);
+                            trimDragResizeTopRightCorner(defaultDecor);
                             if (hasActiveCaptionController(defaultDecor)) {
                                 Handler h = getDecorHandler(defaultDecor);
                                 if (h == null) h = fallbackHandler;
@@ -785,6 +786,11 @@ public final class MuyuWpsSysUiHelper {
     }
 
     private static boolean moveTaskToDesktop(Object dtc, int taskId, String clsName) {
+        return moveTaskToDesktop(dtc, taskId, null, clsName);
+    }
+
+    private static boolean moveTaskToDesktop(Object dtc, int taskId,
+                                             ActivityManager.RunningTaskInfo info, String clsName) {
         try {
             ensureTxHandlesCached();
             Method moveMid = sCachedMoveToDeskMethod;
@@ -816,6 +822,26 @@ public final class MuyuWpsSysUiHelper {
                 sCachedTransitionSource = source;
             }
             Object wct = sCachedWctCtor.newInstance();
+            if (info != null && sCachedWctSetBounds != null) {
+                try {
+                    Rect[] bm = getTaskBoundsAndMax(info);
+                    Rect maxB = (bm != null && bm.length > 1) ? bm[1] : null;
+                    Object token = getTaskToken(info);
+                    if (maxB != null && maxB.width() >= 800 && maxB.height() >= 600 && token != null) {
+                        int statusH = 60;
+                        int navH = 121;
+                        int workW = maxB.width();
+                        int workH = Math.max(400, maxB.height() - statusH - navH);
+                        int w = ((int) (workW * 0.72f)) & ~1;
+                        int h = ((int) (workH * 0.72f)) & ~1;
+                        int left = (workW - w) / 2;
+                        int top = statusH + Math.max(0, (workH - h) / 2);
+                        Rect initBounds = new Rect(left, top, left + w, top + h);
+                        sCachedWctSetBounds.invoke(wct, token, initBounds);
+                        Log.i(TAG, "Pre-setting 72% freeform bounds " + initBounds + " in moveTaskToDesktop for task " + taskId);
+                    }
+                } catch (Throwable ignored) {}
+            }
             Object res = moveMid.invoke(dtc, taskId, wct, source, null, null, null);
             Log.i(TAG, "Auto-moved WPS task " + taskId + " (" + clsName + ") into Desktop freeform -> " + res);
             return Boolean.TRUE.equals(res);
@@ -1300,14 +1326,35 @@ public final class MuyuWpsSysUiHelper {
                     int did = didField.getInt(dr);
                     Object ds = dsField.get(dr);
                     if (ws != null && ct != null && ds != null) {
-                        for (Method m : ws.getClass().getMethods()) {
-                            if ("updateInputChannel".equals(m.getName()) && m.getParameterCount() == 7) {
-                                m.invoke(ws, ct, did, ds,
-                                        android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-                                        0x20000000, // PRIVATE_FLAG_TRUSTED_OVERLAY
-                                        0, trimmed);
-                                break;
+                        boolean updated = false;
+                        try {
+                            Class<?> paramsCls = Class.forName("android.view.WindowInputChannelParams");
+                            Object p = paramsCls.getConstructor().newInstance();
+                            paramsCls.getField("channelToken").set(p, ct);
+                            paramsCls.getField("displayId").set(p, did);
+                            paramsCls.getField("surface").set(p, ds);
+                            paramsCls.getField("flags").set(p, android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+                            paramsCls.getField("privateFlags").set(p, 0x20000000); // PRIVATE_FLAG_TRUSTED_OVERLAY
+                            paramsCls.getField("inputFeatures").set(p, 0);
+                            paramsCls.getField("region").set(p, trimmed);
+                            Method upd = ws.getClass().getMethod("updateInputChannel", paramsCls);
+                            upd.invoke(ws, p);
+                            updated = true;
+                        } catch (Throwable ignored) {}
+                        if (!updated) {
+                            for (Method m : ws.getClass().getMethods()) {
+                                if ("updateInputChannel".equals(m.getName()) && m.getParameterCount() == 7) {
+                                    m.invoke(ws, ct, did, ds,
+                                            android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                                            0x20000000,
+                                            0, trimmed);
+                                    updated = true;
+                                    break;
+                                }
                             }
+                        }
+                        if (updated) {
+                            Log.i(TAG, "Trimmed DragResizeInputListener top-right X zone for WPS taskW=" + taskW);
                         }
                     }
                 }
@@ -1336,6 +1383,11 @@ public final class MuyuWpsSysUiHelper {
             // 0. Carve out top-right interior 64x64 corner from DragResizeInputListener so
             //    WPS modal/main X close buttons are never stolen by Android's corner resize hitbox.
             trimDragResizeTopRightCorner(defaultDecor);
+            if (handler != null) {
+                final Object decorRefForTrim = defaultDecor;
+                handler.postDelayed(() -> trimDragResizeTopRightCorner(decorRefForTrim), 80L);
+                handler.postDelayed(() -> trimDragResizeTopRightCorner(decorRefForTrim), 250L);
+            }
 
             // 1. Wrap CaptionController.windowDecorViewHostSupplier & captionViewHost and hide surface
             // (destroying captionController triggers an infinite 12ms onInsetsChanged -> relayout loop!).
@@ -1524,7 +1576,7 @@ public final class MuyuWpsSysUiHelper {
         }
         sLastAutoMoveMs.put(taskId, now);
         fallbackHandler.postAtFrontOfQueue(() -> {
-            boolean ok = moveTaskToDesktop(desktopTasksController, taskId, clsName);
+            boolean ok = moveTaskToDesktop(desktopTasksController, taskId, info, clsName);
             if (!ok) {
                 // Allow rapid retry (150ms) when WMShell was mid-transition instead of waiting 2s.
                 sLastAutoMoveMs.put(taskId, android.os.SystemClock.uptimeMillis() - AUTO_MOVE_COOLDOWN_MS + 150L);

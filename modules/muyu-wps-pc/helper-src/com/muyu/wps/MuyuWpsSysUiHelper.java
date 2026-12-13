@@ -530,6 +530,7 @@ public final class MuyuWpsSysUiHelper {
                     }
                 } catch (Throwable ignored) {}
                 if (hasWps) {
+                    ensureDesktopModeActiveForVisibleWps(taskOrganizer, desktopTasksController, fallbackHandler);
                     ensureGuardScheduled(hasFullscreenWps ? 150L : 400L);
                 }
             }
@@ -614,6 +615,10 @@ public final class MuyuWpsSysUiHelper {
     private static volatile Method sCachedTxClose;
     private static volatile Method sCachedMoveToDeskMethod;
     private static volatile Object sCachedTransitionSource;
+    private static volatile Method sCachedGetRunningTasksMethod;
+    private static volatile Method sCachedActivateDeskMethod;
+    private static volatile Object sCachedEnterReason;
+    private static volatile long sLastDeskReactivateMs = 0L;
 
     private static void ensureDecorFieldsCached(Class<?> decorCls) {
         if (sCachedDecorCls == decorCls) return;
@@ -746,6 +751,141 @@ public final class MuyuWpsSysUiHelper {
         }
             return false;
     }
+    private static boolean isTaskVisible(ActivityManager.RunningTaskInfo info) {
+        if (info == null) return false;
+        try {
+            Field f = findField(info.getClass(), "isVisible");
+            if (f != null) {
+                f.setAccessible(true);
+                return Boolean.TRUE.equals(f.get(info));
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static int getTaskParentId(ActivityManager.RunningTaskInfo info) {
+        if (info == null) return -1;
+        try {
+            Field f = findField(info.getClass(), "parentTaskId");
+            if (f != null) {
+                f.setAccessible(true);
+                return f.getInt(info);
+            }
+        } catch (Throwable ignored) {}
+        return -1;
+    }
+
+    private static void ensureDesktopModeActiveForVisibleWps(Object taskOrganizer,
+                                                             Object desktopTasksController,
+                                                             Handler fallbackHandler) {
+        if (taskOrganizer == null || desktopTasksController == null) return;
+        try {
+            Method getTasks = sCachedGetRunningTasksMethod;
+            if (getTasks == null) {
+                getTasks = findMethod(taskOrganizer.getClass(), "getRunningTasks", int.class);
+                if (getTasks != null) {
+                    getTasks.setAccessible(true);
+                    sCachedGetRunningTasksMethod = getTasks;
+                }
+            }
+            if (getTasks == null) return;
+            Object raw = getTasks.invoke(taskOrganizer, 0);
+            if (!(raw instanceof java.util.List<?>)) return;
+            java.util.List<?> tasks = (java.util.List<?>) raw;
+
+            int visibleWpsFreeformId = -1;
+            int visibleWpsDeskId = -1;
+            String visibleWpsCls = null;
+            boolean desktopWallpaperVisible = false;
+            boolean homeVisible = false;
+
+            for (Object item : tasks) {
+                if (!(item instanceof ActivityManager.RunningTaskInfo)) continue;
+                ActivityManager.RunningTaskInfo ti = (ActivityManager.RunningTaskInfo) item;
+                if (!isTaskVisible(ti)) continue;
+                ComponentName c = ti.topActivity != null ? ti.topActivity : ti.baseActivity;
+                if (c == null) continue;
+                String pkg = c.getPackageName();
+                String cls = c.getClassName();
+                if ("com.android.wm.shell.desktopmode.DesktopWallpaperActivity".equals(cls)) {
+                    desktopWallpaperVisible = true;
+                } else if (cls != null && (cls.contains("Launcher") || cls.contains("HomeActivity"))) {
+                    homeVisible = true;
+                } else if (WPS_PACKAGE.equals(pkg)
+                        && (WPS_WORKSPACE.equals(cls) || WPS_DIALOG.equals(cls))) {
+                    int mode = getTaskWindowingMode(ti);
+                    if (mode == WINDOWING_MODE_FREEFORM && visibleWpsFreeformId < 0) {
+                        visibleWpsFreeformId = ti.id;
+                        visibleWpsDeskId = getTaskParentId(ti);
+                        visibleWpsCls = cls;
+                    }
+                }
+            }
+
+            if (visibleWpsFreeformId > 0 && (!desktopWallpaperVisible || homeVisible)) {
+                long now = android.os.SystemClock.uptimeMillis();
+                if (now - sLastDeskReactivateMs < 1500L) return;
+                sLastDeskReactivateMs = now;
+                final int wpsId = visibleWpsFreeformId;
+                final int deskId = visibleWpsDeskId;
+                final String wpsCls = visibleWpsCls;
+                Log.i(TAG, "Desktop Mode exited behind visible WPS task " + wpsId
+                        + " (deskId=" + deskId + ", wallpaperVis=" + desktopWallpaperVisible
+                        + ", homeVis=" + homeVisible + "); reactivating Desk");
+                fallbackHandler.postAtFrontOfQueue(() -> {
+                    boolean ok = false;
+                    if (deskId > 0) {
+                        ok = activateDesk(desktopTasksController, deskId, wpsId);
+                    }
+                    if (!ok) {
+                        moveTaskToDesktop(desktopTasksController, wpsId, wpsCls);
+                    }
+                });
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "ensureDesktopModeActiveForVisibleWps failed: " + e);
+        }
+    }
+
+    private static boolean activateDesk(Object dtc, int deskId, int wpsTaskId) {
+        try {
+            Method m = sCachedActivateDeskMethod;
+            if (m == null) {
+                for (Method cand : dtc.getClass().getDeclaredMethods()) {
+                    if ("activateDesk".equals(cand.getName()) && cand.getParameterTypes().length == 5) {
+                        cand.setAccessible(true);
+                        m = cand;
+                        sCachedActivateDeskMethod = cand;
+                        break;
+                    }
+                }
+            }
+            if (m == null) return false;
+            Object reason = sCachedEnterReason;
+            if (reason == null) {
+                Class<?> reasonCls = m.getParameterTypes()[4];
+                Object[] constants = reasonCls.getEnumConstants();
+                if (constants != null && constants.length > 0) {
+                    reason = constants[0];
+                    for (Object c : constants) {
+                        String n = c.toString();
+                        if ("APP_FREEFORM_INTENT".equals(n) || "UNKNOWN_ENTER".equals(n) || "UNKNOWN".equals(n)) {
+                            reason = c;
+                            break;
+                        }
+                    }
+                    sCachedEnterReason = reason;
+                }
+            }
+            m.invoke(dtc, deskId, 0, null, Integer.valueOf(wpsTaskId), reason);
+            Log.i(TAG, "Reactivated Desktop desk " + deskId + " for WPS task " + wpsTaskId);
+            return true;
+        } catch (Throwable e) {
+            Log.w(TAG, "activateDesk failed for desk " + deskId + ": " + e);
+            return false;
+        }
+    }
+
     private static void ensureTxHandlesCached() throws Exception {
         if (sCachedWctCtor != null && sCachedTxCtor != null) return;
         Class<?> wctCls = Class.forName("android.window.WindowContainerTransaction");

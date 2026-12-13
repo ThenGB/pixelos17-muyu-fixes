@@ -1370,136 +1370,94 @@ public final class MuyuWpsSysUiHelper {
         }
     }
 
-    private static final java.util.concurrent.ConcurrentHashMap<Integer, String> sTrimDiagLogged =
+    private static final java.util.concurrent.ConcurrentHashMap<Integer, String> sLastTrimmedDragKey =
             new java.util.concurrent.ConcurrentHashMap<>();
 
-    private static void logTrimDiagOnce(int taskId, String msg) {
-        if (!msg.equals(sTrimDiagLogged.put(taskId, msg))) {
-            Log.i(TAG, "trimDragResize[task=" + taskId + "]: " + msg);
-        }
+    private static void trimDragResizeTopRightCorner(Object defaultDecor) {
+        trimDragResizeTopRightCorner(defaultDecor, false);
     }
 
-    private static void trimDragResizeTopRightCorner(Object defaultDecor) {
+    private static void trimDragResizeTopRightCorner(Object defaultDecor, boolean force) {
         try {
             ActivityManager.RunningTaskInfo info = getDecorTaskInfo(defaultDecor);
-            int taskId = info != null ? getTaskId(info) : -1;
-            Field drField = findField(defaultDecor.getClass(), "dragResizeListener");
-            if (drField == null) drField = findField(defaultDecor.getClass(), "mDragResizeListener");
-            if (drField == null) {
-                logTrimDiagOnce(taskId, "no dragResizeListener field on " + defaultDecor.getClass().getName());
-                return;
-            }
-            drField.setAccessible(true);
-            Object dr = drField.get(defaultDecor);
-            if (dr == null) {
-                logTrimDiagOnce(taskId, "dragResizeListener is null on " + defaultDecor.getClass().getSimpleName());
-                return;
-            }
-
             if (info == null) return;
+            int taskId = getTaskId(info);
             Rect[] bm = getTaskBoundsAndMax(info);
             Rect bounds = (bm != null && bm.length > 0) ? bm[0] : null;
-            if (bounds == null || bounds.width() < 160 || bounds.height() < 160) {
-                logTrimDiagOnce(taskId, "invalid bounds=" + bounds);
-                return;
-            }
-            int taskW = bounds.width();
+            if (bounds == null || bounds.width() < 160 || bounds.height() < 160) return;
+
+            Field drField = findField(defaultDecor.getClass(), "dragResizeListener");
+            if (drField == null) drField = findField(defaultDecor.getClass(), "mDragResizeListener");
+            if (drField == null) return;
+            drField.setAccessible(true);
+            Object dr = drField.get(defaultDecor);
+            if (dr == null) return;
 
             Field trField = findField(dr.getClass(), "mTouchRegion");
-            if (trField == null) {
-                logTrimDiagOnce(taskId, "no mTouchRegion field on " + dr.getClass().getName());
-                return;
-            }
+            if (trField == null) return;
             trField.setAccessible(true);
             Region touchRegion = (Region) trField.get(dr);
-            if (touchRegion == null || touchRegion.isEmpty()) {
-                logTrimDiagOnce(taskId, "mTouchRegion empty/null");
-                return;
-            }
+            if (touchRegion == null || touchRegion.isEmpty()) return;
 
-            // Check if mTouchRegion intersects the interior top-right 96x64 WPS window control zone
-            // (X / Maximize / Minimize buttons). Outer corner outside task bounds stays resizable.
-            Rect cutout = new Rect(Math.max(0, taskW - 96), 0, taskW, 64);
-            Region overlap = new Region(touchRegion);
-            if (!overlap.op(cutout, Region.Op.INTERSECT) || overlap.isEmpty()) {
-                logTrimDiagOnce(taskId, "no overlap: taskW=" + taskW + " trBounds=" + touchRegion.getBounds());
-                return;
-            }
-            {
-                // Mutate mTouchRegion in place (final field shared with mInputEventReceiver.mTouchRegion)
-                touchRegion.op(cutout, Region.Op.DIFFERENCE);
+            // DragResizeInputListener.setGeometry() sends mTouchRegion (including the 52x52
+            // interior corners that overlap WPS's top-right X button) to InputFlinger, then
+            // subtracts Rect(0, 0, taskW, taskH) from mTouchRegion for TaskInputSink.
+            // Re-applying this exterior-only mTouchRegion to updateInputChannel removes the
+            // interior corner overlap while preserving all outer edge & corner drag-resize handles.
+            String key = System.identityHashCode(dr) + ":" + bounds.width() + "x" + bounds.height()
+                    + ":" + touchRegion.getBounds().toShortString();
+            String prevKey = sLastTrimmedDragKey.get(taskId);
+            if (!force && key.equals(prevKey)) return;
 
-                Field wsField = findField(dr.getClass(), "mWindowSession");
-                Field ierField = findField(dr.getClass(), "mInputEventReceiver");
-                Field ctField = findField(dr.getClass(), "mClientToken");
-                Field didField = findField(dr.getClass(), "mDisplayId");
-                Field dsField = findField(dr.getClass(), "mDecorationSurface");
-                if (wsField != null && didField != null && dsField != null) {
-                    wsField.setAccessible(true);
-                    didField.setAccessible(true);
-                    dsField.setAccessible(true);
-                    Object ws = wsField.get(dr);
-                    int did = didField.getInt(dr);
-                    Object ds = dsField.get(dr);
-                    Object token = null;
-                    if (ierField != null) {
-                        ierField.setAccessible(true);
-                        Object ier = ierField.get(dr);
-                        if (ier != null) {
-                            Method getTok = findMethod(ier.getClass(), "getToken");
-                            if (getTok != null) {
-                                getTok.setAccessible(true);
-                                token = getTok.invoke(ier);
-                            }
-                        }
-                    }
-                    if (token == null && ctField != null) {
-                        ctField.setAccessible(true);
-                        token = ctField.get(dr);
-                    }
-                    if (ws == null || token == null || ds == null) {
-                        logTrimDiagOnce(taskId, "null handle: ws=" + (ws != null)
-                                + " token=" + (token != null) + " ds=" + (ds != null));
-                    } else {
-                        boolean updated = false;
-                        try {
-                            Class<?> paramsCls = Class.forName("android.view.WindowInputChannelParams");
-                            Object p = paramsCls.getConstructor().newInstance();
-                            paramsCls.getField("channelToken").set(p, token);
-                            paramsCls.getField("displayId").set(p, did);
-                            paramsCls.getField("surface").set(p, ds);
-                            paramsCls.getField("flags").set(p, android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
-                            paramsCls.getField("privateFlags").set(p, 0x20000000); // PRIVATE_FLAG_TRUSTED_OVERLAY
-                            paramsCls.getField("inputFeatures").set(p, 0);
-                            paramsCls.getField("region").set(p, touchRegion);
-                            Method upd = ws.getClass().getMethod("updateInputChannel", paramsCls);
-                            upd.invoke(ws, p);
-                            updated = true;
-                        } catch (Throwable t) {
-                            Log.w(TAG, "updateInputChannel(Params) failed: " + t);
-                        }
-                        if (!updated) {
-                            for (Method m : ws.getClass().getMethods()) {
-                                if ("updateInputChannel".equals(m.getName()) && m.getParameterCount() == 7) {
-                                    m.invoke(ws, token, did, ds,
-                                            android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-                                            0x20000000,
-                                            0, touchRegion);
-                                    updated = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (updated) {
-                            Log.i(TAG, "Trimmed DragResizeInputListener top-right X zone for WPS taskW=" + taskW);
-                        }
+            Region exterior = new Region(touchRegion);
+            exterior.op(new Rect(0, 0, bounds.width(), bounds.height()), Region.Op.DIFFERENCE);
+            if (exterior.isEmpty()) return;
+
+            Field wsField = findField(dr.getClass(), "mWindowSession");
+            Field ierField = findField(dr.getClass(), "mInputEventReceiver");
+            Field ctField = findField(dr.getClass(), "mClientToken");
+            Field didField = findField(dr.getClass(), "mDisplayId");
+            Field dsField = findField(dr.getClass(), "mDecorationSurface");
+            if (wsField == null || didField == null || dsField == null) return;
+            wsField.setAccessible(true);
+            didField.setAccessible(true);
+            dsField.setAccessible(true);
+            Object ws = wsField.get(dr);
+            int did = didField.getInt(dr);
+            Object ds = dsField.get(dr);
+            Object token = null;
+            if (ierField != null) {
+                ierField.setAccessible(true);
+                Object ier = ierField.get(dr);
+                if (ier != null) {
+                    Method getTok = findMethod(ier.getClass(), "getToken");
+                    if (getTok != null) {
+                        getTok.setAccessible(true);
+                        token = getTok.invoke(ier);
                     }
                 }
-                Method updSink = findMethod(dr.getClass(), "updateSinkInputChannel", Region.class);
-                if (updSink != null) {
-                    updSink.setAccessible(true);
-                    updSink.invoke(dr, touchRegion);
-                }
+            }
+            if (token == null && ctField != null) {
+                ctField.setAccessible(true);
+                token = ctField.get(dr);
+            }
+            if (ws == null || token == null || ds == null) return;
+
+            Class<?> paramsCls = Class.forName("android.view.WindowInputChannelParams");
+            Object p = paramsCls.getConstructor().newInstance();
+            paramsCls.getField("channelToken").set(p, token);
+            paramsCls.getField("displayId").set(p, did);
+            paramsCls.getField("surface").set(p, ds);
+            paramsCls.getField("flags").set(p, android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+            paramsCls.getField("privateFlags").set(p, 0x20000000); // PRIVATE_FLAG_TRUSTED_OVERLAY
+            paramsCls.getField("inputFeatures").set(p, 0);
+            paramsCls.getField("region").set(p, exterior);
+            Method upd = ws.getClass().getMethod("updateInputChannel", paramsCls);
+            upd.invoke(ws, p);
+            sLastTrimmedDragKey.put(taskId, key);
+            if (!key.equals(prevKey)) {
+                Log.i(TAG, "Trimmed DragResizeInputListener interior corners for WPS task "
+                        + taskId + " (" + bounds.width() + "x" + bounds.height() + ")");
             }
         } catch (Throwable e) {
             Log.w(TAG, "trimDragResizeTopRightCorner failed: " + e);
@@ -1519,11 +1477,12 @@ public final class MuyuWpsSysUiHelper {
 
             // 0. Carve out top-right interior 64x64 corner from DragResizeInputListener so
             //    WPS modal/main X close buttons are never stolen by Android's corner resize hitbox.
+            boolean firstTrimForTask = !sLastTrimmedDragKey.containsKey(taskId);
             trimDragResizeTopRightCorner(defaultDecor);
-            if (handler != null) {
+            if (firstTrimForTask && handler != null) {
                 final Object decorRefForTrim = defaultDecor;
-                handler.postDelayed(() -> trimDragResizeTopRightCorner(decorRefForTrim), 80L);
-                handler.postDelayed(() -> trimDragResizeTopRightCorner(decorRefForTrim), 250L);
+                handler.postDelayed(() -> trimDragResizeTopRightCorner(decorRefForTrim, true), 150L);
+                handler.postDelayed(() -> trimDragResizeTopRightCorner(decorRefForTrim, true), 450L);
             }
 
             // 1. Wrap CaptionController.windowDecorViewHostSupplier & captionViewHost and hide surface

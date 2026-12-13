@@ -129,12 +129,57 @@ static bool forward_sysui_drag(const char *verb, int task, int dx, int dy) {
 }
 static char g_mw_size[24] = "";
 
-static bool peer_with_uid(int client, uid_t uid, pid_t *pid) {
+static int64_t g_last_uid_refresh_ms = 0;
+
+static uid_t lookup_package_uid(const char *pkg) {
+    FILE *fp = fopen("/data/system/packages.list", "r");
+    if (!fp) return static_cast<uid_t>(-1);
+    char line[512];
+    size_t pkg_len = strlen(pkg);
+    uid_t found = static_cast<uid_t>(-1);
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, pkg, pkg_len) == 0 && (line[pkg_len] == ' ' || line[pkg_len] == '\t')) {
+            char *end = nullptr;
+            unsigned long uid = strtoul(line + pkg_len + 1, &end, 10);
+            if (end && end != line + pkg_len + 1 && uid >= 10000 && uid < static_cast<uid_t>(-1)) {
+                found = static_cast<uid_t>(uid);
+                break;
+            }
+        }
+    }
+    fclose(fp);
+    return found;
+}
+
+static void refresh_trusted_uids(bool force) {
+    int64_t now = monotonic_ms();
+    if (!force && g_launcher_uid != static_cast<uid_t>(-1) && g_rdp_uid != static_cast<uid_t>(-1)) {
+        return;
+    }
+    if (force && g_last_uid_refresh_ms > 0 && (now - g_last_uid_refresh_ms) < 1000) {
+        return;
+    }
+    g_last_uid_refresh_ms = now;
+    uid_t l = lookup_package_uid("com.xiaomi.wpslauncher");
+    uid_t r = lookup_package_uid("com.xiaomi.mslgrdp");
+    if (l != static_cast<uid_t>(-1) && l != g_launcher_uid) {
+        g_launcher_uid = l;
+        LOGI("Resolved com.xiaomi.wpslauncher uid=%u from packages.list", g_launcher_uid);
+    }
+    if (r != static_cast<uid_t>(-1) && r != g_rdp_uid) {
+        g_rdp_uid = r;
+        LOGI("Resolved com.xiaomi.mslgrdp uid=%u from packages.list", g_rdp_uid);
+    }
+}
+
+static bool peer_with_uid(int client, uid_t &uid_ref, pid_t *pid) {
     struct ucred peer = {};
     socklen_t len = sizeof(peer);
-    if (uid == static_cast<uid_t>(-1)
-            || getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0
-            || peer.uid != uid) return false;
+    if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0) return false;
+    if (uid_ref == static_cast<uid_t>(-1) || peer.uid != uid_ref) {
+        refresh_trusted_uids(true);
+    }
+    if (uid_ref == static_cast<uid_t>(-1) || peer.uid != uid_ref) return false;
     *pid = peer.pid;
     return true;
 }
@@ -1051,8 +1096,12 @@ static bool is_trusted_prop_peer(int client) {
     struct ucred peer = {};
     socklen_t len = sizeof(peer);
     if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0) return false;
-    return peer.uid == 0 || peer.uid == g_app_uid
-            || (g_launcher_uid != static_cast<uid_t>(-1) && peer.uid == g_launcher_uid)
+    if (peer.uid == 0 || peer.uid == g_app_uid) return true;
+    if ((g_launcher_uid == static_cast<uid_t>(-1) || peer.uid != g_launcher_uid)
+            && (g_rdp_uid == static_cast<uid_t>(-1) || peer.uid != g_rdp_uid)) {
+        refresh_trusted_uids(true);
+    }
+    return (g_launcher_uid != static_cast<uid_t>(-1) && peer.uid == g_launcher_uid)
             || (g_rdp_uid != static_cast<uid_t>(-1) && peer.uid == g_rdp_uid);
 }
 
@@ -1122,7 +1171,9 @@ int main(int argc, char **argv) {
             g_rdp_uid = static_cast<uid_t>(uid);
         }
     }
-    LOGI("muyu_mslgd starting (app_uid=%u)", g_app_uid);
+    refresh_trusted_uids(false);
+    LOGI("muyu_mslgd starting (app_uid=%u launcher_uid=%u rdp_uid=%u)",
+         g_app_uid, g_launcher_uid, g_rdp_uid);
 
     signal(SIGPIPE, SIG_IGN);
 

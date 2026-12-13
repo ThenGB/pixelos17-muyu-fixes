@@ -191,6 +191,10 @@ log() {
 
     # 8. Launch the root control daemon and its unprivileged Xwayland monitor.
     install -m 0644 "$MODDIR/files/desktop_window_state.py" "$ROOTFS/etc/muyu-wps-desktop-window.py"
+    if [ -f "$MODDIR/files/libmuyu_wps_hook.so" ]; then
+        install -m 0755 "$MODDIR/files/libmuyu_wps_hook.so" "$ROOTFS/etc/libmuyu_wps_hook.so"
+        printf '/etc/libmuyu_wps_hook.so\n' > "$ROOTFS/etc/ld.so.preload"
+    fi
     pkill -x muyu_mslgd 2>/dev/null || true
     WPS_UID=$(cmd package list packages -U --user 0 com.xiaomi.wpslauncher |
         sed -n 's/^package:com\.xiaomi\.wpslauncher uid:\([0-9][0-9]*\)$/\1/p')

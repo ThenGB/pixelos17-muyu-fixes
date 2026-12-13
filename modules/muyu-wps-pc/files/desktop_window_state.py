@@ -16,6 +16,28 @@ X11.XOpenDisplay.restype = Pointer
 X11.XFree.argtypes = [Pointer]
 
 
+class XWindowAttributes(c.Structure):
+    _fields_ = [
+        ("x", c.c_int), ("y", c.c_int), ("width", c.c_int), ("height", c.c_int),
+        ("border_width", c.c_int), ("depth", c.c_int), ("visual", Pointer),
+        ("root", Window), ("c_class", c.c_int), ("bit_gravity", c.c_int),
+        ("win_gravity", c.c_int), ("backing_store", c.c_int),
+        ("backing_planes", Window), ("backing_pixel", Window),
+        ("save_under", c.c_int), ("colormap", Window), ("map_installed", c.c_int),
+        ("map_state", c.c_int), ("all_event_masks", c.c_long),
+        ("your_event_mask", c.c_long), ("do_not_propagate_mask", c.c_long),
+        ("override_redirect", c.c_int), ("screen", Pointer),
+    ]
+
+
+class XClientMessageEvent(c.Structure):
+    _fields_ = [
+        ("type", c.c_int), ("serial", c.c_ulong), ("send_event", c.c_int),
+        ("display", Pointer), ("window", Window), ("message_type", Window),
+        ("format", c.c_int), ("data", c.c_long * 5),
+    ]
+
+
 def bind(name, result, *args):
     method = getattr(X11, name)
     method.restype = result
@@ -36,7 +58,8 @@ pending = bind("XPending", Integer)
 next_event = bind("XNextEvent", Integer, Pointer)
 move_resize = bind("XMoveResizeWindow", Integer, Window, Integer, Integer, UInt, UInt)
 flush = bind("XFlush", Integer)
-raise_window = bind("XRaiseWindow", Integer, Window)
+get_attributes = bind("XGetWindowAttributes", Integer, Window, c.POINTER(XWindowAttributes))
+send_event = bind("XSendEvent", Integer, Window, Integer, c.c_long, Pointer)
 SUBSTRUCTURE_NOTIFY = 1 << 19
 PROPERTY_CHANGE = 1 << 22
 get_geometry = bind("XGetGeometry", Integer, Window, c.POINTER(Window),
@@ -81,6 +104,18 @@ def geom(display, window):
     return 0, 0
 
 
+def is_viewable_top(display, window):
+    attrs = XWindowAttributes()
+    if not get_attributes(display, window, c.byref(attrs)):
+        return False
+    return attrs.map_state == 2 and attrs.override_redirect == 0
+
+
+def is_maximized_flags(flags, keys):
+    return (keys["_NET_WM_STATE_MAXIMIZED_HORZ"] in flags
+            and keys["_NET_WM_STATE_MAXIMIZED_VERT"] in flags)
+
+
 def scan_wps_windows(display, root, keys):
     active_prop = read_property(display, root, keys["_NET_ACTIVE_WINDOW"])
     active_win = active_prop[0] if active_prop else 0
@@ -99,22 +134,26 @@ def scan_wps_windows(display, root, keys):
                 continue
             if keys["_NET_WM_WINDOW_TYPE_DIALOG"] in types or keys["_NET_WM_WINDOW_TYPE_SPLASH"] in types:
                 continue
+            if not is_viewable_top(display, window):
+                continue
+            if read_property(display, window, keys["WM_TRANSIENT_FOR"]):
+                continue
             select_input(display, window, PROPERTY_CHANGE | SUBSTRUCTURE_NOTIFY)
             w, h = geom(display, window)
-            size = w * h
-            if w >= 400 and h >= 300:
-                raw_title = read_property(display, window, keys["_NET_WM_NAME"])
-                if not raw_title:
-                    raw_title = read_property(display, window, keys["WM_NAME"])
-                title = raw_title.decode("utf-8", errors="ignore").strip() if isinstance(raw_title, bytes) else ""
-                if title:
-                    is_active = 1 if (window == active_win or frame == active_win) else 0
-                    windows.append((window, w, h, is_active, title))
-            is_active_win = (window == active_win or frame == active_win)
-            score = size + (100_000_000 if is_active_win else 0)
+            if w < 400 or h < 300:
+                continue
+            raw_title = read_property(display, window, keys["_NET_WM_NAME"])
+            if not raw_title:
+                raw_title = read_property(display, window, keys["WM_NAME"])
+            title = raw_title.decode("utf-8", errors="ignore").strip() if isinstance(raw_title, bytes) else ""
+            if not title:
+                continue
+            is_active = 1 if (window == active_win or frame == active_win) else 0
+            flags = read_property(display, window, keys["_NET_WM_STATE"]) or []
+            windows.append((window, w, h, is_active, title, flags))
+            score = (w * h) + (100_000_000 if is_active else 0)
             if score > best:
                 best = score
-                flags = read_property(display, window, keys["_NET_WM_STATE"]) or []
                 selected = (window, flags)
     return selected, windows
 
@@ -132,7 +171,7 @@ def publish_prop(key, value):
 
 def format_titles(windows):
     parts = []
-    for xid, w, h, is_active, title in windows:
+    for xid, w, h, is_active, title, _flags in windows:
         enc = urllib.parse.quote(title[:160], safe="")
         parts.append(f"{xid:x}:{w}x{h}:{is_active}:{enc}")
     return "|".join(parts)[:1900]
@@ -150,85 +189,45 @@ def subscribe():
         return None
 
 
-_XTST = None
-
-
-def _find_merge_frames(display):
-    root = root_window(display)
-    src_frame = None
-    dst_frame = None
-    src_y = 0
-    for frame in children(display, root):
-        r, x, y, w, h, border, depth = Window(), Integer(), Integer(), UInt(), UInt(), UInt(), UInt()
-        if not get_geometry(display, frame, c.byref(r), c.byref(x), c.byref(y),
-                            c.byref(w), c.byref(h), c.byref(border), c.byref(depth)):
-            continue
-        if w.value < 320 or h.value < 240:
-            continue
-        if y.value >= 120:
-            src_frame = frame
-            src_y = y.value
-        elif y.value <= 40:
-            dst_frame = frame
-    return src_frame, src_y, dst_frame
-
-
-def perform_merge_tab(display, args_bytes):
-    global _XTST
+def perform_merge_tab(display, root, keys, args_bytes):
     parts = args_bytes.split()
-    try:
-        if len(parts) >= 5:
-            sx, sy_local, dx, dy, y_off = (int(p) for p in parts[:5])
-        else:
-            sx, sy_abs, dx, dy = (int(p) for p in parts[:4])
-            y_off = 240
-            sy_local = max(36, sy_abs - y_off)
-    except ValueError:
+    src_w = src_h = dst_w = dst_h = 0
+    if len(parts) >= 4:
+        try:
+            src_w, src_h, dst_w, dst_h = (int(p) for p in parts[:4])
+        except ValueError:
+            pass
+    _selected, windows = scan_wps_windows(display, root, keys)
+    if len(windows) < 2:
         return
-    try:
-        if _XTST is None:
-            _XTST = c.CDLL("libXtst.so.6")
-            _XTST.XTestFakeMotionEvent.argtypes = [Pointer, Integer, Integer, Integer, c.c_ulong]
-            _XTST.XTestFakeButtonEvent.argtypes = [Pointer, UInt, Integer, c.c_ulong]
-    except OSError:
-        return
-    # Ensure any stuck X11 mouse button 1 from the Android touch gesture is released first
-    _XTST.XTestFakeButtonEvent(display, 1, 0, 0)
-    flush(display)
-
-    # Poll up to 600ms for Weston RAIL SNAP to actually shift the source frame down
-    src_frame, actual_y, dst_frame = None, y_off, None
-    for _ in range(24):
-        src_frame, found_y, dst_frame = _find_merge_frames(display)
-        if src_frame is not None and dst_frame is not None:
-            actual_y = found_y
+    src_xid = 0
+    for xid, _w, _h, is_active, _title, _flags in windows:
+        if is_active:
+            src_xid = xid
             break
-        time.sleep(0.025)
-
-    # Stack dst below src so dst's tab bar (y=0..90) is 100% unobstructed while src sits at y=actual_y
-    if dst_frame is not None:
-        raise_window(display, dst_frame)
-    if src_frame is not None:
-        raise_window(display, src_frame)
-    flush(display)
-    time.sleep(0.08)
-
-    start_y = actual_y + sy_local
-    _XTST.XTestFakeMotionEvent(display, -1, sx, start_y, 0)
-    flush(display)
-    time.sleep(0.06)
-    _XTST.XTestFakeButtonEvent(display, 1, 1, 0)
-    flush(display)
-    time.sleep(0.14)
-    steps = 24
-    for i in range(1, steps + 1):
-        nx = sx + (dx - sx) * i // steps
-        ny = start_y + (dy - start_y) * i // steps
-        _XTST.XTestFakeMotionEvent(display, -1, nx, ny, 0)
-        flush(display)
-        time.sleep(0.016)
-    time.sleep(0.22)
-    _XTST.XTestFakeButtonEvent(display, 1, 0, 0)
+    if not src_xid and src_w > 0 and src_h > 0:
+        for xid, w, h, _act, _title, _flags in windows:
+            if abs(w - src_w) <= 8 and abs(h - src_h) <= 8:
+                src_xid = xid
+                break
+    if not src_xid:
+        src_xid = windows[-1][0]
+    dst_xid = 0
+    for xid, w, h, _act, _title, _flags in windows:
+        if xid == src_xid:
+            continue
+        if dst_w > 0 and dst_h > 0 and abs(w - dst_w) <= 8 and abs(h - dst_h) <= 8:
+            dst_xid = xid
+            break
+    if not dst_xid:
+        for xid, _w, _h, _act, _title, _flags in windows:
+            if xid != src_xid:
+                dst_xid = xid
+                break
+    if not src_xid or not dst_xid:
+        return
+    ev = XClientMessageEvent(33, 0, 1, display, src_xid, keys["_MUYU_MERGE_TAB"], 32, (dst_xid, 0, 0, 0, 0))
+    send_event(display, src_xid, 0, 0, c.byref(ev))
     flush(display)
 
 
@@ -255,14 +254,16 @@ def main():
     X11.XSetErrorHandler(error_handler)
     names = ("WM_CLASS", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_NORMAL",
              "_NET_WM_WINDOW_TYPE_DIALOG", "_NET_WM_WINDOW_TYPE_SPLASH",
-             "_NET_WM_NAME", "WM_NAME", "_NET_ACTIVE_WINDOW",
-             "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT")
+             "WM_TRANSIENT_FOR", "_NET_WM_NAME", "WM_NAME", "_NET_ACTIVE_WINDOW",
+             "_MUYU_MERGE_TAB", "_NET_WM_STATE",
+             "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_MAXIMIZED_VERT")
     keys = {name: atom(display, name.encode("ascii"), 0) for name in names}
     root = root_window(display)
     select_input(display, root, SUBSTRUCTURE_NOTIFY | PROPERTY_CHANGE)
     fd = connection_number(display)
     event = (c.c_long * 24)()
     previous = None
+    max_win = None
     prev_titles = None
     subscription = None
     viewport = b""
@@ -271,15 +272,34 @@ def main():
     while True:
         selected, windows = scan_wps_windows(display, root, keys)
         state = "unknown"
+        window = None
         if selected is not None:
             window, flags = selected
-            state = "maximized" if all(keys[name] in flags for name in names[-2:]) else "restored"
+            state = "maximized" if is_maximized_flags(flags, keys) else "restored"
+            if previous == "maximized" and state == "restored":
+                if max_win is not None and window != max_win:
+                    for wxid, _w, _h, _act, _t, wflags in windows:
+                        if wxid == max_win and is_maximized_flags(wflags, keys):
+                            window = max_win
+                            state = "maximized"
+                            break
+                elif window == max_win:
+                    time.sleep(0.15)
+                    recheck = read_property(display, window, keys["_NET_WM_STATE"]) or []
+                    if is_maximized_flags(recheck, keys):
+                        state = "maximized"
+        if state == "maximized":
+            max_win = window
+        elif state == "unknown":
+            max_win = None
         if state != previous and publish_prop("sys.mslg.desktop_state", state):
             previous = state
+            if state != "maximized":
+                max_win = None
         encoded_titles = format_titles(windows)
         if encoded_titles != prev_titles and publish_prop("sys.mslg.wps_titles", encoded_titles):
             prev_titles = encoded_titles
-        if state == "restored" and viewport and selected is not None:
+        if state == "restored" and viewport and selected is not None and window is not None:
             target = (window, viewport)
             if fitted != target:
                 fit_restored_window(display, *target)
@@ -301,7 +321,7 @@ def main():
                 *updates, buffer = buffer.split(b"\n")
                 for upd in updates:
                     if upd.startswith(b"MERGE_TAB "):
-                        perform_merge_tab(display, upd[10:])
+                        perform_merge_tab(display, root, keys, upd[10:])
                     elif upd:
                         viewport = upd
             else:

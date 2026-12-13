@@ -908,32 +908,19 @@ static const char *handle_merge_tab(int client, const char *args) {
     int src_h = (src_entry && src_entry->viewport_height >= 240) ? src_entry->viewport_height : 1290;
     int dst_w = (dst_entry && dst_entry->viewport_width >= 320) ? dst_entry->viewport_width : 1824;
     int dst_h = (dst_entry && dst_entry->viewport_height >= 240) ? dst_entry->viewport_height : 1290;
-    const int y_offset = 240;
+    char merge_cmd[96];
+    snprintf(merge_cmd, sizeof(merge_cmd), "MERGE_TAB %d %d %d %d\n", src_w, src_h, dst_w, dst_h);
 
-    // 1. Anchor destination at (0, 0) and shift source down by +240px in Weston RAIL
-    //    so destination's tab bar at y=0..90 is 100% unobstructed in X11.
-    char snap_dst[96], snap_src[96], merge_cmd[96];
-    snprintf(snap_dst, sizeof(snap_dst), "SNAP %lld %d 0 0 %d %d\n", session, dst_win, dst_w, dst_h);
-    snprintf(snap_src, sizeof(snap_src), "SNAP %lld %d 0 %d %d %d\n", session, src_win, y_offset, src_w, src_h);
-    snprintf(merge_cmd, sizeof(merge_cmd), "MERGE_TAB %d %d %d %d %d\n", src_x, src_y, dst_x, dst_y, y_offset);
-
-    bool sent_rail = false;
     bool sent_x11 = false;
     for (int i = g_mw_sub_count - 1; i >= 0; --i) {
         const auto &sub = g_mw_subs[i];
-        if (sub.rail_pid != 0 && sub.rail_pid == g_snap_pid) {
-            if (send_viewport_line(sub.fd, snap_dst) && send_viewport_line(sub.fd, snap_src)) {
-                sent_rail = true;
-            }
-        } else if (sub.rail_pid == 0) {
-            if (send_viewport_line(sub.fd, merge_cmd)) {
-                sent_x11 = true;
-            }
+        if (sub.rail_pid == 0 && send_viewport_line(sub.fd, merge_cmd)) {
+            sent_x11 = true;
         }
     }
-    LOGI("MERGE_TAB src(task=%d,win=%d,%d,%d) -> dst(task=%d,win=%d,%d,%d) rail=%d x11=%d",
-         src_task, src_win, src_x, src_y, dst_task, dst_win, dst_x, dst_y, sent_rail, sent_x11);
-    return (sent_rail && sent_x11) ? "OK\n" : "ERR\n";
+    LOGI("MERGE_TAB src(task=%d,win=%d,%dx%d) -> dst(task=%d,win=%d,%dx%d) x11=%d",
+         src_task, src_win, src_w, src_h, dst_task, dst_win, dst_w, dst_h, sent_x11);
+    return sent_x11 ? "OK\n" : "ERR\n";
 }
 
 static void handle_prop(const char *key, const char *val) {

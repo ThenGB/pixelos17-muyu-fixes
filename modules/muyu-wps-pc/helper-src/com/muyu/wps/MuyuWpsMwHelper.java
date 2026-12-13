@@ -702,7 +702,7 @@ public final class MuyuWpsMwHelper {
                 private boolean isInDragZone(MotionEvent ev, int viewW, boolean modal) {
                     float x = ev.getX();
                     float y = ev.getY();
-                    float topRim = 5f * density;
+                    float topRim = 8f * density;
                     float barHeight = modal ? 46f * density : 34f * density;
                     if (y < 0f || y > barHeight) return false;
                     if (modal) {
@@ -711,10 +711,10 @@ public final class MuyuWpsMwHelper {
                     float leftKeep = 60f * density;
                     float rightKeep = 155f * density;
                     if (x < leftKeep || x > viewW - rightKeep) return false;
-                    // Only intercept the thin 5dp rim above the tab strip or the empty right half
-                    // of the title bar so WPS tabs remain draggable for tab reorder & tear-off.
+                    // Intercept the top 8dp header rim or the empty right portion of the tab header
+                    // to drag the window, while leaving file tabs free for click, reorder, & tear-off.
                     if (y <= topRim) return true;
-                    return x >= viewW * 0.50f;
+                    return x >= viewW * 0.45f;
                 }
 
                 @Override
@@ -778,7 +778,7 @@ public final class MuyuWpsMwHelper {
                                 if (isInDragZone(ev, vw, modal)) {
                                     tracking = true;
                                     dragging = false;
-                                    downInTabStrip = !modal && ev.getY() > 5f * density;
+                                    downInTabStrip = !modal && ev.getY() > 8f * density;
                                     downRawX = ev.getRawX();
                                     downRawY = ev.getRawY();
                                     downLocalX = ev.getX();
@@ -794,7 +794,7 @@ public final class MuyuWpsMwHelper {
                                     float ex = ev.getX();
                                     float ey = ev.getY();
                                     tabTearCandidate = !modal
-                                            && ey >= 5f * density && ey <= 46f * density
+                                            && ey >= 8f * density && ey <= 46f * density
                                             && ex >= 56f * density && ex <= vw - 155f * density;
                                     tabTearTriggered = false;
                                     if (tabTearCandidate) {
@@ -922,6 +922,34 @@ public final class MuyuWpsMwHelper {
                                     int totalDx = Math.round(ev.getRawX() - downRawX);
                                     int totalDy = Math.round(ev.getRawY() - downRawY);
                                     desktop.sendDragEnd(totalDx, totalDy);
+                                    if (action == MotionEvent.ACTION_UP
+                                            && totalDx * totalDx + totalDy * totalDy >= Math.round(44f * density) * Math.round(44f * density)) {
+                                        Activity targetAct = findOtherWpsTabBarTarget(activity, ev.getRawX(), ev.getRawY(), density);
+                                        if (targetAct != null) {
+                                            PcFrameDesktopState targetDesk = sDesktopStates.get(targetAct);
+                                            Rect targetRect = getDesktopBounds(targetAct);
+                                            if (targetDesk != null && targetRect != null && targetDesk.getActiveWindow() > 0) {
+                                                int srcX = Math.max(90, Math.round(downLocalX));
+                                                int srcY = Math.max(36, Math.min(58, Math.round(downLocalY)));
+                                                int dstX = Math.max(140, Math.min(Math.max(200, targetRect.width() - 180),
+                                                        Math.round(ev.getRawX() - targetRect.left)));
+                                                int dstY = 46;
+                                                desktop.suppressSnap(1600L);
+                                                targetDesk.suppressSnap(1600L);
+                                                desktop.sendMergeTab(srcX, srcY, targetAct.getTaskId(),
+                                                        targetDesk.getActiveWindow(), dstX, dstY);
+                                                final Activity tgtRef = targetAct;
+                                                final Activity srcRef = activity;
+                                                sHandler.postDelayed(new Runnable() {
+                                                    @Override
+                                                    public void run() {
+                                                        scheduleTaskDescriptionSync(tgtRef, true);
+                                                        scheduleTaskDescriptionSync(srcRef, true);
+                                                    }
+                                                }, 950L);
+                                            }
+                                        }
+                                    }
                                     return Boolean.TRUE;
                                 }
                             }

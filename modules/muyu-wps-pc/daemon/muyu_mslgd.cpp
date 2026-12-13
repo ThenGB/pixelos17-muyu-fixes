@@ -226,7 +226,7 @@ static bool route_viewport(const DesktopWindowState &entry, bool needs_resize) {
     if (update_area) {
         snprintf(msg, sizeof(msg), "WORKAREA %lld %d %d\n",
                  entry.session, entry.viewport_width, entry.viewport_height);
-    } else if (needs_resize && !(active_windows <= 1 && maximized && same_area)) {
+    } else if (needs_resize && !(maximized && is_maximized_viewport(entry)) && !(active_windows <= 1 && maximized && same_area)) {
         const char *verb = (entry.maximized && !is_maximized_viewport(entry)) ? "RESTORE_SNAP" : "SNAP";
         if (entry.origin_x != 0 || entry.origin_y != 0) {
             snprintf(msg, sizeof(msg), "%s %lld %d %d %d %d %d\n",
@@ -803,7 +803,14 @@ static const char *handle_desktop_state(int client, const char *args) {
         *entry = {task, session, window, launcher, 0, maximize, false, false, 0, 0, 0, 0, 0, 0, 0};
         LOGI("Bound PC Frame window %d to Android desktop task %d", window, task);
     } else if (entry->maximized != maximize) {
+        int64_t now_ms = monotonic_ms();
+        if (!maximize && (now_ms - g_last_maximize_ms) < 900) {
+            LOGI("Ignoring transient STATE restore bounce for task %d (%lldms after maximize)",
+                 task, static_cast<long long>(now_ms - g_last_maximize_ms));
+            return "OK\n";
+        }
         if (!request_desktop_resize(entry, task, maximize)) return "ERR\n";
+        if (maximize) g_last_maximize_ms = now_ms;
         entry->maximized = maximize;
         // Publish dimensions after the Android task completes this semantic state change.
         return session == g_snap_session ? "DEFER\n" : "OK\n";
@@ -1100,7 +1107,7 @@ int main(int argc, char **argv) {
                             bool want_max = (strcmp(value, "maximized") == 0);
                             int64_t now_ms = monotonic_ms();
                             if (!want_max && strcmp(g_desktop_state, "maximized") == 0
-                                    && (now_ms - g_last_maximize_ms) < 700) {
+                                    && (now_ms - g_last_maximize_ms) < 900) {
                                 LOGI("Ignoring transient WPS maximized -> restored bounce (%lldms after maximize)",
                                      static_cast<long long>(now_ms - g_last_maximize_ms));
                             } else {

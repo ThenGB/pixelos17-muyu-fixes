@@ -944,7 +944,9 @@ public final class MuyuWpsSysUiHelper {
                         && (WPS_WORKSPACE.equals(cls) || WPS_DIALOG.equals(cls))) {
                     int mode = getTaskWindowingMode(ti);
                     int pDesk = getTaskParentId(ti);
-                    if (mode == WINDOWING_MODE_FREEFORM && pDesk > 0 && visibleWpsFreeformId < 0) {
+                    if (mode == WINDOWING_MODE_FREEFORM && pDesk > 0) {
+                        // getRunningTasks is bottom-to-top; keep overwriting so we activate the
+                        // TOP-MOST WPS task (preserving any open Sign-In / Proxy modal on top).
                         visibleWpsFreeformId = tid;
                         visibleWpsDeskId = pDesk;
                         visibleWpsCls = cls;

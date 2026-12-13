@@ -316,17 +316,81 @@ static void get_prop(const char *key, char *out, size_t out_sz) {
     out[out_sz - 1] = '\0';
 }
 
+static bool is_valid_ipv4(const char *s) {
+    if (!s || !s[0]) return false;
+    int a = -1, b = -1, c = -1, d = -1;
+    char extra = 0;
+    if (sscanf(s, "%d.%d.%d.%d%c", &a, &b, &c, &d, &extra) != 4) return false;
+    if (a < 1 || a > 254 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) return false;
+    if (a == 127) return false;
+    return true;
+}
+
 static void sync_dns() {
+    char hosts_path[256];
+    snprintf(hosts_path, sizeof(hosts_path), "%s/etc/hosts", kRootfs);
+    if (FILE *hf = fopen(hosts_path, "w")) {
+        fprintf(hf, "127.0.0.1 localhost localhost.wbridge.wps.cn\n");
+        fclose(hf);
+        chmod(hosts_path, 0644);
+    }
+
+    char dns_list[4][64];
+    int dns_count = 0;
+    auto add_dns = [&](const char *ip) {
+        if (!is_valid_ipv4(ip) || dns_count >= 4) return;
+        for (int i = 0; i < dns_count; ++i) {
+            if (strcmp(dns_list[i], ip) == 0) return;
+        }
+        strncpy(dns_list[dns_count], ip, sizeof(dns_list[0]) - 1);
+        dns_list[dns_count][sizeof(dns_list[0]) - 1] = '\0';
+        dns_count++;
+    };
+
+    // Android 17 leaves net.dns1/net.dns2 empty; read active IPv4 DNS from dumpsys connectivity.
+    if (FILE *p = popen("/system/bin/dumpsys connectivity 2>/dev/null", "r")) {
+        char line[4096];
+        while (fgets(line, sizeof(line), p) && dns_count < 4) {
+            if (!strstr(line, "VALIDATED")) continue;
+            const char *pos = strstr(line, "DnsAddresses: [");
+            if (!pos) continue;
+            pos += strlen("DnsAddresses: [");
+            const char *end = strchr(pos, ']');
+            if (!end) continue;
+            char copy[512];
+            size_t len = static_cast<size_t>(end - pos);
+            if (len >= sizeof(copy)) len = sizeof(copy) - 1;
+            memcpy(copy, pos, len);
+            copy[len] = '\0';
+            char *save = nullptr;
+            for (char *tok = strtok_r(copy, ", ", &save); tok; tok = strtok_r(nullptr, ", ", &save)) {
+                while (*tok == '/' || *tok == ' ') tok++;
+                add_dns(tok);
+            }
+        }
+        pclose(p);
+    }
+
     char d1[PROP_VALUE_MAX], d2[PROP_VALUE_MAX];
     get_prop("net.dns1", d1, sizeof(d1));
     get_prop("net.dns2", d2, sizeof(d2));
+    add_dns(d1);
+    add_dns(d2);
+
     char path[256];
     snprintf(path, sizeof(path), "%s/etc/resolv.conf", kRootfs);
     FILE *f = fopen(path, "w");
     if (!f) return;
-    if (d1[0]) fprintf(f, "nameserver %s\n", d1);
-    if (d2[0]) fprintf(f, "nameserver %s\n", d2);
-    fprintf(f, "nameserver 8.8.8.8\nnameserver 1.1.1.1\n");
+    fprintf(f, "options timeout:2 attempts:2\n");
+    if (dns_count > 0) {
+        // Prefer active Wi-Fi/cellular DNS without appending 8.8.8.8/1.1.1.1 so CEF does not
+        // auto-upgrade to IPv6 DoH and stall cold-start Sign-In page loads.
+        for (int i = 0; i < dns_count; ++i) {
+            fprintf(f, "nameserver %s\n", dns_list[i]);
+        }
+    } else {
+        fprintf(f, "nameserver 8.8.8.8\nnameserver 1.1.1.1\n");
+    }
     fclose(f);
     chmod(path, 0644);
 }

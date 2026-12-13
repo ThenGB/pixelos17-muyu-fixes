@@ -117,12 +117,17 @@ log() {
         grep -q '^aid_media_rw:' "$ROOTFS/etc/group" || echo "aid_media_rw:x:1023:product_hyperengine,root" >> "$ROOTFS/etc/group"
         grep -q '^aid_everybody:' "$ROOTFS/etc/group" || echo "aid_everybody:x:9997:product_hyperengine,root" >> "$ROOTFS/etc/group"
     fi
-    echo "127.0.0.1 localhost" > "$ROOTFS/etc/hosts"
-    DNS1=$(getprop net.dns1)
+    echo "127.0.0.1 localhost localhost.wbridge.wps.cn" > "$ROOTFS/etc/hosts"
+    DNS1=$(dumpsys connectivity 2>/dev/null | grep "VALIDATED" | sed -n 's/.*DnsAddresses: \[\([^]]*\)\].*/\1/p' | tr ', ' '\n' | sed 's|^/||' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -v '^127\.' | head -n 1)
+    [ -z "$DNS1" ] && DNS1=$(getprop net.dns1)
     {
-        [ -n "$DNS1" ] && echo "nameserver $DNS1"
-        echo "nameserver 8.8.8.8"
-        echo "nameserver 1.1.1.1"
+        echo "options timeout:2 attempts:2"
+        if [ -n "$DNS1" ]; then
+            echo "nameserver $DNS1"
+        else
+            echo "nameserver 8.8.8.8"
+            echo "nameserver 1.1.1.1"
+        fi
     } > "$ROOTFS/etc/resolv.conf"
 
     chown -R "${MSLG_UID}:${MSLG_UID}" "$ROOTFS/home/xiaomi" "$ROOTFS/mnt/mslg" /dev/shm 2>/dev/null || true

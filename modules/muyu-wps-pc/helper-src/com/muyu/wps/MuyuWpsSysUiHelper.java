@@ -551,6 +551,14 @@ public final class MuyuWpsSysUiHelper {
                                 maybeAutoMoveToDesktop(desktopTasksController, fallbackHandler, taskId, info, comp.getClassName());
                             }
                         } else if (mode == WINDOWING_MODE_FREEFORM) {
+                            int parentId = getTaskParentId(info);
+                            if (parentId <= 0) {
+                                // Orphaned freeform task floating over Home after Desktop Mode exited
+                                // (e.g., 2nd launch of WPS): pull it back into a real Desk immediately.
+                                hasFullscreenWps = true;
+                                maybeAutoMoveToDesktop(desktopTasksController, fallbackHandler, taskId, info, comp.getClassName());
+                                continue;
+                            }
                             sLastAutoMoveMs.remove(taskId);
                             clampOversizedFreeformTask(defaultDecor, taskOrganizer, taskId, info);
                             trimDragResizeTopRightCorner(defaultDecor);
@@ -608,6 +616,11 @@ public final class MuyuWpsSysUiHelper {
                     return;
                 }
                 if (mode == WINDOWING_MODE_FREEFORM) {
+                    int parentId = getTaskParentId(info);
+                    if (parentId <= 0) {
+                        maybeAutoMoveToDesktop(desktopTasksController, fallbackHandler, taskId, info, comp.getClassName());
+                        return;
+                    }
                     sLastAutoMoveMs.remove(taskId);
                     clampOversizedFreeformTask(defaultDecor, taskOrganizer, taskId, info);
                     Handler h = getDecorHandler(defaultDecor);
@@ -943,10 +956,16 @@ public final class MuyuWpsSysUiHelper {
             java.util.List<?> tasks = (java.util.List<?>) raw;
 
             java.util.HashSet<Integer> containerTaskIds = new java.util.HashSet<>();
+            java.util.HashSet<Integer> minimizedDeskIds = new java.util.HashSet<>();
             for (Object item : tasks) {
                 if (!(item instanceof ActivityManager.RunningTaskInfo)) continue;
-                int pid = getTaskParentId((ActivityManager.RunningTaskInfo) item);
+                ActivityManager.RunningTaskInfo ti = (ActivityManager.RunningTaskInfo) item;
+                int pid = getTaskParentId(ti);
                 if (pid > 0) containerTaskIds.add(pid);
+                String ts = ti.toString();
+                if (ts != null && ts.contains("MinimizedDesk")) {
+                    minimizedDeskIds.add(getTaskId(ti));
+                }
             }
 
             int visibleWpsFreeformId = -1;
@@ -973,26 +992,29 @@ public final class MuyuWpsSysUiHelper {
                         && (WPS_WORKSPACE.equals(cls) || WPS_DIALOG.equals(cls))) {
                     int mode = getTaskWindowingMode(ti);
                     int pDesk = getTaskParentId(ti);
-                    if (mode == WINDOWING_MODE_FREEFORM && pDesk > 0) {
+                    if (mode == WINDOWING_MODE_FREEFORM) {
                         // getRunningTasks is bottom-to-top; keep overwriting so we activate the
                         // TOP-MOST WPS task (preserving any open Sign-In / Proxy modal on top).
+                        // Match both parented (pDesk > 0) and orphaned (pDesk <= 0) freeform tasks.
                         visibleWpsFreeformId = tid;
-                        visibleWpsDeskId = pDesk;
+                        visibleWpsDeskId = minimizedDeskIds.contains(pDesk) ? -1 : pDesk;
                         visibleWpsCls = cls;
                     }
                 }
             }
 
-            if (visibleWpsFreeformId > 0 && !desktopWallpaperVisible) {
+            boolean needsDesktopRecovery = visibleWpsFreeformId > 0
+                    && (!desktopWallpaperVisible || visibleWpsDeskId <= 0);
+            if (needsDesktopRecovery) {
                 long now = android.os.SystemClock.uptimeMillis();
-                if (now - sLastDeskReactivateMs < 3500L) return;
+                if (now - sLastDeskReactivateMs < 2000L) return;
                 sLastDeskReactivateMs = now;
                 final int wpsId = visibleWpsFreeformId;
                 final int deskId = visibleWpsDeskId;
                 final String wpsCls = visibleWpsCls;
-                Log.i(TAG, "Desktop Mode exited behind visible WPS task " + wpsId
+                Log.i(TAG, "Desktop Mode inactive or task orphaned for visible WPS task " + wpsId
                         + " (deskId=" + deskId + ", wallpaperVis=" + desktopWallpaperVisible
-                        + ", homeVis=" + homeVisible + "); reactivating Desk");
+                        + ", homeVis=" + homeVisible + "); recovering Desk");
                 fallbackHandler.postAtFrontOfQueue(() -> {
                     boolean ok = false;
                     if (deskId > 0) {

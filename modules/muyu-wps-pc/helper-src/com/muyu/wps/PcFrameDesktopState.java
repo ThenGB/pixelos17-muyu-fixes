@@ -68,6 +68,7 @@ final class PcFrameDesktopState implements Runnable {
     private int pendingSnapH;
     private long lastSizeChangeMs;
     private long suppressSnapUntilMs;
+    private long firstWindowSeenMs;
 
     private PcFrameDesktopState(Activity activity, View host, Handler main)
             throws ReflectiveOperationException {
@@ -523,6 +524,7 @@ final class PcFrameDesktopState implements Runnable {
                 lastAutoFitRailH = 0;
                 lastHostW = 0;
                 lastHostH = 0;
+                firstWindowSeenMs = SystemClock.uptimeMillis();
             }
             if (popWindow.getBoolean(info) || modal.getBoolean(info)) {
                 knownPopupOrModal = true;
@@ -576,15 +578,35 @@ final class PcFrameDesktopState implements Runnable {
             lastHostW = width;
             lastHostH = height;
 
+            // On 1st launch from Desktop Freeform, WMShell transiently opens the unmaximized
+            // workspace at full display size (e.g. Rect(0, 60 - 3200, 2196)) before MuyuWpsSysUi
+            // clamps it to 72% (2304x1406). Avoid snapping Weston up to 3200x2136 during that brief
+            // window so the X11 surface never gets stuck squeezed inside the 2304x1406 SurfaceView.
+            boolean deferOversizedLaunchSnap = false;
+            if (!knownPopupOrModal && "restore".equals(state)
+                    && (SystemClock.uptimeMillis() - firstWindowSeenMs < 700L)) {
+                Rect workArea = computeWorkArea(activity);
+                boolean transientOversized = (desktop.bottom > workArea.bottom + 24)
+                        || (width >= workArea.width() - 24 && height >= workArea.height() - 24);
+                if (transientOversized && rw >= 320 && rh >= 240
+                        && (rw < width - 120 || rh < height - 120)) {
+                    deferOversizedLaunchSnap = true;
+                }
+            }
+
             // Keep Weston RAIL surface anchored at (0, 0) within each Android task so
             // touch input coordinates in SessionView map 1:1 without MslDragLayout drift.
-            // Cross-window tab merge temporarily shifts only the source window via MERGE_TAB.
+            // Modal/popup windows keep Weston's parent-relative (rl, rt), so size equality alone
+            // means exactFit (prevents continuous 160ms RAIL viewport + ACTIVATE spam on Sign-In).
             boolean mergeInProgress = SystemClock.uptimeMillis() < suppressSnapUntilMs;
-            boolean exactFit = (Math.abs(rl) <= 4 && Math.abs(rt) <= 4 && Math.abs(rw - width) <= 4 && Math.abs(rh - height) <= 4);
+            boolean sizeFit = Math.abs(rw - width) <= 4 && Math.abs(rh - height) <= 4;
+            boolean exactFit = knownPopupOrModal
+                    ? sizeFit
+                    : (Math.abs(rl) <= 4 && Math.abs(rt) <= 4 && sizeFit);
             boolean debounceResize = false;
             boolean largeJump = (prevHostW > 0 && prevHostH > 0)
                     && (Math.abs(width - prevHostW) > 150 || Math.abs(height - prevHostH) > 150);
-            if (!deferSnapForPopup && !mergeInProgress && !exactFit) {
+            if (!deferSnapForPopup && !deferOversizedLaunchSnap && !mergeInProgress && !exactFit) {
                 if (!largeJump && (width != pendingSnapW || height != pendingSnapH)) {
                     pendingSnapW = width;
                     pendingSnapH = height;
@@ -597,7 +619,7 @@ final class PcFrameDesktopState implements Runnable {
                 pendingSnapW = width;
                 pendingSnapH = height;
             }
-            boolean fits = deferSnapForPopup || mergeInProgress || exactFit || debounceResize;
+            boolean fits = deferSnapForPopup || deferOversizedLaunchSnap || mergeInProgress || exactFit || debounceResize;
             String viewport = width >= 160 && width <= 8192 && height >= 120 && height <= 8192
                     ? " " + width + " " + height + (fits ? " 0 " : " 1 ")
                             + desktop.width() + " " + desktop.height() : "";

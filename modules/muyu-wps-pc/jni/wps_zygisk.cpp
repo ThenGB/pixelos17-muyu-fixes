@@ -469,16 +469,15 @@ static int hooked_parse_cmd(void *settings, int argc, char **argv, int allowUnkn
         } else if (argv[i] != nullptr && strncmp(argv[i], "/scale-desktop:", 15) == 0) {
             has_scale_desktop = true;
             int sc = atoi(argv[i] + 15);
-            if (sc > 175) {
+            if (sc != 175) {
                 new_argv[i] = scale_desktop_arg;
-                LOGI("Optimized WPS PC desktop scale %s -> %s (prevents Home/Recent horizontal clipping)",
-                     argv[i], scale_desktop_arg);
+                LOGI("Normalized WPS PC desktop scale %s -> %s", argv[i], scale_desktop_arg);
             }
         } else if (argv[i] != nullptr && strncmp(argv[i], "/scale:", 7) == 0) {
             int sc = atoi(argv[i] + 7);
-            if (sc > 180) {
+            if (sc < 140 || sc > 180) {
                 new_argv[i] = scale_arg;
-                LOGI("Optimized WPS PC scale %s -> %s", argv[i], scale_arg);
+                LOGI("Normalized WPS PC scale %s -> %s", argv[i], scale_arg);
             }
         }
     }

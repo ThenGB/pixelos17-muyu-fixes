@@ -36,6 +36,7 @@ pending = bind("XPending", Integer)
 next_event = bind("XNextEvent", Integer, Pointer)
 move_resize = bind("XMoveResizeWindow", Integer, Window, Integer, Integer, UInt, UInt)
 flush = bind("XFlush", Integer)
+raise_window = bind("XRaiseWindow", Integer, Window)
 SUBSTRUCTURE_NOTIFY = 1 << 19
 PROPERTY_CHANGE = 1 << 22
 get_geometry = bind("XGetGeometry", Integer, Window, c.POINTER(Window),
@@ -109,8 +110,10 @@ def scan_wps_windows(display, root, keys):
                 if title:
                     is_active = 1 if (window == active_win or frame == active_win) else 0
                     windows.append((window, w, h, is_active, title))
-            if size > best:
-                best = size
+            is_active_win = (window == active_win or frame == active_win)
+            score = size + (100_000_000 if is_active_win else 0)
+            if score > best:
+                best = score
                 flags = read_property(display, window, keys["_NET_WM_STATE"]) or []
                 selected = (window, flags)
     return selected, windows
@@ -145,6 +148,88 @@ def subscribe():
     except OSError:
         client.close()
         return None
+
+
+_XTST = None
+
+
+def _find_merge_frames(display):
+    root = root_window(display)
+    src_frame = None
+    dst_frame = None
+    src_y = 0
+    for frame in children(display, root):
+        r, x, y, w, h, border, depth = Window(), Integer(), Integer(), UInt(), UInt(), UInt(), UInt()
+        if not get_geometry(display, frame, c.byref(r), c.byref(x), c.byref(y),
+                            c.byref(w), c.byref(h), c.byref(border), c.byref(depth)):
+            continue
+        if w.value < 320 or h.value < 240:
+            continue
+        if y.value >= 120:
+            src_frame = frame
+            src_y = y.value
+        elif y.value <= 40:
+            dst_frame = frame
+    return src_frame, src_y, dst_frame
+
+
+def perform_merge_tab(display, args_bytes):
+    global _XTST
+    parts = args_bytes.split()
+    try:
+        if len(parts) >= 5:
+            sx, sy_local, dx, dy, y_off = (int(p) for p in parts[:5])
+        else:
+            sx, sy_abs, dx, dy = (int(p) for p in parts[:4])
+            y_off = 240
+            sy_local = max(36, sy_abs - y_off)
+    except ValueError:
+        return
+    try:
+        if _XTST is None:
+            _XTST = c.CDLL("libXtst.so.6")
+            _XTST.XTestFakeMotionEvent.argtypes = [Pointer, Integer, Integer, Integer, c.c_ulong]
+            _XTST.XTestFakeButtonEvent.argtypes = [Pointer, UInt, Integer, c.c_ulong]
+    except OSError:
+        return
+    # Ensure any stuck X11 mouse button 1 from the Android touch gesture is released first
+    _XTST.XTestFakeButtonEvent(display, 1, 0, 0)
+    flush(display)
+
+    # Poll up to 600ms for Weston RAIL SNAP to actually shift the source frame down
+    src_frame, actual_y, dst_frame = None, y_off, None
+    for _ in range(24):
+        src_frame, found_y, dst_frame = _find_merge_frames(display)
+        if src_frame is not None and dst_frame is not None:
+            actual_y = found_y
+            break
+        time.sleep(0.025)
+
+    # Stack dst below src so dst's tab bar (y=0..90) is 100% unobstructed while src sits at y=actual_y
+    if dst_frame is not None:
+        raise_window(display, dst_frame)
+    if src_frame is not None:
+        raise_window(display, src_frame)
+    flush(display)
+    time.sleep(0.08)
+
+    start_y = actual_y + sy_local
+    _XTST.XTestFakeMotionEvent(display, -1, sx, start_y, 0)
+    flush(display)
+    time.sleep(0.06)
+    _XTST.XTestFakeButtonEvent(display, 1, 1, 0)
+    flush(display)
+    time.sleep(0.14)
+    steps = 24
+    for i in range(1, steps + 1):
+        nx = sx + (dx - sx) * i // steps
+        ny = start_y + (dy - start_y) * i // steps
+        _XTST.XTestFakeMotionEvent(display, -1, nx, ny, 0)
+        flush(display)
+        time.sleep(0.016)
+    time.sleep(0.22)
+    _XTST.XTestFakeButtonEvent(display, 1, 0, 0)
+    flush(display)
 
 
 def fit_restored_window(display, window, viewport):
@@ -214,8 +299,11 @@ def main():
             if data:
                 buffer += data
                 *updates, buffer = buffer.split(b"\n")
-                if updates:
-                    viewport = updates[-1]
+                for upd in updates:
+                    if upd.startswith(b"MERGE_TAB "):
+                        perform_merge_tab(display, upd[10:])
+                    elif upd:
+                        viewport = upd
             else:
                 subscription.close()
                 subscription = None

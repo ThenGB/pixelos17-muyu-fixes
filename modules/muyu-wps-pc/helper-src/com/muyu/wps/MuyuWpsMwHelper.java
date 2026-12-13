@@ -473,7 +473,7 @@ public final class MuyuWpsMwHelper {
         }
     }
 
-    private static void resetFreeformSurfaceMargins(Activity activity) {
+    static void resetFreeformSurfaceMargins(Activity activity) {
         if (getDesktopBounds(activity) == null) return;
         try {
             // Zero LinuxVirtualActivity's cached internal surface offsets (b0, c0) so E0()
@@ -695,6 +695,8 @@ public final class MuyuWpsMwHelper {
                 private boolean tabTearTriggered = false;
                 private float downRawX = 0f;
                 private float downRawY = 0f;
+                private float downLocalX = 0f;
+                private float downLocalY = 0f;
                 private long lastFlushMs = 0L;
 
                 private boolean isInDragZone(MotionEvent ev, int viewW, boolean modal) {
@@ -719,13 +721,24 @@ public final class MuyuWpsMwHelper {
                 public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
                     String mName = method.getName();
                     if ("onWindowFocusChanged".equals(mName)
-                            && args != null && args.length == 1 && Boolean.TRUE.equals(args[0])) {
-                        PcFrameDesktopState desktop = sDesktopStates.get(activity);
-                        if (desktop != null && getDesktopBounds(activity) != null) {
-                            desktop.ensureWindowActivated(true);
-                            desktop.onHostSizeChanged();
+                            && args != null && args.length == 1 && args[0] instanceof Boolean) {
+                        if (Boolean.TRUE.equals(args[0])) {
+                            PcFrameDesktopState desktop = sDesktopStates.get(activity);
+                            if (desktop != null && getDesktopBounds(activity) != null) {
+                                desktop.ensureWindowActivated(true);
+                                desktop.onHostSizeChanged();
+                            }
+                            scheduleTaskDescriptionSync(activity);
+                        } else {
+                            // Refresh background window docType shortly after losing focus (e.g. tab tear-off)
+                            final Activity actRef = activity;
+                            sHandler.postDelayed(new Runnable() {
+                                @Override
+                                public void run() {
+                                    scheduleTaskDescriptionSync(actRef, true);
+                                }
+                            }, 450L);
                         }
-                        scheduleTaskDescriptionSync(activity);
                         return method.invoke(orig, args);
                     }
                     if ("dispatchTouchEvent".equals(mName)
@@ -750,8 +763,13 @@ public final class MuyuWpsMwHelper {
                             if (action == MotionEvent.ACTION_DOWN) {
                                 // Always send RAIL ACTIVATE before SessionView dispatches pointer events
                                 // so Weston raises this X11 window even if SC_RESTORE/SNAP lowered it.
-                                desktop.ensureWindowActivated(true);
+                                boolean switched = desktop.ensureWindowActivated(true);
                                 resetFreeformSurfaceMargins(activity);
+                                if (switched) {
+                                    // Give Weston/Xwayland ~30ms to finish raising the target X11 window
+                                    // before SessionView sends the mouse-down packet, preventing lost first taps.
+                                    SystemClock.sleep(30L);
+                                }
                             }
                             if (action == MotionEvent.ACTION_DOWN && ev.getPointerCount() == 1) {
                                 View decor = window.getDecorView();
@@ -763,6 +781,8 @@ public final class MuyuWpsMwHelper {
                                     downInTabStrip = !modal && ev.getY() > 5f * density;
                                     downRawX = ev.getRawX();
                                     downRawY = ev.getRawY();
+                                    downLocalX = ev.getX();
+                                    downLocalY = ev.getY();
                                     lastFlushMs = SystemClock.uptimeMillis();
                                     tabTearCandidate = downInTabStrip;
                                     tabTearTriggered = false;
@@ -780,6 +800,8 @@ public final class MuyuWpsMwHelper {
                                     if (tabTearCandidate) {
                                         downRawX = ev.getRawX();
                                         downRawY = ev.getRawY();
+                                        downLocalX = ex;
+                                        downLocalY = ey;
                                     }
                                 }
                             } else if (tracking && action == MotionEvent.ACTION_MOVE) {
@@ -822,7 +844,8 @@ public final class MuyuWpsMwHelper {
                                 int totalDy = Math.round(ev.getRawY() - downRawY);
                                 if (totalDy >= Math.round(92f * density)
                                         && totalDy > Math.abs(totalDx) * 1.15f
-                                        && hasActiveTabDragPopup()) {
+                                        && hasActiveTabDragPopup()
+                                        && !isPointOverOtherWpsTabBar(activity, ev.getRawX(), ev.getRawY(), density)) {
                                     tabTearTriggered = true;
                                     tabTearCandidate = false;
                                     sLastTearOffMs = SystemClock.uptimeMillis();
@@ -844,8 +867,48 @@ public final class MuyuWpsMwHelper {
                                     }
                                 }
                                 if (action == MotionEvent.ACTION_UP) {
+                                    boolean shouldCheckMerge = !tabTearTriggered
+                                            && (totalDx * totalDx + totalDy * totalDy >= Math.round(44f * density) * Math.round(44f * density));
                                     tabTearCandidate = false;
                                     tabTearTriggered = false;
+                                    if (shouldCheckMerge) {
+                                        Activity targetAct = findOtherWpsTabBarTarget(activity, ev.getRawX(), ev.getRawY(), density);
+                                        if (targetAct != null) {
+                                            PcFrameDesktopState targetDesk = sDesktopStates.get(targetAct);
+                                            Rect targetRect = getDesktopBounds(targetAct);
+                                            if (targetDesk != null && targetRect != null && targetDesk.getActiveWindow() > 0) {
+                                                int srcX = Math.max(90, Math.round(downLocalX));
+                                                int srcY = Math.max(36, Math.min(58, Math.round(downLocalY)));
+                                                int dstX = Math.max(140, Math.min(Math.max(200, targetRect.width() - 180),
+                                                        Math.round(ev.getRawX() - targetRect.left)));
+                                                int dstY = 46;
+                                                // Cleanly release X11 button 1 at original tab position so WPS cancels
+                                                // its in-progress drag without tearing off before XTest merge runs.
+                                                MotionEvent release = MotionEvent.obtain(ev);
+                                                release.setAction(MotionEvent.ACTION_UP);
+                                                release.setLocation(downLocalX, downLocalY);
+                                                try {
+                                                    method.invoke(orig, release);
+                                                } finally {
+                                                    release.recycle();
+                                                }
+                                                desktop.suppressSnap(1600L);
+                                                targetDesk.suppressSnap(1600L);
+                                                desktop.sendMergeTab(srcX, srcY, targetAct.getTaskId(),
+                                                        targetDesk.getActiveWindow(), dstX, dstY);
+                                                final Activity tgtRef = targetAct;
+                                                final Activity srcRef = activity;
+                                                sHandler.postDelayed(new Runnable() {
+                                                    @Override
+                                                    public void run() {
+                                                        scheduleTaskDescriptionSync(tgtRef, true);
+                                                        scheduleTaskDescriptionSync(srcRef, true);
+                                                    }
+                                                }, 950L);
+                                                return Boolean.TRUE;
+                                            }
+                                        }
+                                    }
                                 }
                             } else if (tracking && (action == MotionEvent.ACTION_UP
                                     || action == MotionEvent.ACTION_CANCEL
@@ -1003,16 +1066,58 @@ public final class MuyuWpsMwHelper {
         decor.postDelayed(r, 600L);
     }
 
+    private static final java.util.WeakHashMap<Activity, Long> sLastBgPixelCopyMs = new java.util.WeakHashMap<>();
+
+    private static Activity findOtherWpsTabBarTarget(Activity source, float rawX, float rawY, float density) {
+        try {
+            for (java.util.Map.Entry<Activity, PcFrameDesktopState> e : sDesktopStates.entrySet()) {
+                Activity other = e.getKey();
+                PcFrameDesktopState st = e.getValue();
+                if (other == null || other == source || other.isFinishing() || other.isDestroyed()) continue;
+                if (st != null && st.isModalWindow()) continue;
+                Window w = other.getWindow();
+                View decor = w != null ? w.getDecorView() : null;
+                if (decor == null || decor.getWindowVisibility() != View.VISIBLE) continue;
+                Rect r = getDesktopBounds(other);
+                if (r == null) continue;
+                if (rawX >= r.left - 24f * density && rawX <= r.right + 24f * density
+                        && rawY >= r.top - 32f * density && rawY <= r.top + 76f * density) {
+                    return other;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static boolean isPointOverOtherWpsTabBar(Activity source, float rawX, float rawY, float density) {
+        return findOtherWpsTabBarTarget(source, rawX, rawY, density) != null;
+    }
+
     private static void scheduleTaskDescriptionSync(final Activity activity) {
+        scheduleTaskDescriptionSync(activity, false);
+    }
+
+    private static void scheduleTaskDescriptionSync(final Activity activity, boolean forceBgRefresh) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
         if (!isLinuxVirtualActivity(activity)) return;
-        // Run PixelCopy on UI/Handler thread when window has focus or hasn't been classified yet;
-        // otherwise keep the last known docType and only re-broadcast if needed.
         final boolean hasKey;
         synchronized (sLastTaskDescKey) {
             hasKey = sLastTaskDescKey.containsKey(activity);
         }
-        if (activity.hasWindowFocus() || !hasKey) {
+        boolean bgDue = false;
+        if (!activity.hasWindowFocus() && hasKey) {
+            Window w = activity.getWindow();
+            View decor = w != null ? w.getDecorView() : null;
+            if (decor != null && decor.getWindowVisibility() == View.VISIBLE) {
+                long now = SystemClock.uptimeMillis();
+                Long prev = sLastBgPixelCopyMs.get(activity);
+                if (forceBgRefresh || prev == null || (now - prev) >= 3000L) {
+                    sLastBgPixelCopyMs.put(activity, now);
+                    bgDue = true;
+                }
+            }
+        }
+        if (activity.hasWindowFocus() || !hasKey || bgDue) {
             detectDocTypeFromSurface(activity);
         } else {
             // Re-broadcast cached docType periodically so Launcher stays synced after restarts

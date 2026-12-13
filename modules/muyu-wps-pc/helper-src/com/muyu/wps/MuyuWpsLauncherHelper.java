@@ -69,6 +69,10 @@ public final class MuyuWpsLauncherHelper {
     private static volatile String sLastSignature = "";
     private static volatile int sCycleIndex = 0;
     private static final ConcurrentHashMap<Integer, String[]> sLiveTaskMeta = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Bitmap> sIconBitmapCache = new ConcurrentHashMap<>();
+    private static volatile int sObservedTaskbarHash = 0;
+    private static volatile Handler sMainHandler;
+    private static volatile boolean sPendingHierarchySync = false;
 
     private MuyuWpsLauncherHelper() {}
 
@@ -82,6 +86,7 @@ public final class MuyuWpsLauncherHelper {
                 return false;
             }
             final Handler main = new Handler(Looper.getMainLooper());
+            sMainHandler = main;
             Runnable poller = new Runnable() {
                 @Override
                 public void run() {
@@ -140,6 +145,7 @@ public final class MuyuWpsLauncherHelper {
     private static void syncTaskbar(Application app) throws Exception {
         View taskbarView = findTaskbarView();
         if (taskbarView == null || !taskbarView.isAttachedToWindow()) return;
+        attachHierarchyObserverIfNeeded(app, taskbarView);
 
         Object activityCtx = getFieldOrByType(taskbarView, "mActivityContext", "TaskbarActivityContext");
         if (activityCtx == null) {
@@ -181,6 +187,14 @@ public final class MuyuWpsLauncherHelper {
 
         // Collect all running WPS tasks (from taskbarRunningTasks + any extra tasks in DesktopTask/allRecentTasks)
         List<WpsTaskEntry> allWps = collectAllRunningWpsEntries(recentCtrl, running);
+        // Sort by taskId ascending (creation order) so taskbar docType icons stay in stable
+        // slots and never swap positions when switching focus to Chrome or between WPS windows.
+        java.util.Collections.sort(allWps, new java.util.Comparator<WpsTaskEntry>() {
+            @Override
+            public int compare(WpsTaskEntry a, WpsTaskEntry b) {
+                return Integer.compare(a.taskId, b.taskId);
+            }
+        });
         Map<String, List<WpsTaskEntry>> groups = new LinkedHashMap<>();
         StringBuilder sig = new StringBuilder();
         for (int i = 0; i < allWps.size(); i++) {
@@ -194,6 +208,17 @@ public final class MuyuWpsLauncherHelper {
             sig.append(entry.taskId).append(':').append(entry.docType).append(':').append(entry.title).append('|');
         }
 
+        // Prune closed WPS taskIds from sLiveTaskMeta so stale metadata never accumulates
+        if (allWps.isEmpty()) {
+            if (!sLiveTaskMeta.isEmpty()) sLiveTaskMeta.clear();
+            sLastSignature = "";
+            return;
+        } else if (sLiveTaskMeta.size() > allWps.size()) {
+            Set<Integer> liveIds = new HashSet<>();
+            for (int i = 0; i < allWps.size(); i++) liveIds.add(allWps.get(i).taskId);
+            sLiveTaskMeta.keySet().retainAll(liveIds);
+        }
+
         if (groups.isEmpty()) {
             sLastSignature = "";
             return;
@@ -205,7 +230,10 @@ public final class MuyuWpsLauncherHelper {
         // Only separate into per-doc-type running icons when 2+ WPS windows are open
         // OR when a specific document type (Writer/Sheet/Slide/PDF) is open.
         boolean hasDocType = groups.size() > 1 || allWps.size() > 1 || !groups.containsKey(WpsDocIcons.TYPE_HOME);
-        if (!hasDocType) return;
+        if (!hasDocType) {
+            sLastSignature = "";
+            return;
+        }
 
         // Ensure TaskbarRecentAppsController.shownTasks contains 1 representative GroupTask per docType group
         @SuppressWarnings("unchecked")
@@ -402,15 +430,54 @@ public final class MuyuWpsLauncherHelper {
         }
     }
 
+    private static void attachHierarchyObserverIfNeeded(final Application app, View taskbarView) {
+        if (!(taskbarView instanceof ViewGroup)) return;
+        int hash = System.identityHashCode(taskbarView);
+        if (hash == sObservedTaskbarHash) return;
+        sObservedTaskbarHash = hash;
+        ((ViewGroup) taskbarView).setOnHierarchyChangeListener(new ViewGroup.OnHierarchyChangeListener() {
+            private void triggerSoon() {
+                if (sPendingHierarchySync || sMainHandler == null) return;
+                if (sActivePicker != null && sActivePicker.isShowing()) return;
+                sPendingHierarchySync = true;
+                sMainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        sPendingHierarchySync = false;
+                        try { syncTaskbar(app); } catch (Throwable ignored) {}
+                    }
+                });
+            }
+            @Override
+            public void onChildViewAdded(View parent, View child) { triggerSoon(); }
+            @Override
+            public void onChildViewRemoved(View parent, View child) { triggerSoon(); }
+        });
+    }
+
+    private static Bitmap getCachedIconBitmap(String docType, int size, int stackCount) {
+        String key = docType + ":" + size + ":" + stackCount;
+        Bitmap cached = sIconBitmapCache.get(key);
+        if (cached != null && !cached.isRecycled()) return cached;
+        if (sIconBitmapCache.size() > 32) sIconBitmapCache.clear();
+        Bitmap created = WpsDocIcons.createIconBitmap(docType, size, stackCount);
+        sIconBitmapCache.put(key, created);
+        return created;
+    }
+
     private static void applyDocIconToView(View view, String docType, int stackCount) {
         try {
             int size = Math.max(96, Math.min(144, view.getWidth() > 0 ? view.getWidth() - 16 : 122));
-            Bitmap bmp = WpsDocIcons.createIconBitmap(docType, size, stackCount);
-            BitmapDrawable drawable = new BitmapDrawable(view.getResources(), bmp);
-            drawable.setBounds(0, 0, size, size);
+            Bitmap bmp = getCachedIconBitmap(docType, size, stackCount);
             if (view instanceof TextView) {
                 TextView tv = (TextView) view;
-                // BubbleTextView draws its icon via compound drawable (top) or mIcon field
+                android.graphics.drawable.Drawable[] cds = tv.getCompoundDrawables();
+                if (cds != null && cds.length > 1 && cds[1] instanceof BitmapDrawable
+                        && ((BitmapDrawable) cds[1]).getBitmap() == bmp) {
+                    return;
+                }
+                BitmapDrawable drawable = new BitmapDrawable(view.getResources(), bmp);
+                drawable.setBounds(0, 0, size, size);
                 tv.setCompoundDrawables(null, drawable, null, null);
                 Field mIcon = findField(view.getClass(), "mIcon");
                 if (mIcon != null) {
@@ -418,7 +485,14 @@ public final class MuyuWpsLauncherHelper {
                 }
                 view.invalidate();
             } else if (view instanceof ImageView) {
-                ((ImageView) view).setImageDrawable(drawable);
+                ImageView iv = (ImageView) view;
+                android.graphics.drawable.Drawable cur = iv.getDrawable();
+                if (cur instanceof BitmapDrawable && ((BitmapDrawable) cur).getBitmap() == bmp) {
+                    return;
+                }
+                BitmapDrawable drawable = new BitmapDrawable(view.getResources(), bmp);
+                drawable.setBounds(0, 0, size, size);
+                iv.setImageDrawable(drawable);
             }
         } catch (Throwable ignored) {}
     }
@@ -527,7 +601,10 @@ public final class MuyuWpsLauncherHelper {
             int popH = card.getMeasuredHeight();
             int[] loc = new int[2];
             anchor.getLocationOnScreen(loc);
-            int x = Math.max(Math.round(16 * dp), loc[0] + (anchor.getWidth() - Math.round(320 * dp)) / 2);
+            int popW = Math.round(320 * dp);
+            int screenW = ctx.getResources().getDisplayMetrics().widthPixels;
+            int maxX = Math.max(Math.round(16 * dp), screenW - popW - Math.round(16 * dp));
+            int x = Math.max(Math.round(16 * dp), Math.min(maxX, loc[0] + (anchor.getWidth() - popW) / 2));
             int y = Math.max(Math.round(80 * dp), loc[1] - popH - Math.round(12 * dp));
             sActivePicker = popup;
             popup.showAtLocation(anchor, Gravity.TOP | Gravity.START, x, y);

@@ -66,6 +66,8 @@ final class PcFrameDesktopState implements Runnable {
     private boolean ownsViewport;
     private int pendingSnapW;
     private int pendingSnapH;
+    private long lastSizeChangeMs;
+    private long suppressSnapUntilMs;
 
     private PcFrameDesktopState(Activity activity, View host, Handler main)
             throws ReflectiveOperationException {
@@ -120,6 +122,7 @@ final class PcFrameDesktopState implements Runnable {
         if (!started) return;
         pendingSnapW = host.getWidth() & ~1;
         pendingSnapH = host.getHeight() & ~1;
+        lastSizeChangeMs = SystemClock.uptimeMillis();
         acknowledged = null;
         nextRefreshAt = 0L;
         main.removeCallbacks(this);
@@ -256,8 +259,8 @@ final class PcFrameDesktopState implements Runnable {
      * Ensures Weston's active/topmost X11 window matches this Android task's PC Frame window
      * synchronously before pointer/touch events are dispatched to SessionView.
      */
-    void ensureWindowActivated(boolean force) {
-        if (activeWinField == null || sendWinFocusMethod == null) return;
+    boolean ensureWindowActivated(boolean force) {
+        if (activeWinField == null || sendWinFocusMethod == null) return false;
         try {
             long session = activeSession;
             int win = activeWindow;
@@ -270,15 +273,19 @@ final class PcFrameDesktopState implements Runnable {
                     win = w;
                 }
             }
-            if (session == 0 || win <= 0) return;
+            if (session == 0 || win <= 0) return false;
             int curActive = activeWinField.getInt(null);
-            if (force || curActive != win) {
+            boolean switched = (curActive != win);
+            if (force || switched) {
                 sendWinFocusMethod.invoke(null, session, win, Boolean.TRUE);
-                if (curActive != win) {
+                if (switched) {
                     Log.i(TAG, "Activated PC Frame window " + win + " (was " + curActive + ") on task " + taskId);
                 }
             }
-        } catch (Throwable ignored) {}
+            return switched;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     Object getSurfaceInfo() {
@@ -295,6 +302,39 @@ final class PcFrameDesktopState implements Runnable {
 
     boolean ownsViewport() {
         return ownsViewport;
+    }
+
+    int getActiveWindow() {
+        if (activeWindow > 0) return activeWindow;
+        try {
+            Object info = surfaceInfo.get(activity);
+            if (info != null) return windowId.getInt(info);
+        } catch (Throwable ignored) {}
+        return 0;
+    }
+
+    void suppressSnap(long durationMs) {
+        suppressSnapUntilMs = Math.max(suppressSnapUntilMs, SystemClock.uptimeMillis() + durationMs);
+        acknowledged = null;
+    }
+
+    void sendMergeTab(int srcX, int srcY, int dstTaskId, int dstWinId, int dstX, int dstY) {
+        int srcWin = getActiveWindow();
+        long sess = activeSession;
+        if (sess == 0) {
+            try {
+                Object info = surfaceInfo.get(activity);
+                if (info != null) sess = sessionId.getLong(info);
+            } catch (Throwable ignored) {}
+        }
+        if (sess == 0 || srcWin <= 0 || dstWinId <= 0 || srcWin == dstWinId) return;
+        suppressSnapUntilMs = SystemClock.uptimeMillis() + 1200L;
+        acknowledged = null;
+        final String cmd = "MERGE_TAB " + taskId + " " + sess + " " + srcWin + " "
+                + srcX + " " + srcY + " " + dstTaskId + " " + dstWinId + " "
+                + dstX + " " + dstY + "\n";
+        Log.i(TAG, "Requesting cross-window tab merge: " + cmd.trim());
+        IO.execute(() -> exchange(cmd));
     }
 
     private final Object moveLock = new Object();
@@ -506,16 +546,20 @@ final class PcFrameDesktopState implements Runnable {
                     deferSnapForPopup = true;
                 }
             }
+            int prevHostW = lastHostW;
+            int prevHostH = lastHostH;
             lastHostW = width;
             lastHostH = height;
 
             // Keep Weston RAIL surface anchored at (0, 0) within each Android task so
-            // touch input coordinates in SessionView map 1:1 without desktop offset drift.
-            boolean exactFit = (rl == 0 && rt == 0 && rw == width && rh == height);
+            // touch input coordinates in SessionView map 1:1 without MslDragLayout drift.
+            // Cross-window tab merge temporarily shifts only the source window via MERGE_TAB.
+            boolean mergeInProgress = SystemClock.uptimeMillis() < suppressSnapUntilMs;
+            boolean exactFit = (Math.abs(rl) <= 4 && Math.abs(rt) <= 4 && Math.abs(rw - width) <= 4 && Math.abs(rh - height) <= 4);
             boolean debounceResize = false;
-            boolean largeJump = (lastHostW > 0 && lastHostH > 0)
-                    && (Math.abs(width - lastHostW) > 150 || Math.abs(height - lastHostH) > 150);
-            if (!deferSnapForPopup && !exactFit) {
+            boolean largeJump = (prevHostW > 0 && prevHostH > 0)
+                    && (Math.abs(width - prevHostW) > 150 || Math.abs(height - prevHostH) > 150);
+            if (!deferSnapForPopup && !mergeInProgress && !exactFit) {
                 if (!largeJump && (width != pendingSnapW || height != pendingSnapH)) {
                     pendingSnapW = width;
                     pendingSnapH = height;
@@ -528,7 +572,7 @@ final class PcFrameDesktopState implements Runnable {
                 pendingSnapW = width;
                 pendingSnapH = height;
             }
-            boolean fits = deferSnapForPopup || exactFit || debounceResize;
+            boolean fits = deferSnapForPopup || mergeInProgress || exactFit || debounceResize;
             String viewport = width >= 160 && width <= 8192 && height >= 120 && height <= 8192
                     ? " " + width + " " + height + (fits ? " 0 " : " 1 ")
                             + desktop.width() + " " + desktop.height() : "";
@@ -551,9 +595,11 @@ final class PcFrameDesktopState implements Runnable {
                                     + (exactFit ? REGISTRATION_REFRESH_MS : MISMATCH_RETRY_MS);
                             if (ownsViewport && !exactFit
                                     && host.getWindowVisibility() == View.VISIBLE
-                                    && !activity.isFinishing()) {
-                                // SystemUI's resize handle holds focus during border/corner resize; always
-                                // re-activate Weston's X11 window so WPS repaints at the new size immediately.
+                                    && !activity.isFinishing()
+                                    && (activity.hasWindowFocus()
+                                        || (SystemClock.uptimeMillis() - lastSizeChangeMs < 600L))) {
+                                // Only re-activate Weston's X11 window when this task is focused or actively
+                                // being resized so background WPS windows never steal X11 focus every 3s.
                                 ensureWindowActivated(true);
                             }
                             if (previouslyOwned && !ownsViewport) {

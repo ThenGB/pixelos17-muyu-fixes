@@ -65,6 +65,13 @@ public final class MuyuWpsMwHelper {
     private static volatile Method sWinMetricsGetBounds;
     private static volatile Field sWinConfigField;
     private static volatile Method sGetWindowingMode;
+    private static volatile Field sFieldDragLayout;
+    private static volatile Field sFieldDragSurfaceInfo;
+    private static volatile Field sFieldDragFullScreen;
+    private static volatile Field sFieldDragActive;
+    private static volatile Field sFieldRailLeft;
+    private static volatile Field sFieldRailTop;
+    private static volatile boolean sDragFieldsResolved = false;
 
     private static int sLastSentW = 0;
     private static int sLastSentH = 0;
@@ -491,6 +498,72 @@ public final class MuyuWpsMwHelper {
                     }
                 }
             }
+            PcFrameDesktopState desktop = sDesktopStates.get(activity);
+            syncFreeformDragLayout(activity, desktop != null ? desktop.getSurfaceInfo() : null);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void syncFreeformDragLayout(Activity activity, Object liveSurfaceInfo) {
+        if (activity == null) return;
+        try {
+            if (!sDragFieldsResolved) {
+                sDragFieldsResolved = true;
+                Class<?> cls = activity.getClass();
+                while (cls != null && cls != Object.class) {
+                    try {
+                        Field fw = cls.getDeclaredField("w");
+                        if ("com.xiaomi.mslglibrary.views.MslDragLayout".equals(fw.getType().getName())) {
+                            fw.setAccessible(true);
+                            sFieldDragLayout = fw;
+                            Class<?> dragCls = fw.getType();
+                            Field fh = dragCls.getDeclaredField("h");
+                            fh.setAccessible(true);
+                            sFieldDragSurfaceInfo = fh;
+                            Field fg = dragCls.getDeclaredField("g");
+                            fg.setAccessible(true);
+                            sFieldDragFullScreen = fg;
+                            Field fk = dragCls.getDeclaredField("k");
+                            fk.setAccessible(true);
+                            sFieldDragActive = fk;
+                            break;
+                        }
+                    } catch (NoSuchFieldException ignored) {}
+                    cls = cls.getSuperclass();
+                }
+            }
+            if (sFieldDragLayout == null) return;
+            Object dragLayout = sFieldDragLayout.get(activity);
+            if (dragLayout == null) return;
+
+            int rl = 0;
+            int rt = 0;
+            if (liveSurfaceInfo != null) {
+                if (sFieldRailLeft == null) {
+                    Field fc = liveSurfaceInfo.getClass().getField("c");
+                    fc.setAccessible(true);
+                    sFieldRailLeft = fc;
+                }
+                if (sFieldRailTop == null) {
+                    Field fd = liveSurfaceInfo.getClass().getField("d");
+                    fd.setAccessible(true);
+                    sFieldRailTop = fd;
+                }
+                rl = sFieldRailLeft.getInt(liveSurfaceInfo);
+                rt = sFieldRailTop.getInt(liveSurfaceInfo);
+                // Fix Xiaomi MslDragLayout.d() bug: it only updates this.h when (m, e, f)
+                // change, leaving stale (c, d) railLeft/railTop after RAIL SNAP moves the
+                // X11 window to (0, 0) at the same width/height.
+                if (sFieldDragSurfaceInfo != null && sFieldDragSurfaceInfo.get(dragLayout) != liveSurfaceInfo) {
+                    sFieldDragSurfaceInfo.set(dragLayout, liveSurfaceInfo);
+                }
+            }
+            boolean snappedToOrigin = (rl == 0 && rt == 0);
+            if (sFieldDragFullScreen != null) {
+                sFieldDragFullScreen.setBoolean(dragLayout, snappedToOrigin);
+            }
+            if (sFieldDragActive != null) {
+                sFieldDragActive.setBoolean(dragLayout, !snappedToOrigin);
+            }
         } catch (Throwable ignored) {}
     }
 
@@ -662,6 +735,7 @@ public final class MuyuWpsMwHelper {
                                 // Always send RAIL ACTIVATE before SessionView dispatches pointer events
                                 // so Weston raises this X11 window even if SC_RESTORE/SNAP lowered it.
                                 desktop.ensureWindowActivated(true);
+                                resetFreeformSurfaceMargins(activity);
                             }
                             if (action == MotionEvent.ACTION_DOWN && ev.getPointerCount() == 1) {
                                 View decor = window.getDecorView();
@@ -778,6 +852,7 @@ public final class MuyuWpsMwHelper {
                         }
                         if (deskBounds != null && desktop != null) {
                             Object sInfo = desktop.getSurfaceInfo();
+                            syncFreeformDragLayout(activity, sInfo);
                             Field modalField = desktop.getModalField();
                             if (sInfo != null && modalField != null) {
                                 boolean wasModal = false;

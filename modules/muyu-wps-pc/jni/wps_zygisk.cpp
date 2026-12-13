@@ -432,6 +432,25 @@ static void apply_viewport_message(const char *line) {
     long long session;
     int window, width, height;
     char extra;
+    if (sscanf(line, "CLOSE %20lld %9d %c", &session, &window, &extra) == 2) {
+        if (session == 0 || window <= 0) return;
+        pthread_mutex_lock(&g_rail_mtx);
+        if (session == supported_snap_session_locked() && g_active_rail != nullptr) {
+            struct SysCommandOrder {
+                uint32_t window_id;
+                uint16_t command;
+                uint16_t pad;
+            } sc = {static_cast<uint32_t>(window), 0xF060 /* SC_CLOSE */, 0};
+            auto syscommand = *reinterpret_cast<uint32_t (**)(void *, const SysCommandOrder *)>(
+                    static_cast<char *>(g_active_rail) + 0x30);
+            if (syscommand != nullptr) {
+                uint32_t rc = syscommand(g_active_rail, &sc);
+                LOGI("RAIL SC_CLOSE for destroyed modal window %d (rc=%u)", window, rc);
+            }
+        }
+        pthread_mutex_unlock(&g_rail_mtx);
+        return;
+    }
     if (sscanf(line, "WORKAREA %20lld %4d %4d %c", &session, &width, &height, &extra) == 3) {
         if (session == 0 || width < 320 || height < 240) return;
         pthread_mutex_lock(&g_rail_mtx);

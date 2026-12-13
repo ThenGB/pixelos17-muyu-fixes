@@ -132,13 +132,17 @@ final class PcFrameDesktopState implements Runnable {
     }
 
     void stop() {
+        stop(false);
+    }
+
+    void stop(boolean destroyed) {
         if (!started) {
-            unregister();
+            unregister(destroyed);
             return;
         }
         started = false;
         main.removeCallbacks(this);
-        unregister();
+        unregister(destroyed);
     }
 
     private Object lookupCandidateSurface(int candidateId) throws ReflectiveOperationException {
@@ -549,8 +553,12 @@ final class PcFrameDesktopState implements Runnable {
     }
 
     private void unregister() {
+        unregister(false);
+    }
+
+    private void unregister(boolean destroyed) {
         if (activeWindow == 0) return;
-        String command = command("off");
+        String command = command(destroyed && knownPopupOrModal ? "close" : "off");
         activeWindow = 0;
         activeSession = 0;
         knownPopupOrModal = false;

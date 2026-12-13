@@ -791,7 +791,7 @@ public final class MuyuWpsMwHelper {
             View.OnLayoutChangeListener listener = sListeners.remove(activity);
             if (target != null && listener != null) target.removeOnLayoutChangeListener(listener);
             PcFrameDesktopState desktop = sDesktopStates.remove(activity);
-            if (desktop != null) desktop.stop();
+            if (desktop != null) desktop.stop(true);
             sLastDragMoveMs.remove(activity);
             sDragCallbacks.remove(activity);
             sCachedDesktopBounds.remove(activity);

@@ -763,9 +763,20 @@ static const char *handle_desktop_state(int client, const char *args) {
     DesktopWindowState *entry = find_desktop_window(task);
     bool same_window = entry && entry->launcher == launcher
             && entry->session == session && entry->window == window;
-    if (strcmp(state, "off") == 0) {
+    if (strcmp(state, "off") == 0 || strcmp(state, "close") == 0) {
+        bool send_close = strcmp(state, "close") == 0;
         if (same_window) *entry = {};
         update_snap_mode();
+        if (send_close && session == g_snap_session && window > 0) {
+            char cmsg[64];
+            snprintf(cmsg, sizeof(cmsg), "CLOSE %lld %d\n", session, window);
+            for (int i = g_mw_sub_count - 1; i >= 0; --i) {
+                if (g_mw_subs[i].rail_pid == g_snap_pid) {
+                    send_viewport_line(g_mw_subs[i].fd, cmsg);
+                }
+            }
+            LOGI("Sent RAIL CLOSE for destroyed modal/popup window %d (task %d)", window, task);
+        }
         return "OK\n";
     }
     bool maximize = strcmp(state, "max") == 0;

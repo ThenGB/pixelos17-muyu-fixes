@@ -892,38 +892,23 @@ public final class MuyuWpsMwHelper {
                                                 } finally {
                                                     release.recycle();
                                                 }
-                                                desktop.suppressSnap(1600L);
-                                                targetDesk.suppressSnap(1600L);
+                                                final Rect savedTargetRect = new Rect(targetRect);
+                                                desktop.suppressSnap(500L);
+                                                targetDesk.suppressSnap(500L);
+                                                // Snap src immediately (0ms, no slide) onto target's exact bounds so
+                                                // the merged window stays at Window 1's position/size from frame 0.
+                                                desktop.setTaskBoundsImmediate(savedTargetRect);
                                                 desktop.sendMergeTab(srcX, srcY, targetAct.getTaskId(),
                                                         targetDesk.getActiveWindow(), dstX, dstY);
                                                 final Activity tgtRef = targetAct;
                                                 final Activity srcRef = activity;
-                                                final PcFrameDesktopState srcDeskRef = desktop;
-                                                final Rect savedTargetRect = new Rect(targetRect);
-                                                final boolean[] boundsApplied = new boolean[1];
-                                                Runnable preserveTargetBounds = new Runnable() {
-                                                    @Override
-                                                    public void run() {
-                                                        if (boundsApplied[0]) return;
-                                                        boolean tgtGone = tgtRef.isFinishing() || tgtRef.isDestroyed()
-                                                                || !sDesktopStates.containsKey(tgtRef);
-                                                        boolean srcAlive = !srcRef.isFinishing() && !srcRef.isDestroyed();
-                                                        if (tgtGone && srcAlive) {
-                                                            boundsApplied[0] = true;
-                                                            srcDeskRef.setTaskBounds(savedTargetRect);
-                                                        }
-                                                    }
-                                                };
-                                                sHandler.postDelayed(preserveTargetBounds, 260L);
-                                                sHandler.postDelayed(preserveTargetBounds, 550L);
                                                 sHandler.postDelayed(new Runnable() {
                                                     @Override
                                                     public void run() {
-                                                        preserveTargetBounds.run();
                                                         scheduleTaskDescriptionSync(tgtRef, true);
                                                         scheduleTaskDescriptionSync(srcRef, true);
                                                     }
-                                                }, 950L);
+                                                }, 700L);
                                                 return Boolean.TRUE;
                                             }
                                         }

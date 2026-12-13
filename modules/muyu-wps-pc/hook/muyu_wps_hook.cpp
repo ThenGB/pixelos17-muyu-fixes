@@ -100,16 +100,20 @@ static void handle_merge(uint32_t src_xid, uint32_t dst_xid) {
     static on_merge_fn fn_merge = (on_merge_fn)dlsym(RTLD_DEFAULT, "_ZN16KPromeMainWindow17onMergeBtnClickedEv");
     if (!fn_merge) return;
 
-    void *src_mw = find_mw_by_xid(src_xid);
-    if (src_mw && (!fn_can || fn_can(src_mw))) {
-        fn_merge(src_mw);
-    }
-    // WPS may silently ignore onMergeBtnClicked() on the primary/home window even when
-    // canMergeIntoOtherWindow() returns true. If both windows still exist, merge dst_xid.
-    if (dst_xid != 0 && dst_xid != src_xid && find_mw_by_xid(src_xid) != nullptr) {
+    // Trigger merge on the TARGET (dst) window first so WPS pulls the dragged tab directly
+    // into dst and closes src, keeping dst at its exact position and size with zero jump.
+    if (dst_xid != 0 && dst_xid != src_xid) {
         void *dst_mw = find_mw_by_xid(dst_xid);
         if (dst_mw && (!fn_can || fn_can(dst_mw))) {
             fn_merge(dst_mw);
+        }
+    }
+    // Fallback: if WPS ignored onMergeBtnClicked() on dst (e.g. primary/home window) and
+    // both windows still exist, trigger merge on src_xid instead.
+    if (find_mw_by_xid(src_xid) != nullptr && (dst_xid == 0 || find_mw_by_xid(dst_xid) != nullptr)) {
+        void *src_mw = find_mw_by_xid(src_xid);
+        if (src_mw && (!fn_can || fn_can(src_mw))) {
+            fn_merge(src_mw);
         }
     }
 }

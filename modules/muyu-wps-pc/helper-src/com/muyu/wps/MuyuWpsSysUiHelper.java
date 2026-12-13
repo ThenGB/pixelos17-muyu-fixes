@@ -1743,12 +1743,28 @@ public final class MuyuWpsSysUiHelper {
         final boolean toMaximized = maxBounds != null
                 && target.width() >= maxBounds.width() - 32
                 && target.height() >= maxBounds.height() - 220;
+        final boolean growing = target.width() > start.width() || target.height() > start.height();
         final float startCorner = toMaximized ? 28f : 0f;
         final float endCorner = toMaximized ? 0f : 28f;
-        final long durationMs = 200L;
+        final long durationMs = 180L;
         final long startNs = System.nanoTime();
         final float sw = (float) start.width();
         final float sh = (float) start.height();
+
+        // When expanding (e.g. Maximize), commit target bounds at t=0 so the Android task and
+        // WPS RAIL SurfaceView expand immediately to crisp 1:1 target pixels while the leash
+        // smoothly animates position + crop (scale=1.0) from start -> target with zero stretch/pop.
+        if (growing) {
+            try {
+                applySurfaceTransform(leash, start.left, start.top, 1f, 1f,
+                        start.width(), start.height(), startCorner);
+                Object wct = sCachedWctCtor.newInstance();
+                sCachedWctSetBounds.invoke(wct, token, target);
+                sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
+            } catch (Throwable e) {
+                Log.w(TAG, "animateTaskBounds upfront commit failed for task " + taskId + ": " + e);
+            }
+        }
 
         final Choreographer choreographer;
         Choreographer chTmp = null;
@@ -1767,16 +1783,18 @@ public final class MuyuWpsSysUiHelper {
                         applySurfaceTransform(leash, target.left, target.top, 1f, 1f,
                                 target.width(), target.height(), endCorner);
                     }
-                    Object wct = sCachedWctCtor.newInstance();
-                    sCachedWctSetBounds.invoke(wct, token, target);
-                    sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
+                    if (!growing) {
+                        Object wct = sCachedWctCtor.newInstance();
+                        sCachedWctSetBounds.invoke(wct, token, target);
+                        sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
+                    }
                     shellHandler.postDelayed(() -> {
                         long[] c2 = sBoundsAnimGen.get(taskId);
                         if (c2 != null && c2[0] == gen && isSurfaceValid(leash)) {
                             applySurfaceTransform(leash, target.left, target.top, 1f, 1f,
                                     target.width(), target.height(), endCorner);
                         }
-                    }, 36L);
+                    }, 32L);
                 } catch (Throwable e) {
                     Log.w(TAG, "animateTaskBounds commit failed for task " + taskId + ": " + e);
                 }
@@ -1795,12 +1813,12 @@ public final class MuyuWpsSysUiHelper {
                 float p = 1f - inv * inv * inv * (float) Math.sqrt(Math.max(0f, inv));
                 float curL = start.left + (target.left - start.left) * p;
                 float curT = start.top + (target.top - start.top) * p;
-                float curW = sw + (target.width() - sw) * p;
-                float curH = sh + (target.height() - sh) * p;
-                float sx = Math.max(0.1f, curW / sw);
-                float sy = Math.max(0.1f, curH / sh);
+                int curW = Math.max(160, Math.round(sw + (target.width() - sw) * p));
+                int curH = Math.max(120, Math.round(sh + (target.height() - sh) * p));
                 float cr = startCorner + (endCorner - startCorner) * p;
-                applySurfaceTransform(leash, curL, curT, sx, sy, start.width(), start.height(), cr);
+                // Keep 1:1 pixel scale (sx=1, sy=1) and animate crop + position so WPS's
+                // native X11 UI never stretches/blurs or snaps back at animation end.
+                applySurfaceTransform(leash, curL, curT, 1f, 1f, curW, curH, cr);
 
                 if (rawT >= 1f) {
                     finishCommit.run();
@@ -1822,7 +1840,8 @@ public final class MuyuWpsSysUiHelper {
     }
 
     private static void handleSetBounds(WpsCaptionSparseArray wrapped, Object taskOrganizer,
-                                        Handler shellHandler, int taskId, int l, int t, int r, int b) {
+                                        Handler shellHandler, int taskId, int l, int t, int r, int b,
+                                        boolean immediate) {
         if (r - l < 160 || b - t < 120) return;
         try {
             Object wrapper = wrapped.getRaw(taskId);
@@ -1839,7 +1858,8 @@ public final class MuyuWpsSysUiHelper {
             Rect[] bm = getTaskBoundsAndMax(info);
             Rect start = bm != null ? bm[0] : null;
             Rect maxBounds = bm != null ? bm[1] : null;
-            animateTaskBounds(taskOrganizer, shellHandler, taskId, token, leash, start, target, maxBounds);
+            animateTaskBounds(taskOrganizer, shellHandler, taskId, token, leash,
+                    immediate ? null : start, target, maxBounds);
         } catch (Throwable e) {
             Log.w(TAG, "handleSetBounds failed for task " + taskId + ": " + e);
         }
@@ -1903,14 +1923,15 @@ public final class MuyuWpsSysUiHelper {
                 String line;
                 while ((line = reader.readLine()) != null) {
                     final String[] parts = line.trim().split(" ");
-                    if (parts.length == 6 && "SET_BOUNDS".equals(parts[0])) {
+                    if (parts.length == 6 && ("SET_BOUNDS".equals(parts[0]) || "SET_BOUNDS_NOW".equals(parts[0]))) {
+                        final boolean immediate = "SET_BOUNDS_NOW".equals(parts[0]);
                         try {
                             final int tid = Integer.parseInt(parts[1]);
                             final int l = Integer.parseInt(parts[2]);
                             final int t = Integer.parseInt(parts[3]);
                             final int r = Integer.parseInt(parts[4]);
                             final int b = Integer.parseInt(parts[5]);
-                            shellHandler.post(() -> handleSetBounds(wrapped, taskOrganizer, shellHandler, tid, l, t, r, b));
+                            shellHandler.post(() -> handleSetBounds(wrapped, taskOrganizer, shellHandler, tid, l, t, r, b, immediate));
                         } catch (NumberFormatException ignored) {}
                         continue;
                     }

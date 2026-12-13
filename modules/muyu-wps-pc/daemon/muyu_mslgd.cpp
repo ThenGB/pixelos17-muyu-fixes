@@ -611,6 +611,21 @@ static int find_wps_desktop_task(int wanted_task, Bounds *current, Bounds *work_
 }
 
 static void exclude_system_bars(Bounds *work_area) {
+    static int s_cached_raw_w = 0;
+    static int s_cached_raw_h = 0;
+    static int s_cached_top = 0;
+    static int s_cached_bottom = 0;
+    const int raw_w = work_area->width();
+    const int raw_h = work_area->height();
+    if (raw_w == s_cached_raw_w && raw_h == s_cached_raw_h && s_cached_bottom > s_cached_top) {
+        if (s_cached_top > work_area->top && s_cached_top < work_area->bottom) {
+            work_area->top = s_cached_top;
+        }
+        if (s_cached_bottom < work_area->bottom && s_cached_bottom > work_area->top) {
+            work_area->bottom = s_cached_bottom;
+        }
+        return;
+    }
     FILE *display = popen("/system/bin/dumpsys window displays 2>&1", "r");
     if (display == nullptr) return;
     char line[4096];
@@ -634,6 +649,10 @@ static void exclude_system_bars(Bounds *work_area) {
         }
     }
     pclose(display);
+    s_cached_raw_w = raw_w;
+    s_cached_raw_h = raw_h;
+    s_cached_top = work_area->top;
+    s_cached_bottom = work_area->bottom;
 }
 
 static bool is_maximized_viewport(const DesktopWindowState &entry) {
@@ -1051,19 +1070,22 @@ int main(int argc, char **argv) {
                 } else {
                     (void)write(cli, "ERR\n", 4);
                 }
-            } else if (strncmp(buf, "SET_BOUNDS ", 11) == 0) {
+            } else if (strncmp(buf, "SET_BOUNDS ", 11) == 0 || strncmp(buf, "SET_BOUNDS_NOW ", 15) == 0) {
+                const bool immediate = (strncmp(buf, "SET_BOUNDS_NOW ", 15) == 0);
+                const char *verb = immediate ? "SET_BOUNDS_NOW" : "SET_BOUNDS";
+                const char *sb_args = immediate ? (buf + 15) : (buf + 11);
                 pid_t launcher;
                 if (!peer_with_uid(cli, g_launcher_uid, &launcher)) {
                     (void)write(cli, "ERR\n", 4);
                 } else {
                     int task = 0, l = 0, t = 0, r = 0, b = 0;
                     char extra;
-                    if (sscanf(buf + 11, "%9d %5d %5d %5d %5d %c", &task, &l, &t, &r, &b, &extra) == 5
+                    if (sscanf(sb_args, "%9d %5d %5d %5d %5d %c", &task, &l, &t, &r, &b, &extra) == 5
                             && task > 0 && r - l >= 160 && b - t >= 120) {
                         bool sent = false;
                         if (g_sysui_fd >= 0) {
                             char msg[96];
-                            int n = snprintf(msg, sizeof(msg), "SET_BOUNDS %d %d %d %d %d\n", task, l, t, r, b);
+                            int n = snprintf(msg, sizeof(msg), "%s %d %d %d %d %d\n", verb, task, l, t, r, b);
                             if (n > 0 && send(g_sysui_fd, msg, static_cast<size_t>(n), MSG_NOSIGNAL) == n) {
                                 sent = true;
                             }

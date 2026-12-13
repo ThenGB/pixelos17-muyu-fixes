@@ -314,9 +314,17 @@ final class PcFrameDesktopState implements Runnable {
     }
 
     void setTaskBounds(android.graphics.Rect bounds) {
+        setTaskBounds(bounds, false);
+    }
+
+    void setTaskBoundsImmediate(android.graphics.Rect bounds) {
+        setTaskBounds(bounds, true);
+    }
+
+    private void setTaskBounds(android.graphics.Rect bounds, boolean immediate) {
         if (bounds == null || taskId <= 0 || bounds.width() < 160 || bounds.height() < 120) return;
-        final String cmd = "SET_BOUNDS " + taskId + " " + bounds.left + " " + bounds.top
-                + " " + bounds.right + " " + bounds.bottom + "\n";
+        final String cmd = (immediate ? "SET_BOUNDS_NOW " : "SET_BOUNDS ") + taskId + " "
+                + bounds.left + " " + bounds.top + " " + bounds.right + " " + bounds.bottom + "\n";
         Log.i(TAG, "Preserving merge target bounds: " + cmd.trim());
         IO.execute(() -> exchange(cmd));
     }
@@ -616,7 +624,7 @@ final class PcFrameDesktopState implements Runnable {
                         } else if ("DEFER".equals(result)) {
                             // Wait for WMShell to lay out the new dimensions.
                             acknowledged = command;
-                            nextRefreshAt = SystemClock.uptimeMillis() + 500;
+                            nextRefreshAt = SystemClock.uptimeMillis() + 180;
                         }
                     }
                     inFlight = false;

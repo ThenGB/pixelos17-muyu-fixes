@@ -25,6 +25,9 @@ final class WpsDocIcons {
     static final String ACTION_TASKBAR_WINDOW_ACTION = "com.muyu.wps.ACTION_TASKBAR_WINDOW_ACTION";
     static final String EXTRA_TASK_ID = "task_id";
     static final String EXTRA_ACTION = "action";
+    static final String ACTION_DOC_TYPE_CHANGED = "com.muyu.wps.ACTION_DOC_TYPE_CHANGED";
+    static final String EXTRA_DOC_TYPE = "doc_type";
+    static final String EXTRA_TITLE = "title";
 
     private WpsDocIcons() {}
 
@@ -47,22 +50,22 @@ final class WpsDocIcons {
                 || lower.endsWith(".rtf") || lower.endsWith(".txt") || lower.endsWith(".odt")
                 || lower.endsWith(".dotx") || lower.endsWith(".dot")
                 || lower.startsWith("document ") || lower.startsWith("document1")
-                || lower.startsWith("dokumen") || lower.contains("文字")) {
+                || lower.startsWith("dokumen") || lower.contains("writer") || lower.contains("文字")) {
             return TYPE_WRITER;
         }
         if (lower.endsWith(".xlsx") || lower.endsWith(".xls") || lower.endsWith(".et")
                 || lower.endsWith(".csv") || lower.endsWith(".ods") || lower.endsWith(".xlsm")
                 || lower.startsWith("book ") || lower.startsWith("book1")
-                || lower.startsWith("sheet ") || lower.contains("表格")) {
+                || lower.startsWith("sheet ") || lower.contains("spreadsheet") || lower.contains("表格")) {
             return TYPE_SHEET;
         }
         if (lower.endsWith(".pptx") || lower.endsWith(".ppt") || lower.endsWith(".dps")
                 || lower.endsWith(".odp") || lower.endsWith(".ppsx")
                 || lower.startsWith("presentation ") || lower.startsWith("presentation1")
-                || lower.startsWith("slide ") || lower.contains("演示")) {
+                || lower.startsWith("slide ") || lower.contains("presentation") || lower.contains("演示")) {
             return TYPE_SLIDE;
         }
-        if (lower.endsWith(".pdf") || lower.contains(" pdf")) {
+        if (lower.endsWith(".pdf") || lower.contains(" pdf") || lower.equals("pdf")) {
             return TYPE_PDF;
         }
         return TYPE_HOME;

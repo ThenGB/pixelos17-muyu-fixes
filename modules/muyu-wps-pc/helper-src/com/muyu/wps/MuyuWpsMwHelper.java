@@ -3,6 +3,10 @@ package com.muyu.wps;
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.PixelCopy;
 import java.net.URLDecoder;
 import android.app.Application;
 import android.app.ActivityOptions;
@@ -54,6 +58,9 @@ public final class MuyuWpsMwHelper {
     private static final WeakHashMap<Activity, Long> sLastDragMoveMs = new WeakHashMap<>();
     private static final WeakHashMap<Activity, Boolean> sDragCallbacks = new WeakHashMap<>();
     private static final WeakHashMap<Activity, String> sLastTaskDescKey = new WeakHashMap<>();
+    private static volatile boolean sSurfaceFieldResolved = false;
+    private static Field sFieldSurfaceView = null;
+    private static final WeakHashMap<Activity, Long> sLastBroadcastMs = new WeakHashMap<>();
     private static volatile long sLastTearOffMs = 0L;
     private static volatile Rect sLastTearOffParentBounds = null;
     private static final WeakHashMap<Activity, Runnable> sRevealRunnables = new WeakHashMap<>();
@@ -731,6 +738,15 @@ public final class MuyuWpsMwHelper {
                                 : getCachedDesktopBounds(activity);
                         PcFrameDesktopState desktop = sDesktopStates.get(activity);
                         if (deskBounds != null && desktop != null) {
+                            if (action == MotionEvent.ACTION_UP && ev.getY() <= 96f * density) {
+                                final Activity actRef = activity;
+                                sHandler.postDelayed(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        scheduleTaskDescriptionSync(actRef);
+                                    }
+                                }, 320L);
+                            }
                             if (action == MotionEvent.ACTION_DOWN) {
                                 // Always send RAIL ACTIVATE before SessionView dispatches pointer events
                                 // so Weston raises this X11 window even if SC_RESTORE/SNAP lowered it.
@@ -990,6 +1006,174 @@ public final class MuyuWpsMwHelper {
     private static void scheduleTaskDescriptionSync(final Activity activity) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
         if (!isLinuxVirtualActivity(activity)) return;
+        // Run PixelCopy on UI/Handler thread when window has focus or hasn't been classified yet;
+        // otherwise keep the last known docType and only re-broadcast if needed.
+        final boolean hasKey;
+        synchronized (sLastTaskDescKey) {
+            hasKey = sLastTaskDescKey.containsKey(activity);
+        }
+        if (activity.hasWindowFocus() || !hasKey) {
+            detectDocTypeFromSurface(activity);
+        } else {
+            // Re-broadcast cached docType periodically so Launcher stays synced after restarts
+            final String cached;
+            synchronized (sLastTaskDescKey) {
+                cached = sLastTaskDescKey.get(activity);
+            }
+            if (cached != null) {
+                int sep = cached.indexOf('|');
+                if (sep > 0) {
+                    maybeBroadcastDocType(activity, cached.substring(0, sep), cached.substring(sep + 1), false);
+                }
+            }
+        }
+    }
+
+    private static SurfaceView findWpsSurfaceView(Activity activity) {
+        try {
+            if (!sSurfaceFieldResolved) {
+                sSurfaceFieldResolved = true;
+                Class<?> cls = activity.getClass();
+                while (cls != null && cls != Object.class) {
+                    try {
+                        Field fu = cls.getDeclaredField("u");
+                        if (SurfaceView.class.isAssignableFrom(fu.getType())) {
+                            fu.setAccessible(true);
+                            sFieldSurfaceView = fu;
+                            break;
+                        }
+                    } catch (NoSuchFieldException ignored) {}
+                    cls = cls.getSuperclass();
+                }
+            }
+            if (sFieldSurfaceView != null) {
+                Object v = sFieldSurfaceView.get(activity);
+                if (v instanceof SurfaceView) return (SurfaceView) v;
+            }
+            Window w = activity.getWindow();
+            if (w != null && w.getDecorView() != null) {
+                return findFirstSurfaceView(w.getDecorView());
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static SurfaceView findFirstSurfaceView(View v) {
+        if (v instanceof SurfaceView) return (SurfaceView) v;
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                SurfaceView found = findFirstSurfaceView(vg.getChildAt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static void detectDocTypeFromSurface(final Activity activity) {
+        PcFrameDesktopState desk = sDesktopStates.get(activity);
+        if (desk != null && desk.isModalWindow()) {
+            applyDetectedDocType(activity, WpsDocIcons.TYPE_HOME, "WPS Office");
+            return;
+        }
+        final SurfaceView sv = findWpsSurfaceView(activity);
+        if (sv == null) {
+            fallbackTitleSync(activity);
+            return;
+        }
+        SurfaceHolder holder = sv.getHolder();
+        if (holder == null || holder.getSurface() == null || !holder.getSurface().isValid()) {
+            fallbackTitleSync(activity);
+            return;
+        }
+        final int sw = sv.getWidth();
+        final int sh = sv.getHeight();
+        if (sw < 300 || sh < 200) {
+            return;
+        }
+        final int capW = Math.min(sw, 640);
+        final int capH = Math.min(sh, 130);
+        try {
+            final Bitmap bmp = Bitmap.createBitmap(capW, capH, Bitmap.Config.ARGB_8888);
+            final Rect srcRect = new Rect(0, 0, capW, capH);
+            PixelCopy.request(sv, srcRect, bmp, new PixelCopy.OnPixelCopyFinishedListener() {
+                @Override
+                public void onPixelCopyFinished(int copyResult) {
+                    try {
+                        if (copyResult == PixelCopy.SUCCESS) {
+                            String docType = classifyWpsHeaderBitmap(bmp);
+                            applyDetectedDocType(activity, docType, WpsDocIcons.displayGroupName(docType));
+                        } else {
+                            fallbackTitleSync(activity);
+                        }
+                    } finally {
+                        bmp.recycle();
+                    }
+                }
+            }, sHandler);
+        } catch (Throwable e) {
+            fallbackTitleSync(activity);
+        }
+    }
+
+    private static String classifyWpsHeaderBitmap(Bitmap bmp) {
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        // Band A: Active ribbon tab text + underline (y = 64..102, x = 75..480).
+        // Stops cleanly above the ribbon toolbar icons (y >= 106) so blue toolbar icons in
+        // Spreadsheets/Presentation never pollute the document-type accent signal.
+        int[] bandA = countAccentPixels(bmp, Math.min(75, w), Math.min(w, 480), Math.min(64, h), Math.min(102, h));
+        String winA = pickAccentWinner(bandA, 4);
+        if (winA != null) return winA;
+
+        // Band B: Active tab icon strip (y = 14..46, x = 75..480, skipping red WPS Home logo at x < 75).
+        int[] bandB = countAccentPixels(bmp, Math.min(75, w), Math.min(w, 480), Math.min(14, h), Math.min(46, h));
+        String winB = pickAccentWinner(bandB, 4);
+        if (winB != null) return winB;
+
+        return WpsDocIcons.TYPE_HOME;
+    }
+
+    private static int[] countAccentPixels(Bitmap bmp, int x0, int x1, int y0, int y1) {
+        // [0]=writer(blue), [1]=sheet(green), [2]=slide(orange), [3]=pdf(red)
+        int[] counts = new int[4];
+        for (int y = y0; y < y1; y += 2) {
+            for (int x = x0; x < x1; x += 2) {
+                int px = bmp.getPixel(x, y);
+                int r = Color.red(px);
+                int g = Color.green(px);
+                int b = Color.blue(px);
+                if (b >= 135 && b > r + 35 && b > g + 15) {
+                    counts[0]++;
+                } else if (g >= 95 && g > r + 25 && g > b + 12) {
+                    counts[1]++;
+                } else if (r >= 165 && g >= 55 && g <= 165 && b <= 95 && r > g + 30) {
+                    counts[2]++;
+                } else if (r >= 165 && g <= 65 && b <= 65 && r > g + 90) {
+                    counts[3]++;
+                }
+            }
+        }
+        return counts;
+    }
+
+    private static String pickAccentWinner(int[] counts, int minPixels) {
+        int bestIdx = -1;
+        int bestVal = minPixels - 1;
+        for (int i = 0; i < counts.length; i++) {
+            if (counts[i] > bestVal) {
+                bestVal = counts[i];
+                bestIdx = i;
+            }
+        }
+        if (bestIdx == 0) return WpsDocIcons.TYPE_WRITER;
+        if (bestIdx == 1) return WpsDocIcons.TYPE_SHEET;
+        if (bestIdx == 2) return WpsDocIcons.TYPE_SLIDE;
+        if (bestIdx == 3) return WpsDocIcons.TYPE_PDF;
+        return null;
+    }
+
+    private static void fallbackTitleSync(final Activity activity) {
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -1035,23 +1219,53 @@ public final class MuyuWpsMwHelper {
             if (bestTitle == null) return;
             final String clean = WpsDocIcons.cleanTitle(bestTitle);
             final String docType = WpsDocIcons.classifyDocType(clean);
-            final String key = docType + "|" + clean;
-            synchronized (sLastTaskDescKey) {
-                if (key.equals(sLastTaskDescKey.get(activity))) return;
+            applyDetectedDocType(activity, docType, clean);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void applyDetectedDocType(final Activity activity, final String docType, final String cleanTitle) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        final String key = docType + "|" + cleanTitle;
+        boolean changed;
+        synchronized (sLastTaskDescKey) {
+            changed = !key.equals(sLastTaskDescKey.get(activity));
+            if (changed) {
                 sLastTaskDescKey.put(activity, key);
             }
-            final Bitmap icon = WpsDocIcons.createIconBitmap(docType, 128, 1);
-            activity.runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    if (activity.isFinishing() || activity.isDestroyed()) return;
-                    try {
-                        activity.setTaskDescription(new ActivityManager.TaskDescription(clean, icon));
-                        Log.i(TAG, "Updated TaskDescription for task " + activity.getTaskId()
-                                + ": [" + docType + "] " + clean);
-                    } catch (Throwable ignored) {}
+        }
+        maybeBroadcastDocType(activity, docType, cleanTitle, changed);
+        if (!changed) return;
+
+        final Bitmap icon = WpsDocIcons.createIconBitmap(docType, 128, 1);
+        activity.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (activity.isFinishing() || activity.isDestroyed()) return;
+                try {
+                    activity.setTaskDescription(new ActivityManager.TaskDescription(cleanTitle, icon));
+                    Log.i(TAG, "Updated TaskDescription for task " + activity.getTaskId()
+                            + ": [" + docType + "] " + cleanTitle);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    private static void maybeBroadcastDocType(Activity activity, String docType, String title, boolean force) {
+        try {
+            long now = SystemClock.uptimeMillis();
+            synchronized (sLastBroadcastMs) {
+                Long last = sLastBroadcastMs.get(activity);
+                if (!force && last != null && (now - last) < 4000L) {
+                    return;
                 }
-            });
+                sLastBroadcastMs.put(activity, now);
+            }
+            Intent intent = new Intent(WpsDocIcons.ACTION_DOC_TYPE_CHANGED);
+            intent.setPackage("com.google.android.apps.nexuslauncher");
+            intent.putExtra(WpsDocIcons.EXTRA_TASK_ID, activity.getTaskId());
+            intent.putExtra(WpsDocIcons.EXTRA_DOC_TYPE, docType);
+            intent.putExtra(WpsDocIcons.EXTRA_TITLE, title);
+            activity.sendBroadcast(intent);
         } catch (Throwable ignored) {}
     }
 }

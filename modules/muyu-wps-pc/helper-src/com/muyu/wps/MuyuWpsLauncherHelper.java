@@ -4,6 +4,13 @@ import android.app.ActivityManager;
 import android.app.Application;
 import android.content.Context;
 import android.content.Intent;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.Set;
+import java.util.HashSet;
+import java.lang.reflect.Constructor;
+import android.os.Build;
+import android.content.IntentFilter;
+import android.content.BroadcastReceiver;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -22,9 +29,11 @@ import android.widget.LinearLayout;
 import android.widget.PopupWindow;
 import android.widget.TextView;
 
+import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -59,6 +68,7 @@ public final class MuyuWpsLauncherHelper {
     private static volatile PopupWindow sActivePicker;
     private static volatile String sLastSignature = "";
     private static volatile int sCycleIndex = 0;
+    private static final ConcurrentHashMap<Integer, String[]> sLiveTaskMeta = new ConcurrentHashMap<>();
 
     private MuyuWpsLauncherHelper() {}
 
@@ -81,6 +91,40 @@ public final class MuyuWpsLauncherHelper {
                     main.postDelayed(this, 450L);
                 }
             };
+            try {
+                IntentFilter filter = new IntentFilter(WpsDocIcons.ACTION_DOC_TYPE_CHANGED);
+                BroadcastReceiver rx = new BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context context, Intent intent) {
+                        if (intent == null) return;
+                        int tid = intent.getIntExtra(WpsDocIcons.EXTRA_TASK_ID, -1);
+                        String dt = intent.getStringExtra(WpsDocIcons.EXTRA_DOC_TYPE);
+                        String title = intent.getStringExtra(WpsDocIcons.EXTRA_TITLE);
+                        if (tid > 0 && dt != null && !dt.isEmpty()) {
+                            String cleanTitle = (title != null && !title.isEmpty())
+                                    ? title : WpsDocIcons.displayGroupName(dt);
+                            String[] prev = sLiveTaskMeta.put(tid, new String[]{dt, cleanTitle});
+                            if (prev == null || !dt.equals(prev[0]) || !cleanTitle.equals(prev[1])) {
+                                Log.i(TAG, "Received live docType for task " + tid + ": [" + dt + "] " + cleanTitle);
+                                main.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        try { syncTaskbar(app); } catch (Throwable ignored) {}
+                                    }
+                                });
+                            }
+                        }
+                    }
+                };
+                if (Build.VERSION.SDK_INT >= 33) {
+                    Context.class.getMethod("registerReceiver", BroadcastReceiver.class, IntentFilter.class, int.class)
+                            .invoke(app, rx, filter, 2);
+                } else {
+                    app.registerReceiver(rx, filter);
+                }
+            } catch (Throwable e) {
+                Log.w(TAG, "Failed to register docType receiver", e);
+            }
             main.postDelayed(poller, 1200L);
             Log.i(TAG, "Installed WPS multi-instance Desktop Taskbar helper");
             return true;
@@ -135,13 +179,12 @@ public final class MuyuWpsLauncherHelper {
             return;
         }
 
-        // Collect all running WPS tasks grouped by docType
+        // Collect all running WPS tasks (from taskbarRunningTasks + any extra tasks in DesktopTask/allRecentTasks)
+        List<WpsTaskEntry> allWps = collectAllRunningWpsEntries(recentCtrl, running);
         Map<String, List<WpsTaskEntry>> groups = new LinkedHashMap<>();
         StringBuilder sig = new StringBuilder();
-        for (int i = 0; i < running.size(); i++) {
-            Object gt = running.get(i);
-            WpsTaskEntry entry = extractWpsEntry(gt);
-            if (entry == null) continue;
+        for (int i = 0; i < allWps.size(); i++) {
+            WpsTaskEntry entry = allWps.get(i);
             List<WpsTaskEntry> list = groups.get(entry.docType);
             if (list == null) {
                 list = new ArrayList<>();
@@ -161,7 +204,7 @@ public final class MuyuWpsLauncherHelper {
 
         // Only separate into per-doc-type running icons when 2+ WPS windows are open
         // OR when a specific document type (Writer/Sheet/Slide/PDF) is open.
-        boolean hasDocType = groups.size() > 1 || !groups.containsKey(WpsDocIcons.TYPE_HOME);
+        boolean hasDocType = groups.size() > 1 || allWps.size() > 1 || !groups.containsKey(WpsDocIcons.TYPE_HOME);
         if (!hasDocType) return;
 
         // Ensure TaskbarRecentAppsController.shownTasks contains 1 representative GroupTask per docType group
@@ -188,9 +231,13 @@ public final class MuyuWpsLauncherHelper {
                 || (shownTasks != null && !sameTaskIdList(shownTasks, desiredShown));
         if (needsCommit) {
             setField(recentCtrl, "shownTasks", desiredShown);
-            invokeNoArg(viewCtrl, "commitRunningAppsToUI");
+            boolean committedDirect = commitShownTasksDirectly(viewCtrl, recentCtrl, desiredShown);
+            if (!committedDirect) {
+                invokeNoArg(viewCtrl, "commitRunningAppsToUI");
+            }
             sLastSignature = newSig;
-            Log.i(TAG, "Updated Taskbar WPS groups (" + groups.size() + " types): " + newSig);
+            Log.i(TAG, "Updated Taskbar WPS groups (" + groups.size() + " types, direct="
+                    + committedDirect + "): " + newSig);
         }
 
         // Decorate each WPS BubbleTextView with its per-doc-type icon, stack badge, and click/long-press handlers
@@ -501,6 +548,129 @@ public final class MuyuWpsLauncherHelper {
         }
     }
 
+    private static boolean commitShownTasksDirectly(Object viewCtrl, Object recentCtrl, List<Object> desiredShown) {
+        try {
+            Object modelCallbacks = getField(viewCtrl, "mModelCallbacks");
+            if (modelCallbacks == null) return false;
+            Method targetMethod = null;
+            for (Class<?> c = modelCallbacks.getClass(); c != null && c != Object.class && targetMethod == null; c = c.getSuperclass()) {
+                for (Method m : c.getDeclaredMethods()) {
+                    if ("commitHotseatItemUpdates".equals(m.getName()) && m.getParameterTypes().length == 4) {
+                        m.setAccessible(true);
+                        targetMethod = m;
+                        break;
+                    }
+                }
+            }
+            if (targetMethod == null) return false;
+            Class<?> itemArrayType = targetMethod.getParameterTypes()[0];
+            Class<?> itemComponentType = itemArrayType.getComponentType();
+            @SuppressWarnings("unchecked")
+            List<Object> hotseatList = (List<Object>) getField(recentCtrl, "shownHotseatItems");
+            int count = hotseatList != null ? hotseatList.size() : 0;
+            Object hotseatArr = Array.newInstance(itemComponentType, count);
+            for (int i = 0; i < count; i++) {
+                Array.set(hotseatArr, i, hotseatList.get(i));
+            }
+            targetMethod.invoke(modelCallbacks, hotseatArr, desiredShown, Collections.emptyList(), Boolean.FALSE);
+            return true;
+        } catch (Throwable e) {
+            Log.w(TAG, "commitShownTasksDirectly failed: " + e);
+            return false;
+        }
+    }
+
+    private static List<WpsTaskEntry> collectAllRunningWpsEntries(Object recentCtrl, List<Object> running) {
+        List<WpsTaskEntry> result = new ArrayList<>();
+        Set<Integer> seenIds = new HashSet<>();
+        Class<?> singleTaskCls = null;
+
+        if (running != null) {
+            for (int i = 0; i < running.size(); i++) {
+                Object gt = running.get(i);
+                if (gt == null) continue;
+                if (singleTaskCls == null && gt.getClass().getSimpleName().contains("SingleTask")) {
+                    singleTaskCls = gt.getClass();
+                }
+                Object tasksObj = invokeNoArgRet(gt, "getTasks");
+                if (tasksObj instanceof List && ((List<?>) tasksObj).size() > 1) {
+                    List<?> inner = (List<?>) tasksObj;
+                    for (int j = 0; j < inner.size(); j++) {
+                        Object t = inner.get(j);
+                        Object wrapped = wrapAsSingleTask(t, singleTaskCls);
+                        WpsTaskEntry e = extractWpsEntry(wrapped != null ? wrapped : gt);
+                        if (e != null && seenIds.add(e.taskId)) {
+                            result.add(e);
+                        }
+                    }
+                } else {
+                    WpsTaskEntry e = extractWpsEntry(gt);
+                    if (e != null && seenIds.add(e.taskId)) {
+                        result.add(e);
+                    }
+                }
+            }
+        }
+
+        // Also check allRecentTasks for any DesktopTask containing additional running WPS tasks
+        try {
+            Set<Integer> runningIds = new HashSet<>();
+            Object rIdsObj = invokeNoArgRet(recentCtrl, "getRunningTaskIds");
+            if (rIdsObj instanceof Iterable) {
+                for (Object idObj : (Iterable<?>) rIdsObj) {
+                    if (idObj instanceof Number) runningIds.add(((Number) idObj).intValue());
+                }
+            }
+            @SuppressWarnings("unchecked")
+            List<Object> allRecent = (List<Object>) getField(recentCtrl, "allRecentTasks");
+            if (allRecent != null) {
+                for (int i = 0; i < allRecent.size(); i++) {
+                    Object gt = allRecent.get(i);
+                    if (gt == null) continue;
+                    if (singleTaskCls == null && gt.getClass().getSimpleName().contains("SingleTask")) {
+                        singleTaskCls = gt.getClass();
+                    }
+                    Object tasksObj = invokeNoArgRet(gt, "getTasks");
+                    if (tasksObj instanceof List) {
+                        List<?> inner = (List<?>) tasksObj;
+                        for (int j = 0; j < inner.size(); j++) {
+                            Object t = inner.get(j);
+                            WpsTaskEntry probe = extractWpsEntry(t);
+                            if (probe == null || seenIds.contains(probe.taskId)) continue;
+                            if (!runningIds.isEmpty() && !runningIds.contains(probe.taskId)) continue;
+                            Object wrapped = wrapAsSingleTask(t, singleTaskCls);
+                            if (wrapped != null) {
+                                WpsTaskEntry e = new WpsTaskEntry(probe.taskId, probe.docType, probe.title, wrapped);
+                                seenIds.add(e.taskId);
+                                result.add(e);
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        return result;
+    }
+
+    private static Object wrapAsSingleTask(Object taskObj, Class<?> singleTaskCls) {
+        if (taskObj == null) return null;
+        try {
+            Class<?> cls = singleTaskCls;
+            if (cls == null) {
+                cls = Class.forName("com.android.quickstep.util.SingleTask");
+            }
+            for (Constructor<?> ctor : cls.getDeclaredConstructors()) {
+                Class<?>[] pt = ctor.getParameterTypes();
+                if (pt.length == 1 && pt[0].isAssignableFrom(taskObj.getClass())) {
+                    ctor.setAccessible(true);
+                    return ctor.newInstance(taskObj);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     private static Object unwrapTaskObject(Object obj) {
         if (obj == null) return null;
         String cn = obj.getClass().getName();
@@ -543,6 +713,10 @@ public final class MuyuWpsLauncherHelper {
             }
             if (!WPS_PACKAGE.equals(pkg)) return null;
             int taskId = ((Number) getField(key, "id")).intValue();
+            String[] liveMeta = sLiveTaskMeta.get(taskId);
+            if (liveMeta != null && liveMeta.length >= 2) {
+                return new WpsTaskEntry(taskId, liveMeta[0], liveMeta[1], groupTask);
+            }
             String label = null;
             Object td = getField(task, "taskDescription");
             if (td instanceof ActivityManager.TaskDescription) {

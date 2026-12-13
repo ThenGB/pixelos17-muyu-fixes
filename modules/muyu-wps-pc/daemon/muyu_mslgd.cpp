@@ -103,23 +103,29 @@ static bool is_systemui_peer(int client) {
     return n > 0 && strcmp(cmdline, "com.android.systemui") == 0;
 }
 
-static bool forward_sysui_drag(const char *verb, int task, int dx, int dy) {
-    if (g_sysui_fd < 0) return false;
-    char msg[96];
-    int n = snprintf(msg, sizeof(msg), "%s %d %d %d\n", verb, task, dx, dy);
-    if (n <= 0) return false;
-    ssize_t sent = send(g_sysui_fd, msg, static_cast<size_t>(n), MSG_NOSIGNAL | MSG_DONTWAIT);
-    if (sent == n) return true;
+static bool send_sysui_line(const char *msg, bool allow_drop) {
+    if (g_sysui_fd < 0 || !msg) return false;
+    size_t n = strlen(msg);
+    if (n == 0) return false;
+    ssize_t sent = send(g_sysui_fd, msg, n, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (sent == static_cast<ssize_t>(n)) return true;
     if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        // Drop only intermediate DRAG_MOVE if socket buffer is momentarily full; never drop START/END
-        if (strcmp(verb, "DRAG_MOVE") == 0) return true;
-        sent = send(g_sysui_fd, msg, static_cast<size_t>(n), MSG_NOSIGNAL);
-        if (sent == n) return true;
+        if (allow_drop) return true;
+        sent = send(g_sysui_fd, msg, n, MSG_NOSIGNAL);
+        if (sent == static_cast<ssize_t>(n)) return true;
     }
     LOGW("SystemUI drag socket disconnected (errno=%d); closing", errno);
     close(g_sysui_fd);
     g_sysui_fd = -1;
     return false;
+}
+
+static bool forward_sysui_drag(const char *verb, int task, int dx, int dy) {
+    if (g_sysui_fd < 0) return false;
+    char msg[96];
+    int n = snprintf(msg, sizeof(msg), "%s %d %d %d\n", verb, task, dx, dy);
+    if (n <= 0) return false;
+    return send_sysui_line(msg, strcmp(verb, "DRAG_MOVE") == 0);
 }
 static char g_mw_size[24] = "";
 
@@ -750,6 +756,16 @@ static bool request_desktop_resize(DesktopWindowState *entry, int task, bool max
             return false;
         }
     }
+    // Warm system bar inset cache in parent once so forked resize workers inherit it without
+    // spawning dumpsys window displays on every Maximize/Restore.
+    static bool s_bars_warmed = false;
+    if (!s_bars_warmed) {
+        Bounds cur_tmp, wa_tmp;
+        if (find_wps_desktop_task(task, &cur_tmp, &wa_tmp) == task) {
+            exclude_system_bars(&wa_tmp);
+            s_bars_warmed = true;
+        }
+    }
     pid_t worker = resize_wps_desktop(task, maximize);
     if (worker < 0) return false;
     if (entry != nullptr) {
@@ -782,8 +798,8 @@ static const char *handle_desktop_state(int client, const char *args) {
                             &width, &height, &needs_resize, &task_width, &task_height,
                             &origin_x, &origin_y, &extra);
         if ((parsed != 5 && parsed != 7)
-                || width < 320 || task_width < width || task_width > 8192
-                || height < 240 || task_height < height || task_height > 8192
+                || width < 160 || task_width < width || task_width > 8192
+                || height < 120 || task_height < height || task_height > 8192
                 || origin_x < 0 || origin_x > 8192 || origin_y < 0 || origin_y > 8192
                 || (needs_resize != 0 && needs_resize != 1)) return "ERR\n";
     }
@@ -834,6 +850,10 @@ static const char *handle_desktop_state(int client, const char *args) {
         entry->maximized = maximize;
         // Publish dimensions after the Android task completes this semantic state change.
         return session == g_snap_session ? "DEFER\n" : "OK\n";
+    } else if (entry->has_requested_resize
+            && (entry->resize_worker <= 0 || waitpid(entry->resize_worker, nullptr, WNOHANG) != 0)) {
+        entry->resize_worker = 0;
+        entry->has_requested_resize = false;
     }
     entry->viewport_width = width;
     entry->viewport_height = height;
@@ -942,7 +962,31 @@ static const char *handle_merge_tab(int client, const char *args) {
     return sent_x11 ? "OK\n" : "ERR\n";
 }
 
+static bool is_safe_shell_str(const char *s) {
+    if (!s) return false;
+    for (const char *p = s; *p; ++p) {
+        if (*p == '\'' || *p == '"' || *p == ';' || *p == '|' || *p == '&'
+                || *p == '`' || *p == '$' || *p == '\n' || *p == '\r') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool is_trusted_prop_peer(int client) {
+    struct ucred peer = {};
+    socklen_t len = sizeof(peer);
+    if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0) return false;
+    return peer.uid == 0 || peer.uid == g_app_uid
+            || (g_launcher_uid != static_cast<uid_t>(-1) && peer.uid == g_launcher_uid)
+            || (g_rdp_uid != static_cast<uid_t>(-1) && peer.uid == g_rdp_uid);
+}
+
 static void handle_prop(const char *key, const char *val) {
+    if (!is_safe_shell_str(key) || !is_safe_shell_str(val)) {
+        LOGW("Rejected unsafe propctl key/value");
+        return;
+    }
     LOGI("CMD: %s = '%s'", key, val);
     set_prop(key, val);
 
@@ -1082,11 +1126,14 @@ int main(int argc, char **argv) {
                     char extra;
                     if (sscanf(sb_args, "%9d %5d %5d %5d %5d %c", &task, &l, &t, &r, &b, &extra) == 5
                             && task > 0 && r - l >= 160 && b - t >= 120) {
+                        if (DesktopWindowState *sb_entry = find_desktop_window(task)) {
+                            sb_entry->has_requested_resize = false;
+                        }
                         bool sent = false;
                         if (g_sysui_fd >= 0) {
                             char msg[96];
                             int n = snprintf(msg, sizeof(msg), "%s %d %d %d %d %d\n", verb, task, l, t, r, b);
-                            if (n > 0 && send(g_sysui_fd, msg, static_cast<size_t>(n), MSG_NOSIGNAL) == n) {
+                            if (n > 0 && send_sysui_line(msg, false)) {
                                 sent = true;
                             }
                         }
@@ -1148,6 +1195,18 @@ int main(int argc, char **argv) {
                     char extra;
                     if (sscanf(args, "%9d %5d %5d %c", &task, &dx, &dy, &extra) == 3
                             && task > 0 && dx >= -4096 && dx <= 4096 && dy >= -4096 && dy <= 4096) {
+                        if (strcmp(verb, "DRAG_START") == 0) {
+                            if (DesktopWindowState *drag_entry = find_desktop_window(task)) {
+                                if (drag_entry->maximized || drag_entry->has_requested_resize) {
+                                    drag_entry->maximized = false;
+                                    drag_entry->has_requested_resize = false;
+                                    drag_entry->requested_maximized = false;
+                                    char saved_file[64];
+                                    snprintf(saved_file, sizeof(saved_file), "/dev/.muyu_wps_restore_bounds.%d", task);
+                                    unlink(saved_file);
+                                }
+                            }
+                        }
                         if (forward_sysui_drag(verb, task, dx, dy)) {
                             (void)write(cli, "SYSUI\n", 6);
                         } else if (strcmp(verb, "DRAG_END") == 0) {
@@ -1241,8 +1300,10 @@ int main(int argc, char **argv) {
                         }
                     } else if (strcmp(payload, "sys.mslg.mw_size") == 0) {
                         ok = store_workarea(eq + 1);
-                    } else {
+                    } else if (is_trusted_prop_peer(cli)) {
                         handle_prop(payload, eq + 1);
+                    } else {
+                        ok = false;
                     }
                 }
                 const char *reply = ok ? "OK\n" : "ERR\n";

@@ -73,6 +73,8 @@ public final class MuyuWpsLauncherHelper {
     private static volatile int sObservedTaskbarHash = 0;
     private static volatile Handler sMainHandler;
     private static volatile boolean sPendingHierarchySync = false;
+    private static volatile boolean sSuspendedAutohide = false;
+    private static final int TAG_MUYU_DECOR_SIG = 0x57505344;
 
     private MuyuWpsLauncherHelper() {}
 
@@ -211,6 +213,9 @@ public final class MuyuWpsLauncherHelper {
         // Prune closed WPS taskIds from sLiveTaskMeta so stale metadata never accumulates
         if (allWps.isEmpty()) {
             if (!sLiveTaskMeta.isEmpty()) sLiveTaskMeta.clear();
+            if (sSuspendedAutohide) {
+                setTaskbarAutohideSuspended(controllers, false);
+            }
             sLastSignature = "";
             return;
         } else if (sLiveTaskMeta.size() > allWps.size()) {
@@ -274,6 +279,27 @@ public final class MuyuWpsLauncherHelper {
 
     private static volatile long sLastUnstashLogMs = 0L;
 
+    private static void setTaskbarAutohideSuspended(Object controllers, boolean suspend) {
+        try {
+            Object autoCtrl = getFieldOrByType(controllers, "taskbarAutohideSuspendController",
+                    "TaskbarAutohideSuspendController");
+            if (autoCtrl != null) {
+                for (Method m : autoCtrl.getClass().getDeclaredMethods()) {
+                    if ("updateFlag".equals(m.getName()) && m.getParameterTypes().length == 2
+                            && m.getParameterTypes()[0] == int.class && m.getParameterTypes()[1] == boolean.class) {
+                        m.setAccessible(true);
+                        Field ff = findField(autoCtrl.getClass(), "FLAG_AUTOHIDE_SUSPEND_IN_LAUNCHER");
+                        int flagVal = (ff != null && ff.get(null) instanceof Number)
+                                ? ((Number) ff.get(null)).intValue() : 16;
+                        m.invoke(autoCtrl, flagVal, suspend);
+                        sSuspendedAutohide = suspend;
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private static void ensureTaskbarUnstashed(Object controllers) {
         try {
             Object stashCtrl = getFieldOrByType(controllers, "taskbarStashController", "TaskbarStashController");
@@ -282,24 +308,7 @@ public final class MuyuWpsLauncherHelper {
             if (Boolean.TRUE.equals(imeObj)) return;
 
             // Suspend transient auto-hide while WPS Desktop Mode is active
-            try {
-                Object autoCtrl = getFieldOrByType(controllers, "taskbarAutohideSuspendController",
-                        "TaskbarAutohideSuspendController");
-                if (autoCtrl != null) {
-                    for (Method m : autoCtrl.getClass().getDeclaredMethods()) {
-                        if ("updateFlag".equals(m.getName()) && m.getParameterTypes().length == 2
-                                && m.getParameterTypes()[0] == int.class && m.getParameterTypes()[1] == boolean.class) {
-                            m.setAccessible(true);
-                            // FLAG_AUTOHIDE_SUSPEND_TRANSIENT_TASKBAR = 1 << 7 (128) or 1 << 4 (16)
-                            Field ff = findField(autoCtrl.getClass(), "FLAG_AUTOHIDE_SUSPEND_IN_LAUNCHER");
-                            int flagVal = (ff != null && ff.get(null) instanceof Number)
-                                    ? ((Number) ff.get(null)).intValue() : 16;
-                            m.invoke(autoCtrl, flagVal, true);
-                            break;
-                        }
-                    }
-                }
-            } catch (Throwable ignored) {}
+            setTaskbarAutohideSuspended(controllers, true);
 
             Object stashedObj = getField(stashCtrl, "mIsStashed");
             if (!Boolean.TRUE.equals(stashedObj)) return;
@@ -406,6 +415,16 @@ public final class MuyuWpsLauncherHelper {
             if (group == null || group.isEmpty()) continue;
 
             applyDocIconToView(child, tagEntry.docType, group.size());
+            StringBuilder gsig = new StringBuilder(tagEntry.docType);
+            for (int j = 0; j < group.size(); j++) {
+                WpsTaskEntry ge = group.get(j);
+                gsig.append(':').append(ge.taskId).append(':').append(ge.title);
+            }
+            String groupSig = gsig.toString();
+            if (groupSig.equals(child.getTag(TAG_MUYU_DECOR_SIG))) {
+                continue;
+            }
+            child.setTag(TAG_MUYU_DECOR_SIG, groupSig);
             final String docType = tagEntry.docType;
             final List<WpsTaskEntry> snapshot = new ArrayList<>(group);
 
@@ -415,7 +434,7 @@ public final class MuyuWpsLauncherHelper {
                     if (snapshot.size() == 1) {
                         sendWindowAction(v.getContext(), snapshot.get(0).taskId, "focus");
                     } else {
-                        int idx = Math.abs(sCycleIndex++) % snapshot.size();
+                        int idx = (sCycleIndex++ & 0x7fffffff) % snapshot.size();
                         sendWindowAction(v.getContext(), snapshot.get(idx).taskId, "focus");
                     }
                 }

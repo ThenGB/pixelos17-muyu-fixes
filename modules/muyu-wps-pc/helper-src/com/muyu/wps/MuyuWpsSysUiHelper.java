@@ -464,6 +464,16 @@ public final class MuyuWpsSysUiHelper {
             sLastReapplyMs.remove(key);
             sLastRemovedInsetsObj.remove(key);
             sLastAutoMoveMs.remove(key);
+            sLastClampMs.remove(key);
+            sBoundsAnimGen.remove(key);
+            if (sDragTaskId == key) {
+                sDragTaskId = -1;
+                sDragLeash = null;
+                sDragToken = null;
+                sDragDefaultDecor = null;
+                sDragStartBounds = null;
+                sDragWorkArea = null;
+            }
             // If closing a WPS popup caused a remaining WPS window to drop out of freeform,
             // sweep promptly to pull it straight back into Desktop Mode.
             fallbackHandler.postDelayed(guardRunnable, 80L);
@@ -1670,14 +1680,17 @@ public final class MuyuWpsSysUiHelper {
 
     private static volatile Method sCachedTxSetScale;
     private static volatile Method sCachedTxSetCornerRadius;
-    private static final java.util.concurrent.ConcurrentHashMap<Integer, long[]> sBoundsAnimGen =
+    private static final java.util.concurrent.atomic.AtomicLong sBoundsAnimSeq =
+            new java.util.concurrent.atomic.AtomicLong(0L);
+    private static final java.util.concurrent.ConcurrentHashMap<Integer, Long> sBoundsAnimGen =
             new java.util.concurrent.ConcurrentHashMap<>();
 
     private static void applySurfaceTransform(Object leash, float x, float y,
                                               float sx, float sy, int cropW, int cropH, float cornerRadius) {
         if (!isSurfaceValid(leash) || cropW <= 0 || cropH <= 0) return;
+        Object tx = null;
         try {
-            Object tx = sCachedTxCtor.newInstance();
+            tx = sCachedTxCtor.newInstance();
             Class<?> scCls = Class.forName("android.view.SurfaceControl");
             sCachedTxSetPosition.invoke(tx, leash, x, y);
             Method scaleMid = sCachedTxSetScale;
@@ -1706,8 +1719,12 @@ public final class MuyuWpsSysUiHelper {
                 } catch (Throwable ignored) {}
             }
             sCachedTxApply.invoke(tx);
-            sCachedTxClose.invoke(tx);
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+        } finally {
+            if (tx != null && sCachedTxClose != null) {
+                try { sCachedTxClose.invoke(tx); } catch (Throwable ignored) {}
+            }
+        }
     }
 
     private static void animateTaskBounds(final Object taskOrganizer, final Handler shellHandler,
@@ -1722,8 +1739,8 @@ public final class MuyuWpsSysUiHelper {
                     || Math.abs(start.left - target.left) > 24
                     || Math.abs(start.top - target.top) > 24);
 
-        final long gen = SystemClock.uptimeMillis();
-        sBoundsAnimGen.put(taskId, new long[]{gen});
+        final long gen = sBoundsAnimSeq.incrementAndGet();
+        sBoundsAnimGen.put(taskId, gen);
 
         if (!canAnimate) {
             try {
@@ -1776,8 +1793,8 @@ public final class MuyuWpsSysUiHelper {
         final Runnable finishCommit = new Runnable() {
             @Override
             public void run() {
-                long[] cur = sBoundsAnimGen.get(taskId);
-                if (cur == null || cur[0] != gen) return;
+                Long cur = sBoundsAnimGen.get(taskId);
+                if (cur == null || cur != gen) return;
                 try {
                     if (isSurfaceValid(leash)) {
                         applySurfaceTransform(leash, target.left, target.top, 1f, 1f,
@@ -1789,8 +1806,8 @@ public final class MuyuWpsSysUiHelper {
                         sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
                     }
                     shellHandler.postDelayed(() -> {
-                        long[] c2 = sBoundsAnimGen.get(taskId);
-                        if (c2 != null && c2[0] == gen && isSurfaceValid(leash)) {
+                        Long c2 = sBoundsAnimGen.get(taskId);
+                        if (c2 != null && c2 == gen && isSurfaceValid(leash)) {
                             applySurfaceTransform(leash, target.left, target.top, 1f, 1f,
                                     target.width(), target.height(), endCorner);
                         }
@@ -1804,8 +1821,8 @@ public final class MuyuWpsSysUiHelper {
         final Runnable stepRunner = new Runnable() {
             @Override
             public void run() {
-                long[] cur = sBoundsAnimGen.get(taskId);
-                if (cur == null || cur[0] != gen || !isSurfaceValid(leash)) return;
+                Long cur = sBoundsAnimGen.get(taskId);
+                if (cur == null || cur != gen || !isSurfaceValid(leash)) return;
                 float elapsedMs = (System.nanoTime() - startNs) / 1_000_000f;
                 float rawT = Math.min(1f, Math.max(0f, elapsedMs / (float) durationMs));
                 // Material 3 emphasized decelerate curve: fast takeoff, silky landing
@@ -2079,30 +2096,22 @@ public final class MuyuWpsSysUiHelper {
 
     private static void applySurfacePosition(Object leash, int x, int y) {
         if (!isSurfaceValid(leash)) return;
+        Object tx = null;
         try {
-            Object tx = sCachedTxCtor.newInstance();
+            tx = sCachedTxCtor.newInstance();
             sCachedTxSetPosition.invoke(tx, leash, (float) x, (float) y);
             sCachedTxApply.invoke(tx);
-            sCachedTxClose.invoke(tx);
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+        } finally {
+            if (tx != null && sCachedTxClose != null) {
+                try { sCachedTxClose.invoke(tx); } catch (Throwable ignored) {}
+            }
+        }
     }
 
     private static void applySurfaceBounds(Object leash, Rect bounds) {
         if (!isSurfaceValid(leash) || bounds == null || bounds.isEmpty()) return;
-        try {
-            Object tx = sCachedTxCtor.newInstance();
-            sCachedTxSetPosition.invoke(tx, leash, (float) bounds.left, (float) bounds.top);
-            Method cropMid = sCachedTxSetWindowCrop;
-            if (cropMid == null) {
-                cropMid = tx.getClass().getMethod("setWindowCrop",
-                        Class.forName("android.view.SurfaceControl"), int.class, int.class);
-                cropMid.setAccessible(true);
-                sCachedTxSetWindowCrop = cropMid;
-            }
-            cropMid.invoke(tx, leash, bounds.width(), bounds.height());
-            sCachedTxApply.invoke(tx);
-            sCachedTxClose.invoke(tx);
-        } catch (Throwable ignored) {}
+        applySurfaceTransform(leash, bounds.left, bounds.top, 1f, 1f, bounds.width(), bounds.height(), 28f);
     }
 
     private static void handleDragStart(WpsCaptionSparseArray wrapped, Object taskOrganizer,

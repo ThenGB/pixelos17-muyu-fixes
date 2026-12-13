@@ -310,7 +310,7 @@ def main():
         if subscription is None:
             subscription = subscribe()
         sockets = [fd] if subscription is None else [fd, subscription]
-        ready = [] if pending(display) else select.select(sockets, [], [], 2)[0]
+        ready = [] if pending(display) else select.select(sockets, [], [], 8)[0]
         if subscription is not None and subscription in ready:
             try:
                 data = subscription.recv(256)

@@ -70,7 +70,7 @@ static void check_viewport_routing() {
     assert(!store_workarea("SNAP -42 3 1200 840"));
     assert(strcmp(handle_desktop_state(launcher[0], "101 -42 3 restore 1200 840 1 1200 944"), "SNAP\n") == 0);
     assert(strcmp(handle_desktop_state(launcher[0], "103 -91 3 restore 1280 880 1 1280 984"), "OK\n") == 0);
-    assert(strcmp(handle_desktop_state(launcher[0], "104 -42 4 restore 310 840 1 310 944"), "ERR\n") == 0);
+    assert(strcmp(handle_desktop_state(launcher[0], "104 -42 4 restore 150 840 1 150 944"), "ERR\n") == 0);
     assert(strcmp(handle_desktop_state(launcher[0], "101 -42 3 restore 1200 840 0 1200 944"), "SNAP\n") == 0);
     assert(store_workarea("1280x880"));
     char buffer[128] = {};

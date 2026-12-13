@@ -545,7 +545,7 @@ static void apply_viewport_message(const char *line) {
             }
         }
         if (is_snap) {
-            if (session == 0 || window <= 0 || width < 320 || height < 240) return;
+            if (session == 0 || window <= 0 || width < 160 || height < 120) return;
             pthread_mutex_lock(&g_rail_mtx);
             if (session == supported_snap_session_locked() && width <= g_output_dim && height <= g_output_dim) {
                 if (left < 0) left = 0;

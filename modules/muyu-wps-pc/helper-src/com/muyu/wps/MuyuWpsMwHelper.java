@@ -838,6 +838,10 @@ public final class MuyuWpsMwHelper {
                                     }
                                     return Boolean.TRUE;
                                 }
+                            } else if (tabTearCandidate && !tracking
+                                    && (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_POINTER_DOWN)) {
+                                tabTearCandidate = false;
+                                tabTearTriggered = false;
                             } else if (tabTearCandidate && !tracking && !tabTearTriggered
                                     && (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP)) {
                                 int totalDx = Math.round(ev.getRawX() - downRawX);
@@ -932,6 +936,7 @@ public final class MuyuWpsMwHelper {
                         } else if (dragging) {
                             tracking = false;
                             dragging = false;
+                            if (desktop != null) desktop.sendDragEnd(0, 0);
                         }
                         if (deskBounds != null && desktop != null) {
                             Object sInfo = desktop.getSurfaceInfo();

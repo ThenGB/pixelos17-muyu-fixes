@@ -1,3 +1,4 @@
+#include <time.h>
 #include <android/log.h>
 #include <dirent.h>
 #include <errno.h>
@@ -69,6 +70,13 @@ static DesktopWindowState *find_desktop_window(int task) {
 }
 
 static char g_desktop_state[12] = "unknown";
+static int64_t g_last_maximize_ms = 0;
+
+static int64_t monotonic_ms() {
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + (ts.tv_nsec / 1000000LL);
+}
 
 static constexpr int kMaxMwSubs = 16;
 struct ViewportSubscriber {
@@ -1089,11 +1097,22 @@ int main(int argc, char **argv) {
                                     || strcmp(value, "unknown") == 0);
                         if (ok && strcmp(value, "unknown") != 0
                                 && strcmp(g_desktop_state, value) != 0) {
-                            bool transition = strcmp(g_desktop_state, "unknown") != 0;
-                            ok = !transition || resize_unique_wps_desktop(strcmp(value, "maximized") == 0);
-                            if (ok) {
-                                LOGI("WPS X11 desktop state %s -> %s", g_desktop_state, value);
-                                strcpy(g_desktop_state, value);
+                            bool want_max = (strcmp(value, "maximized") == 0);
+                            int64_t now_ms = monotonic_ms();
+                            if (!want_max && strcmp(g_desktop_state, "maximized") == 0
+                                    && (now_ms - g_last_maximize_ms) < 700) {
+                                LOGI("Ignoring transient WPS maximized -> restored bounce (%lldms after maximize)",
+                                     static_cast<long long>(now_ms - g_last_maximize_ms));
+                            } else {
+                                bool transition = strcmp(g_desktop_state, "unknown") != 0;
+                                ok = !transition || resize_unique_wps_desktop(want_max);
+                                if (ok) {
+                                    if (want_max && transition) {
+                                        g_last_maximize_ms = now_ms;
+                                    }
+                                    LOGI("WPS X11 desktop state %s -> %s", g_desktop_state, value);
+                                    strcpy(g_desktop_state, value);
+                                }
                             }
                         }
                     } else if (strcmp(payload, "sys.mslg.mw_size") == 0) {

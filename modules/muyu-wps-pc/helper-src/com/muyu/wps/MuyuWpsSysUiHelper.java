@@ -1254,6 +1254,74 @@ public final class MuyuWpsSysUiHelper {
         }
     }
 
+    private static void trimDragResizeTopRightCorner(Object defaultDecor) {
+        try {
+            Field drField = findField(defaultDecor.getClass(), "dragResizeListener");
+            if (drField == null) drField = findField(defaultDecor.getClass(), "mDragResizeListener");
+            if (drField == null) return;
+            drField.setAccessible(true);
+            Object dr = drField.get(defaultDecor);
+            if (dr == null) return;
+
+            ActivityManager.RunningTaskInfo info = getDecorTaskInfo(defaultDecor);
+            if (info == null) return;
+            Object cfg = info.getClass().getField("configuration").get(info);
+            if (cfg == null) return;
+            Object winCfg = cfg.getClass().getField("windowConfiguration").get(cfg);
+            if (winCfg == null) return;
+            Rect bounds = (Rect) winCfg.getClass().getMethod("getBounds").invoke(winCfg);
+            if (bounds == null || bounds.width() < 160 || bounds.height() < 160) return;
+            int taskW = bounds.width();
+
+            Field trField = findField(dr.getClass(), "mTouchRegion");
+            if (trField == null) return;
+            trField.setAccessible(true);
+            Region touchRegion = (Region) trField.get(dr);
+            if (touchRegion == null || touchRegion.isEmpty()) return;
+
+            // Check if mTouchRegion overlaps the interior top-right 64x64 X-button zone
+            Rect cutout = new Rect(Math.max(0, taskW - 64), 0, taskW, 64);
+            if (!touchRegion.quickReject(cutout)) {
+                Region trimmed = new Region(touchRegion);
+                trimmed.op(cutout, Region.Op.DIFFERENCE);
+                trField.set(dr, trimmed);
+
+                Field wsField = findField(dr.getClass(), "mWindowSession");
+                Field ctField = findField(dr.getClass(), "mClientToken");
+                Field didField = findField(dr.getClass(), "mDisplayId");
+                Field dsField = findField(dr.getClass(), "mDecorationSurface");
+                if (wsField != null && ctField != null && didField != null && dsField != null) {
+                    wsField.setAccessible(true);
+                    ctField.setAccessible(true);
+                    didField.setAccessible(true);
+                    dsField.setAccessible(true);
+                    Object ws = wsField.get(dr);
+                    Object ct = ctField.get(dr);
+                    int did = didField.getInt(dr);
+                    Object ds = dsField.get(dr);
+                    if (ws != null && ct != null && ds != null) {
+                        for (Method m : ws.getClass().getMethods()) {
+                            if ("updateInputChannel".equals(m.getName()) && m.getParameterCount() == 7) {
+                                m.invoke(ws, ct, did, ds,
+                                        android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                                        0x20000000, // PRIVATE_FLAG_TRUSTED_OVERLAY
+                                        0, trimmed);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Method updSink = findMethod(dr.getClass(), "updateSinkInputChannel", Region.class);
+                if (updSink != null) {
+                    updSink.setAccessible(true);
+                    updSink.invoke(dr, trimmed);
+                }
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "trimDragResizeTopRightCorner failed: " + e);
+        }
+    }
+
     private static void suppressCaption(int taskId, Object defaultDecor, Object taskOrganizer, Handler handler) {
         try {
             if (!isWpsFreeformDecoration(defaultDecor)) return;
@@ -1265,8 +1333,33 @@ public final class MuyuWpsSysUiHelper {
             ensureTxHandlesCached();
             ensureSurfaceHideCached();
 
-            // 1. Hide captionViewHost surface immediately without destroying captionController
+            // 0. Carve out top-right interior 64x64 corner from DragResizeInputListener so
+            //    WPS modal/main X close buttons are never stolen by Android's corner resize hitbox.
+            trimDragResizeTopRightCorner(defaultDecor);
+
+            // 1. Wrap CaptionController.windowDecorViewHostSupplier & captionViewHost and hide surface
             // (destroying captionController triggers an infinite 12ms onInsetsChanged -> relayout loop!).
+            try {
+                Field ccSupField = findField(cc.getClass(), "windowDecorViewHostSupplier");
+                if (ccSupField != null) {
+                    ccSupField.setAccessible(true);
+                    final Object origCcSup = ccSupField.get(cc);
+                    Class<?> supIface = ccSupField.getType();
+                    if (origCcSup != null && supIface.isInterface() && !Proxy.isProxyClass(origCcSup.getClass())) {
+                        Object proxySup = Proxy.newProxyInstance(
+                                supIface.getClassLoader(),
+                                new Class<?>[]{supIface},
+                                (proxy, method, args) -> {
+                                    Object res = method.invoke(origCcSup, args);
+                                    if ("acquire".equals(method.getName()) && res != null) {
+                                        return wrapHiddenViewHost(res);
+                                    }
+                                    return res;
+                                });
+                        ccSupField.set(cc, proxySup);
+                    }
+                }
+            } catch (Throwable ignored) {}
             try {
                 Field vhField = findField(cc.getClass(), "captionViewHost");
                 if (vhField != null) {

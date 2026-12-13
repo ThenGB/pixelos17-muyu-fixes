@@ -4,6 +4,8 @@ import android.app.ActivityManager;
 import android.app.Application;
 import android.content.ComponentName;
 import android.graphics.Rect;
+import android.graphics.Region;
+import android.view.View;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import java.io.BufferedReader;
@@ -52,6 +54,10 @@ public final class MuyuWpsSysUiHelper {
     private static final ConcurrentHashMap<Integer, Long> sLastAutoMoveMs = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, Object> sLastRemoveInsetsWct = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, Long> sLastReapplyMs = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, Object> sLastRemovedInsetsObj = new ConcurrentHashMap<>();
+    private static volatile Method sCachedTxHide;
+    private static volatile Method sCachedTxSetAlpha;
+    private static volatile Method sCachedInsetsRemove;
     private static final ConcurrentHashMap<Integer, Long> sLastClampMs = new ConcurrentHashMap<>();
     private static final Set<Object> sNeuteredDecors = Collections.newSetFromMap(new WeakHashMap<>());
     private static volatile Object sUnsafeInstance;
@@ -449,6 +455,7 @@ public final class MuyuWpsSysUiHelper {
         private void onTaskRemoved(int key) {
             sLastRemoveInsetsWct.remove(key);
             sLastReapplyMs.remove(key);
+            sLastRemovedInsetsObj.remove(key);
             sLastAutoMoveMs.remove(key);
             // If closing a WPS popup caused a remaining WPS window to drop out of freeform,
             // sweep promptly to pull it straight back into Desktop Mode.
@@ -1031,12 +1038,38 @@ public final class MuyuWpsSysUiHelper {
                 }
             }
 
+            // Wrap windowDecorViewHostSupplier on this WPS DefaultWindowDecoration so any
+            // WindowDecorViewHost acquired for WPS hides its SurfaceControl in the exact same
+            // atomic SurfaceControl.Transaction (0-frame header suppression).
+            try {
+                Field supField = findField(defaultDecor.getClass(), "windowDecorViewHostSupplier");
+                if (supField != null) {
+                    supField.setAccessible(true);
+                    final Object origSup = supField.get(defaultDecor);
+                    Class<?> supIface = supField.getType();
+                    if (origSup != null && supIface.isInterface()) {
+                        Object proxySup = Proxy.newProxyInstance(
+                                supIface.getClassLoader(),
+                                new Class<?>[]{supIface},
+                                (proxy, method, args) -> {
+                                    Object res = method.invoke(origSup, args);
+                                    if ("acquire".equals(method.getName()) && res != null) {
+                                        return wrapHiddenViewHost(res);
+                                    }
+                                    return res;
+                                });
+                        supField.set(defaultDecor, proxySup);
+                        patchedAny = true;
+                    }
+                }
+            } catch (Throwable ignored) {}
+
             if (patchedAny) {
                 cvhField.set(defaultDecor, clonedHelper);
                 synchronized (sNeuteredDecors) {
                     sNeuteredDecors.add(defaultDecor);
                 }
-                Log.i(TAG, "Neutered CaptionVisibilityHelper + lockTask on WPS task " + taskId);
+                Log.i(TAG, "Neutered CaptionVisibilityHelper + ViewHostSupplier on WPS task " + taskId);
             }
         } catch (Throwable e) {
             Log.w(TAG, "neuterCaptionVisibilityHelper failed for task " + taskId + ": " + e);
@@ -1080,44 +1113,137 @@ public final class MuyuWpsSysUiHelper {
         }
     }
 
+    private static void ensureSurfaceHideCached() {
+        if (sCachedTxHide != null && sCachedTxSetAlpha != null) return;
+        try {
+            ensureTxHandlesCached();
+            Class<?> txCls = sCachedTxCtor.getDeclaringClass();
+            Class<?> scCls = Class.forName("android.view.SurfaceControl");
+            Method hide = txCls.getMethod("hide", scCls);
+            hide.setAccessible(true);
+            Method alpha = txCls.getMethod("setAlpha", scCls, float.class);
+            alpha.setAccessible(true);
+            sCachedTxHide = hide;
+            sCachedTxSetAlpha = alpha;
+        } catch (Throwable ignored) {}
+    }
+
+    private static void hideSurfaceOnTx(Object tx, Object sc) {
+        if (tx == null || sc == null || !isSurfaceValid(sc)) return;
+        try {
+            ensureSurfaceHideCached();
+            if (sCachedTxSetAlpha != null) sCachedTxSetAlpha.invoke(tx, sc, 0f);
+            if (sCachedTxHide != null) sCachedTxHide.invoke(tx, sc);
+        } catch (Throwable ignored) {}
+    }
+
+    private static Object wrapHiddenViewHost(final Object realHost) {
+        try {
+            Class<?> hostIface = Class.forName("com.android.wm.shell.windowdecor.common.viewhost.WindowDecorViewHost");
+            return Proxy.newProxyInstance(
+                    hostIface.getClassLoader(),
+                    new Class<?>[]{hostIface},
+                    (proxy, method, args) -> {
+                        String name = method.getName();
+                        if ("updateView".equals(name) && args != null && args.length == 5) {
+                            if (args[0] instanceof View) {
+                                View v = (View) args[0];
+                                v.setVisibility(View.GONE);
+                                v.setAlpha(0f);
+                            }
+                            args[3] = new Region();
+                            Object res = method.invoke(realHost, args);
+                            Object sc = hostIface.getMethod("getSurfaceControl").invoke(realHost);
+                            hideSurfaceOnTx(args[4], sc);
+                            return res;
+                        }
+                        if ("updateViewAsync".equals(name) && args != null && args.length == 4) {
+                            if (args[0] instanceof View) {
+                                View v = (View) args[0];
+                                v.setVisibility(View.GONE);
+                                v.setAlpha(0f);
+                            }
+                            args[3] = new Region();
+                        }
+                        return method.invoke(realHost, args);
+                    });
+        } catch (Throwable ignored) {
+            return realHost;
+        }
+    }
+
     private static void suppressCaption(int taskId, Object defaultDecor, Object taskOrganizer, Handler handler) {
         try {
-            if (!hasActiveCaptionController(defaultDecor)) return;
             if (!isWpsFreeformDecoration(defaultDecor)) return;
+            ensureDecorFieldsCached(defaultDecor.getClass());
+            if (sCachedCaptionCtrlField == null) return;
+            Object cc = sCachedCaptionCtrlField.get(defaultDecor);
+            if (cc == null) return;
 
             ensureTxHandlesCached();
-            Object wct = sCachedWctCtor.newInstance();
-            Object tx = sCachedTxCtor.newInstance();
+            ensureSurfaceHideCached();
 
-            Method releaseMid = sCachedReleaseCaptionMethod;
-            if (releaseMid == null) {
-                releaseMid = findMethod(defaultDecor.getClass(), "releaseCaptionController",
-                        sCachedWctCls, sCachedTxCtor.getDeclaringClass());
-                if (releaseMid != null) {
-                    releaseMid.setAccessible(true);
-                    sCachedReleaseCaptionMethod = releaseMid;
+            // 1. Hide captionViewHost surface immediately without destroying captionController
+            // (destroying captionController triggers an infinite 12ms onInsetsChanged -> relayout loop!).
+            try {
+                Field vhField = findField(cc.getClass(), "captionViewHost");
+                if (vhField != null) {
+                    vhField.setAccessible(true);
+                    Object vh = vhField.get(cc);
+                    if (vh != null) {
+                        Method getSc = findMethod(vh.getClass(), "getSurfaceControl");
+                        if (getSc != null) {
+                            getSc.setAccessible(true);
+                            Object sc = getSc.invoke(vh);
+                            if (isSurfaceValid(sc)) {
+                                Object tx = sCachedTxCtor.newInstance();
+                                hideSurfaceOnTx(tx, sc);
+                                sCachedTxApply.invoke(tx);
+                                sCachedTxClose.invoke(tx);
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            // 2. Remove WindowDecorationInsets from WindowManager ONCE per new insets instance
+            // while keeping cc.windowDecorationInsets intact so relayout() sees equals() == true
+            // and never re-adds the 104px captionBar inset!
+            Object insetsObj = null;
+            for (String fname : new String[]{"windowDecorationInsets", "captionInsets"}) {
+                Field f = findField(cc.getClass(), fname);
+                if (f != null) {
+                    f.setAccessible(true);
+                    insetsObj = f.get(cc);
+                    if (insetsObj != null) break;
                 }
             }
-            if (releaseMid == null) {
-                sCachedTxClose.invoke(tx);
+            if (insetsObj == null) return;
+            if (taskId > 0 && insetsObj == sLastRemovedInsetsObj.get(taskId)) {
                 return;
             }
-            Object released = releaseMid.invoke(defaultDecor, wct, tx);
-            if (Boolean.TRUE.equals(released)) {
-                sLastRemoveInsetsWct.put(taskId, wct);
-                applyWct(taskOrganizer, wct);
-                sCachedTxApply.invoke(tx);
-                // Re-apply the removeInsetsSource WCT after Transitions/SyncTransactionQueue finishes
-                // applying DesktopModeWindowDecorViewModel's own relayout WCT, preventing a stale
-                // 104px FORCE_CONSUMING_OPAQUE_CAPTION_BAR inset (black bar at top of WPS).
-                if (handler != null) {
-                    handler.postDelayed(() -> applyWct(taskOrganizer, wct), 120L);
-                    handler.postDelayed(() -> applyWct(taskOrganizer, wct), 350L);
-                    handler.postDelayed(() -> applyWct(taskOrganizer, wct), 750L);
+            Method removeMid = sCachedInsetsRemove;
+            if (removeMid == null) {
+                removeMid = findMethod(insetsObj.getClass(), "remove", sCachedWctCls);
+                if (removeMid != null) {
+                    removeMid.setAccessible(true);
+                    sCachedInsetsRemove = removeMid;
                 }
-                Log.i(TAG, "Suppressed duplicate SystemUI caption bar for WPS freeform task " + taskId);
             }
-            sCachedTxClose.invoke(tx);
+            if (removeMid == null) return;
+
+            Object wct = sCachedWctCtor.newInstance();
+            removeMid.invoke(insetsObj, wct);
+            if (taskId > 0) {
+                sLastRemovedInsetsObj.put(taskId, insetsObj);
+                sLastRemoveInsetsWct.put(taskId, wct);
+            }
+            applyWct(taskOrganizer, wct);
+            if (handler != null) {
+                handler.postDelayed(() -> applyWct(taskOrganizer, wct), 120L);
+                handler.postDelayed(() -> applyWct(taskOrganizer, wct), 350L);
+            }
+            Log.i(TAG, "Silenced SystemUI caption insets (non-destructive) for WPS freeform task " + taskId);
         } catch (Throwable e) {
             Log.w(TAG, "suppressCaption failed: " + e);
         }
@@ -1251,6 +1377,29 @@ public final class MuyuWpsSysUiHelper {
         } catch (Throwable ignored) {}
     }
 
+    private static void handleSetBounds(WpsCaptionSparseArray wrapped, Object taskOrganizer,
+                                        Handler shellHandler, int taskId, int l, int t, int r, int b) {
+        if (r - l < 160 || b - t < 120) return;
+        try {
+            Object wrapper = wrapped.getRaw(taskId);
+            if (wrapper == null) return;
+            Object defaultDecor = unwrapDefaultDecoration(wrapper);
+            if (defaultDecor == null) return;
+            ActivityManager.RunningTaskInfo info = getDecorTaskInfo(defaultDecor);
+            if (info == null || getTaskWindowingMode(info) != WINDOWING_MODE_FREEFORM) return;
+            Object token = getTaskToken(info);
+            if (token == null) return;
+            ensureDragReflectionCached(taskOrganizer);
+            Rect target = new Rect(l, t, r, b);
+            Object wct = sCachedWctCtor.newInstance();
+            sCachedWctSetBounds.invoke(wct, token, target);
+            sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
+            Log.i(TAG, "Direct SET_BOUNDS WPS freeform task " + taskId + " to " + target);
+        } catch (Throwable e) {
+            Log.w(TAG, "handleSetBounds failed for task " + taskId + ": " + e);
+        }
+    }
+
     private static void handleResizeTask(WpsCaptionSparseArray wrapped, Object taskOrganizer,
                                          int taskId, int targetW, int targetH) {
         if (targetW < 160 || targetH < 120) return;
@@ -1307,6 +1456,17 @@ public final class MuyuWpsSysUiHelper {
                 String line;
                 while ((line = reader.readLine()) != null) {
                     final String[] parts = line.trim().split(" ");
+                    if (parts.length == 6 && "SET_BOUNDS".equals(parts[0])) {
+                        try {
+                            final int tid = Integer.parseInt(parts[1]);
+                            final int l = Integer.parseInt(parts[2]);
+                            final int t = Integer.parseInt(parts[3]);
+                            final int r = Integer.parseInt(parts[4]);
+                            final int b = Integer.parseInt(parts[5]);
+                            shellHandler.post(() -> handleSetBounds(wrapped, taskOrganizer, shellHandler, tid, l, t, r, b));
+                        } catch (NumberFormatException ignored) {}
+                        continue;
+                    }
                     if (parts.length != 4) continue;
                     final String verb = parts[0];
                     final int taskId;

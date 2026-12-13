@@ -695,6 +695,14 @@ static pid_t resize_wps_desktop(int wanted_task, bool maximize) {
     snprintf(args[4], sizeof(args[4]), "%d", target.bottom);
     LOGI("%s Android WPS desktop task %d to %d,%d-%d,%d", maximize ? "Maximize" : "Restore",
          task, target.left, target.top, target.right, target.bottom);
+    if (g_sysui_fd >= 0) {
+        char msg[96];
+        int n = snprintf(msg, sizeof(msg), "SET_BOUNDS %d %d %d %d %d\n",
+                         task, target.left, target.top, target.right, target.bottom);
+        if (n > 0 && send(g_sysui_fd, msg, static_cast<size_t>(n), MSG_NOSIGNAL) == n) {
+            _exit(0);
+        }
+    }
     // system_server must be able to use the shell-command file descriptors.
     // The daemon's log in /data/adb is inaccessible to that process.
     int nullfd = open("/dev/null", O_RDWR | O_CLOEXEC);

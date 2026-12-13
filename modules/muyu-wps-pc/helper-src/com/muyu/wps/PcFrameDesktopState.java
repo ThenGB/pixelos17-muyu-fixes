@@ -22,7 +22,7 @@ import java.util.concurrent.Executors;
 /** Follows PC Frame's window identity and semantic state while an Android workspace is visible. */
 final class PcFrameDesktopState implements Runnable {
     private static final String TAG = "MuyuPcFrameDesktop";
-    private static final long SAMPLE_INTERVAL_MS = 90;
+    private static final long SAMPLE_INTERVAL_MS = 40;
     private static final long REGISTRATION_REFRESH_MS = 3000;
     private static final int REPLY_TIMEOUT_MS = 500;
     private static final String CONTROL_SOCKET = "/dev/msl/rdp/.propctl";

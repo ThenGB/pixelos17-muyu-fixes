@@ -828,6 +828,14 @@ public final class MuyuWpsSysUiHelper {
                 }
                 sCachedTransitionSource = source;
             }
+            if (sCachedWctSetBounds == null && sCachedWctCls != null) {
+                try {
+                    Class<?> tokenCls = Class.forName("android.window.WindowContainerToken");
+                    Method sb = sCachedWctCls.getMethod("setBounds", tokenCls, Rect.class);
+                    sb.setAccessible(true);
+                    sCachedWctSetBounds = sb;
+                } catch (Throwable ignored) {}
+            }
             Object wct = sCachedWctCtor.newInstance();
             if (info != null && sCachedWctSetBounds != null) {
                 try {
@@ -961,9 +969,9 @@ public final class MuyuWpsSysUiHelper {
                 }
             }
 
-            if (visibleWpsFreeformId > 0 && (!desktopWallpaperVisible || homeVisible)) {
+            if (visibleWpsFreeformId > 0 && !desktopWallpaperVisible) {
                 long now = android.os.SystemClock.uptimeMillis();
-                if (now - sLastDeskReactivateMs < 1500L) return;
+                if (now - sLastDeskReactivateMs < 3500L) return;
                 sLastDeskReactivateMs = now;
                 final int wpsId = visibleWpsFreeformId;
                 final int deskId = visibleWpsDeskId;

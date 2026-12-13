@@ -1382,7 +1382,7 @@ public final class MuyuWpsSysUiHelper {
             }
             if (clamped.equals(bounds)) return;
 
-            Object leash = getDecorLeash(defaultDecor);
+            Object leash = getDecorTaskSurface(null, defaultDecor);
             applySurfaceBounds(leash, clamped);
             Object wct = sCachedWctCtor.newInstance();
             sCachedWctSetBounds.invoke(wct, token, clamped);
@@ -1405,7 +1405,7 @@ public final class MuyuWpsSysUiHelper {
             if (token == null) return;
             ensureDragReflectionCached(taskOrganizer);
             final Rect target = new Rect(l, t, r, b);
-            final Object leash = getDecorLeash(defaultDecor);
+            final Object leash = getDecorTaskSurface(wrapper, defaultDecor);
             applySurfaceBounds(leash, target);
             Object wct = sCachedWctCtor.newInstance();
             sCachedWctSetBounds.invoke(wct, token, target);
@@ -1451,7 +1451,7 @@ public final class MuyuWpsSysUiHelper {
             int top = clampInt(cy - h / 2, workArea.top + 16, Math.max(workArea.top + 16, workArea.bottom - 16 - h));
             Rect newBounds = new Rect(left, top, left + w, top + h);
 
-            Object leash = getDecorLeash(defaultDecor);
+            Object leash = getDecorTaskSurface(wrapper, defaultDecor);
             applySurfaceBounds(leash, newBounds);
             Object wct = sCachedWctCtor.newInstance();
             sCachedWctSetBounds.invoke(wct, token, newBounds);

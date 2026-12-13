@@ -411,7 +411,7 @@ final class PcFrameDesktopState implements Runnable {
     public void run() {
         if (!started) return;
         if (activity.isFinishing() || activity.isDestroyed()) {
-            stop();
+            stop(true);
             return;
         }
         Rect desktop = host.getWindowVisibility() == View.VISIBLE

@@ -779,7 +779,10 @@ public final class MuyuWpsMwHelper {
         @Override
         public void onActivityStopped(Activity activity) {
             PcFrameDesktopState desktop = sDesktopStates.get(activity);
-            if (desktop != null) desktop.pause();
+            if (desktop != null) {
+                if (activity.isFinishing()) desktop.stop(true);
+                else desktop.pause();
+            }
         }
 
         @Override

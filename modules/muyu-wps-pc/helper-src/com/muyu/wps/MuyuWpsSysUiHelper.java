@@ -18,6 +18,10 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
+import java.util.Collections;
+import java.util.WeakHashMap;
+import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -49,6 +53,9 @@ public final class MuyuWpsSysUiHelper {
     private static final ConcurrentHashMap<Integer, Object> sLastRemoveInsetsWct = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, Long> sLastReapplyMs = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, Long> sLastClampMs = new ConcurrentHashMap<>();
+    private static final Set<Object> sNeuteredDecors = Collections.newSetFromMap(new WeakHashMap<>());
+    private static volatile Object sUnsafeInstance;
+    private static volatile Method sAllocateInstanceMethod;
     private static final int MAX_BFS_NODES = 15000;
     private static final int MAX_BFS_DEPTH = 14;
 
@@ -439,18 +446,26 @@ public final class MuyuWpsSysUiHelper {
             return value;
         }
 
+        private void onTaskRemoved(int key) {
+            sLastRemoveInsetsWct.remove(key);
+            sLastReapplyMs.remove(key);
+            sLastAutoMoveMs.remove(key);
+            // If closing a WPS popup caused a remaining WPS window to drop out of freeform,
+            // sweep promptly to pull it straight back into Desktop Mode.
+            fallbackHandler.postDelayed(guardRunnable, 80L);
+            fallbackHandler.postDelayed(guardRunnable, 300L);
+        }
+
         @Override
         public void delete(int key) {
             super.delete(key);
-            sLastRemoveInsetsWct.remove(key);
-            sLastReapplyMs.remove(key);
+            onTaskRemoved(key);
         }
 
         @Override
         public void remove(int key) {
             super.remove(key);
-            sLastRemoveInsetsWct.remove(key);
-            sLastReapplyMs.remove(key);
+            onTaskRemoved(key);
         }
 
         @Override
@@ -543,6 +558,10 @@ public final class MuyuWpsSysUiHelper {
                     return;
                 }
                 ensureGuardScheduled();
+                // Neuter CaptionVisibilityHelper on this WPS DefaultWindowDecoration BEFORE relayout()
+                // runs, so DefaultWindowDecoration NEVER creates or flashes an Android header bar
+                // during Notification Shade swipes, Start menu, or focus changes (0-frame prevention).
+                neuterCaptionVisibilityHelper(taskId, defaultDecor);
                 int mode = getTaskWindowingMode(info);
                 if (mode == WINDOWING_MODE_FULLSCREEN) {
                     maybeAutoMoveToDesktop(desktopTasksController, fallbackHandler, taskId, info, comp.getClassName());
@@ -551,17 +570,26 @@ public final class MuyuWpsSysUiHelper {
                 if (mode == WINDOWING_MODE_FREEFORM) {
                     sLastAutoMoveMs.remove(taskId);
                     clampOversizedFreeformTask(defaultDecor, taskOrganizer, taskId, info);
-                    // Do NOT skip when captionController is currently null: get() is called
-                    // right BEFORE DefaultWindowDecoration.relayout() recreates captionController!
                     Handler h = getDecorHandler(defaultDecor);
                     if (h == null) h = fallbackHandler;
                     final Handler targetHandler = h;
-                    final Runnable suppress = () -> suppressCaption(taskId, defaultDecor, taskOrganizer, targetHandler);
-                    // Always post so suppression runs immediately AFTER DefaultWindowDecoration.relayout()
-                    // finishes on the same handler tick (preventing 1-frame caption bar flicker).
-                    targetHandler.post(suppress);
-                    targetHandler.postDelayed(suppress, 16L);
-                    targetHandler.postDelayed(suppress, 80L);
+                    final Runnable postRelayoutCheck = () -> {
+                        // Also catch immediate freeform -> fullscreen escapes right after relayout()
+                        // updates defaultDecor.taskInfo (e.g., when closing a sibling popup).
+                        ActivityManager.RunningTaskInfo latest = getDecorTaskInfo(defaultDecor);
+                        if (latest != null && getTaskWindowingMode(latest) == WINDOWING_MODE_FULLSCREEN) {
+                            ComponentName lc = latest.topActivity != null ? latest.topActivity : latest.baseActivity;
+                            if (lc != null && WPS_PACKAGE.equals(lc.getPackageName())) {
+                                maybeAutoMoveToDesktop(desktopTasksController, fallbackHandler, taskId, latest, lc.getClassName());
+                                return;
+                            }
+                        }
+                        suppressCaption(taskId, defaultDecor, taskOrganizer, targetHandler);
+                    };
+                    targetHandler.post(postRelayoutCheck);
+                    if (hasActiveCaptionController(defaultDecor)) {
+                        targetHandler.postDelayed(postRelayoutCheck, 32L);
+                    }
                     scheduleRemoveInsetsReapply(taskId, taskOrganizer, targetHandler, 120L);
                 }
             } catch (Throwable ignored) {}
@@ -731,6 +759,107 @@ public final class MuyuWpsSysUiHelper {
         sCachedTxCtor = txCtor;
         sCachedTxApply = txCls.getMethod("apply");
         sCachedTxClose = txCls.getMethod("close");
+    }
+
+    private static Object allocateInstance(Class<?> cls) throws Exception {
+        if (sUnsafeInstance == null || sAllocateInstanceMethod == null) {
+            Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+            Field f = unsafeCls.getDeclaredField("theUnsafe");
+            f.setAccessible(true);
+            sUnsafeInstance = f.get(null);
+            sAllocateInstanceMethod = unsafeCls.getMethod("allocateInstance", Class.class);
+        }
+        return sAllocateInstanceMethod.invoke(sUnsafeInstance, cls);
+    }
+
+    private static void copyAllInstanceFields(Object srcObj, Object dstObj) {
+        Class<?> c = srcObj.getClass();
+        while (c != null && c != Object.class) {
+            for (Field f : c.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                try {
+                    f.setAccessible(true);
+                    f.set(dstObj, f.get(srcObj));
+                } catch (Throwable ignored) {}
+            }
+            c = c.getSuperclass();
+        }
+    }
+
+    /**
+     * Replaces captionVisibilityHelper on this WPS-only DefaultWindowDecoration with a per-task
+     * clone whose DesktopState returns false and LockTaskChangeListener reports locked=true.
+     * CaptionVisibilityHelper.shouldCreateCaption() then always returns false for this WPS task,
+     * preventing AppHeaderController creation/flashing at the source without affecting other apps.
+     */
+    private static void neuterCaptionVisibilityHelper(int taskId, Object defaultDecor) {
+        if (defaultDecor == null) return;
+        synchronized (sNeuteredDecors) {
+            if (sNeuteredDecors.contains(defaultDecor)) return;
+        }
+        try {
+            Field cvhField = findField(defaultDecor.getClass(), "captionVisibilityHelper");
+            if (cvhField == null) return;
+            cvhField.setAccessible(true);
+            Object origHelper = cvhField.get(defaultDecor);
+            if (origHelper == null) return;
+
+            Object clonedHelper = allocateInstance(origHelper.getClass());
+            copyAllInstanceFields(origHelper, clonedHelper);
+
+            boolean patchedAny = false;
+            Field dsField = findField(origHelper.getClass(), "desktopState");
+            if (dsField != null) {
+                dsField.setAccessible(true);
+                Class<?> dsType = dsField.getType();
+                if (dsType.isInterface()) {
+                    Object falseDesktopState = Proxy.newProxyInstance(
+                            dsType.getClassLoader(),
+                            new Class<?>[]{dsType},
+                            (proxy, method, args) -> {
+                                Class<?> rt = method.getReturnType();
+                                if (rt == boolean.class || rt == Boolean.class) return Boolean.FALSE;
+                                if (rt == int.class || rt == Integer.class) return 0;
+                                if (rt == long.class || rt == Long.class) return 0L;
+                                if (rt == float.class || rt == Float.class) return 0f;
+                                if (rt == double.class || rt == Double.class) return 0d;
+                                if ("toString".equals(method.getName())) return "MuyuWpsDisabledDesktopState";
+                                if ("hashCode".equals(method.getName())) return System.identityHashCode(proxy);
+                                if ("equals".equals(method.getName())) return args != null && args.length == 1 && args[0] == proxy;
+                                return null;
+                            });
+                    dsField.set(clonedHelper, falseDesktopState);
+                    patchedAny = true;
+                }
+            }
+
+            Field ltField = findField(origHelper.getClass(), "lockTaskChangeListener");
+            if (ltField != null) {
+                ltField.setAccessible(true);
+                Object origLt = ltField.get(origHelper);
+                if (origLt != null) {
+                    Object clonedLt = allocateInstance(origLt.getClass());
+                    copyAllInstanceFields(origLt, clonedLt);
+                    Field modeField = findField(origLt.getClass(), "lockTaskMode");
+                    if (modeField != null) {
+                        modeField.setAccessible(true);
+                        modeField.setInt(clonedLt, 1); // LOCK_TASK_MODE_LOCKED
+                        ltField.set(clonedHelper, clonedLt);
+                        patchedAny = true;
+                    }
+                }
+            }
+
+            if (patchedAny) {
+                cvhField.set(defaultDecor, clonedHelper);
+                synchronized (sNeuteredDecors) {
+                    sNeuteredDecors.add(defaultDecor);
+                }
+                Log.i(TAG, "Neutered CaptionVisibilityHelper for WPS task " + taskId);
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "neuterCaptionVisibilityHelper failed for task " + taskId + ": " + e);
+        }
     }
 
     private static void applyWct(Object taskOrganizer, Object wct) {

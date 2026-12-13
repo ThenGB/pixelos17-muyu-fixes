@@ -1203,7 +1203,29 @@ public final class MuyuWpsSysUiHelper {
         } catch (Throwable ignored) {}
     }
 
+    private static void neuterCaptionViewAndLp(Object[] args) {
+        if (args == null) return;
+        if (args.length > 0 && args[0] instanceof View) {
+            View v = (View) args[0];
+            v.setVisibility(View.GONE);
+            v.setAlpha(0f);
+            v.setClickable(false);
+            v.setFocusable(false);
+        }
+        if (args.length > 1 && args[1] instanceof android.view.WindowManager.LayoutParams) {
+            android.view.WindowManager.LayoutParams lp = (android.view.WindowManager.LayoutParams) args[1];
+            lp.flags |= android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    | android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+            lp.width = 0;
+            lp.height = 0;
+        }
+        if (args.length > 3) {
+            args[3] = new Region();
+        }
+    }
+
     private static Object wrapHiddenViewHost(final Object realHost) {
+        if (realHost == null || Proxy.isProxyClass(realHost.getClass())) return realHost;
         try {
             Class<?> hostIface = Class.forName("com.android.wm.shell.windowdecor.common.viewhost.WindowDecorViewHost");
             return Proxy.newProxyInstance(
@@ -1212,24 +1234,16 @@ public final class MuyuWpsSysUiHelper {
                     (proxy, method, args) -> {
                         String name = method.getName();
                         if ("updateView".equals(name) && args != null && args.length == 5) {
-                            if (args[0] instanceof View) {
-                                View v = (View) args[0];
-                                v.setVisibility(View.GONE);
-                                v.setAlpha(0f);
-                            }
-                            args[3] = new Region();
+                            neuterCaptionViewAndLp(args);
                             Object res = method.invoke(realHost, args);
                             Object sc = hostIface.getMethod("getSurfaceControl").invoke(realHost);
                             hideSurfaceOnTx(args[4], sc);
                             return res;
                         }
                         if ("updateViewAsync".equals(name) && args != null && args.length == 4) {
-                            if (args[0] instanceof View) {
-                                View v = (View) args[0];
-                                v.setVisibility(View.GONE);
-                                v.setAlpha(0f);
-                            }
-                            args[3] = new Region();
+                            neuterCaptionViewAndLp(args);
+                            Object res = method.invoke(realHost, args);
+                            return res;
                         }
                         return method.invoke(realHost, args);
                     });
@@ -1257,6 +1271,28 @@ public final class MuyuWpsSysUiHelper {
                     vhField.setAccessible(true);
                     Object vh = vhField.get(cc);
                     if (vh != null) {
+                        if (!Proxy.isProxyClass(vh.getClass())) {
+                            Object wrappedVh = wrapHiddenViewHost(vh);
+                            if (wrappedVh != vh) {
+                                vhField.set(cc, wrappedVh);
+                                vh = wrappedVh;
+                            }
+                        }
+                        // Also make any already-attached root view non-clickable & GONE
+                        try {
+                            Field rvField = findField(cc.getClass(), "captionView");
+                            if (rvField == null) rvField = findField(cc.getClass(), "rootView");
+                            if (rvField != null) {
+                                rvField.setAccessible(true);
+                                Object rv = rvField.get(cc);
+                                if (rv instanceof View) {
+                                    View v = (View) rv;
+                                    v.setVisibility(View.GONE);
+                                    v.setAlpha(0f);
+                                    v.setClickable(false);
+                                }
+                            }
+                        } catch (Throwable ignored) {}
                         Method getSc = findMethod(vh.getClass(), "getSurfaceControl");
                         if (getSc != null) {
                             getSc.setAccessible(true);

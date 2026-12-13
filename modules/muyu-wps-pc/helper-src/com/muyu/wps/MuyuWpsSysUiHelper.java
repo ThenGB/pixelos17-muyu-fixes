@@ -2256,8 +2256,23 @@ public final class MuyuWpsSysUiHelper {
             if (token == null) return;
 
             android.util.DisplayMetrics dm = app.getResources().getDisplayMetrics();
-            int dw = Math.max(dm.widthPixels, dm.heightPixels);
-            int dh = Math.min(dm.widthPixels, dm.heightPixels);
+            int dw = dm.widthPixels;
+            int dh = dm.heightPixels;
+            Rect startBounds = null;
+            Rect maxBounds = new Rect(0, 0, dw, dh);
+            try {
+                if (info instanceof ActivityManager.RunningTaskInfo) {
+                    Rect[] bm = getTaskBoundsAndMax((ActivityManager.RunningTaskInfo) info);
+                    if (bm != null) {
+                        startBounds = bm[0];
+                        if (bm[1] != null && bm[1].width() >= 600 && bm[1].height() >= 600) {
+                            maxBounds = bm[1];
+                            dw = maxBounds.width();
+                            dh = maxBounds.height();
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
             Rect target;
             if ("maximize".equals(action)) {
                 target = new Rect(0, 60, dw, Math.max(dh - 121, dh * 90 / 100));
@@ -2270,16 +2285,7 @@ public final class MuyuWpsSysUiHelper {
             }
             ensureDragReflectionCached(taskOrg);
             Object leash = null;
-            Rect startBounds = null;
-            Rect maxBounds = new Rect(0, 0, dw, dh);
             try {
-                if (info instanceof ActivityManager.RunningTaskInfo) {
-                    Rect[] bm = getTaskBoundsAndMax((ActivityManager.RunningTaskInfo) info);
-                    if (bm != null) {
-                        startBounds = bm[0];
-                        maxBounds = bm[1];
-                    }
-                }
                 Field mapField = findField(decorVm.getClass(), "mWindowDecorByTaskId");
                 Object mapObj = mapField != null ? mapField.get(decorVm) : null;
                 if (mapObj instanceof WpsCaptionSparseArray) {

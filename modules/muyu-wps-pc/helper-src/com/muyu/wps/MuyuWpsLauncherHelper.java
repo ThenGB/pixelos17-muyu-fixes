@@ -77,7 +77,7 @@ public final class MuyuWpsLauncherHelper {
                 public void run() {
                     try {
                         syncTaskbar(app);
-                    } catch (Throwable ignored) {}
+                    } catch (Throwable e) { if (!sLoggedProbe) { sLoggedProbe = true; Log.w(TAG, "syncTaskbar err: " + e); } }
                     main.postDelayed(this, 450L);
                 }
             };
@@ -91,20 +91,43 @@ public final class MuyuWpsLauncherHelper {
         }
     }
 
+    private static volatile boolean sLoggedProbe = false;
+
     private static void syncTaskbar(Application app) throws Exception {
         View taskbarView = findTaskbarView();
         if (taskbarView == null || !taskbarView.isAttachedToWindow()) return;
 
-        Object activityCtx = getField(taskbarView, "mActivityContext");
-        if (activityCtx == null) return;
-        Object controllers = getField(activityCtx, "mControllers");
-        if (controllers == null) return;
-        Object recentCtrl = getField(controllers, "taskbarRecentAppsController");
-        Object viewCtrl = getField(controllers, "taskbarViewController");
-        if (recentCtrl == null || viewCtrl == null) return;
+        Object activityCtx = getFieldOrByType(taskbarView, "mActivityContext", "TaskbarActivityContext");
+        if (activityCtx == null) {
+            if (!sLoggedProbe) { sLoggedProbe = true; Log.w(TAG, "Probe: mActivityContext null on " + taskbarView.getClass().getName()); }
+            return;
+        }
+        Object controllers = getFieldOrByType(activityCtx, "mControllers", "TaskbarControllers");
+        if (controllers == null) {
+            if (!sLoggedProbe) { sLoggedProbe = true; Log.w(TAG, "Probe: mControllers null on " + activityCtx.getClass().getName()); }
+            return;
+        }
+        Object recentCtrl = getFieldOrByType(controllers, "taskbarRecentAppsController", "TaskbarRecentAppsController");
+        Object viewCtrl = getFieldOrByType(controllers, "taskbarViewController", "TaskbarViewController");
+        if (recentCtrl == null || viewCtrl == null) {
+            if (!sLoggedProbe) { sLoggedProbe = true; Log.w(TAG, "Probe: recentCtrl=" + recentCtrl + " viewCtrl=" + viewCtrl); }
+            return;
+        }
 
         @SuppressWarnings("unchecked")
         List<Object> running = (List<Object>) getField(recentCtrl, "taskbarRunningTasks");
+        if (running == null) {
+            running = (List<Object>) invokeNoArgRet(recentCtrl, "getTaskbarRunningTasks");
+        }
+        if (!sLoggedProbe && running != null && !running.isEmpty()) {
+            sLoggedProbe = true;
+            Object first = running.get(0);
+            StringBuilder fs = new StringBuilder();
+            for (Field f : first.getClass().getDeclaredFields()) {
+                fs.append(f.getName()).append(':').append(f.getType().getSimpleName()).append(',');
+            }
+            Log.i(TAG, "Probe: running=" + running.size() + " first=" + first.getClass().getName() + " fields=[" + fs + "]");
+        }
         if (running == null || running.isEmpty()) {
             if (!sLastSignature.isEmpty()) {
                 sLastSignature = "";
@@ -350,14 +373,30 @@ public final class MuyuWpsLauncherHelper {
         }
     }
 
+    private static Object unwrapTaskObject(Object obj) {
+        if (obj == null) return null;
+        String cn = obj.getClass().getName();
+        if (cn.endsWith(".Task") || getField(obj, "key") != null) return obj;
+        Object task = getField(obj, "task");
+        if (task != null) return task;
+        task = getField(obj, "task1");
+        if (task != null) return task;
+        Object res = invokeNoArgRet(obj, "getTask");
+        if (res != null) return res;
+        Object tasks = invokeNoArgRet(obj, "getTasks");
+        if (tasks instanceof List && !((List<?>) tasks).isEmpty()) {
+            return ((List<?>) tasks).get(0);
+        }
+        // GroupTaskInfo / RecentTaskInfo wrapper on BubbleTextView tag
+        Object gt = getField(obj, "groupTask");
+        if (gt != null && gt != obj) return unwrapTaskObject(gt);
+        return null;
+    }
+
     private static WpsTaskEntry extractWpsEntry(Object groupTask) {
         if (groupTask == null) return null;
         try {
-            Object task = getField(groupTask, "task1");
-            if (task == null) {
-                Method getTask = findMethod(groupTask.getClass(), "getTask");
-                if (getTask != null) task = getTask.invoke(groupTask);
-            }
+            Object task = unwrapTaskObject(groupTask);
             if (task == null) return null;
             Object key = getField(task, "key");
             if (key == null) return null;
@@ -368,12 +407,26 @@ public final class MuyuWpsLauncherHelper {
                 if (bi.getComponent() != null) pkg = bi.getComponent().getPackageName();
                 else pkg = bi.getPackage();
             }
+            if (pkg == null) {
+                Object cn = invokeNoArgRet(key, "getComponent");
+                if (cn instanceof android.content.ComponentName) {
+                    pkg = ((android.content.ComponentName) cn).getPackageName();
+                }
+            }
             if (!WPS_PACKAGE.equals(pkg)) return null;
             int taskId = ((Number) getField(key, "id")).intValue();
             String label = null;
             Object td = getField(task, "taskDescription");
             if (td instanceof ActivityManager.TaskDescription) {
                 label = ((ActivityManager.TaskDescription) td).getLabel();
+            }
+            if (TextUtils.isEmpty(label)) {
+                Object titleObj = getField(task, "title");
+                if (titleObj instanceof CharSequence) label = titleObj.toString();
+            }
+            if (TextUtils.isEmpty(label)) {
+                Object tdObj = getField(task, "titleDescription");
+                if (tdObj instanceof CharSequence) label = tdObj.toString();
             }
             String clean = WpsDocIcons.cleanTitle(label);
             String docType = WpsDocIcons.classifyDocType(clean);
@@ -457,6 +510,34 @@ public final class MuyuWpsLauncherHelper {
             } catch (NoSuchMethodException ignored) {}
         }
         return null;
+    }
+
+    private static Object getFieldOrByType(Object target, String name, String simpleTypeSuffix) {
+        Object val = getField(target, name);
+        if (val != null) return val;
+        if (target == null) return null;
+        for (Class<?> c = target.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Field f : c.getDeclaredFields()) {
+                if (f.getType().getName().endsWith(simpleTypeSuffix)) {
+                    try {
+                        f.setAccessible(true);
+                        Object v = f.get(target);
+                        if (v != null) return v;
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Object invokeNoArgRet(Object target, String name) {
+        if (target == null) return null;
+        try {
+            Method m = findMethod(target.getClass(), name);
+            return m != null ? m.invoke(target) : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static void invokeNoArg(Object target, String name) {

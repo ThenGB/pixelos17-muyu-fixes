@@ -763,6 +763,27 @@ public final class MuyuWpsSysUiHelper {
         return false;
     }
 
+    private static volatile Field sCachedTaskIdField;
+
+    private static int getTaskId(ActivityManager.RunningTaskInfo info) {
+        if (info == null) return -1;
+        try {
+            Field f = sCachedTaskIdField;
+            if (f == null) {
+                f = findField(info.getClass(), "taskId");
+                if (f != null) {
+                    f.setAccessible(true);
+                    sCachedTaskIdField = f;
+                }
+            }
+            if (f != null) {
+                int tid = f.getInt(info);
+                if (tid > 0) return tid;
+            }
+        } catch (Throwable ignored) {}
+        return info.id;
+    }
+
     private static int getTaskParentId(ActivityManager.RunningTaskInfo info) {
         if (info == null) return -1;
         try {
@@ -815,7 +836,7 @@ public final class MuyuWpsSysUiHelper {
                         && (WPS_WORKSPACE.equals(cls) || WPS_DIALOG.equals(cls))) {
                     int mode = getTaskWindowingMode(ti);
                     if (mode == WINDOWING_MODE_FREEFORM && visibleWpsFreeformId < 0) {
-                        visibleWpsFreeformId = ti.id;
+                        visibleWpsFreeformId = getTaskId(ti);
                         visibleWpsDeskId = getTaskParentId(ti);
                         visibleWpsCls = cls;
                     }
@@ -990,12 +1011,32 @@ public final class MuyuWpsSysUiHelper {
                 }
             }
 
+            // Also neuter defaultDecor.lockTaskChangeListener directly so DefaultWindowDecoration
+            // .getRelayoutParams() sees isTaskLocked() == true and NEVER creates AppHeaderController
+            // or 104px captionBar insets on drag-end, focus change, or relayout.
+            Field decorLtField = findField(defaultDecor.getClass(), "lockTaskChangeListener");
+            if (decorLtField != null) {
+                decorLtField.setAccessible(true);
+                Object origDecorLt = decorLtField.get(defaultDecor);
+                if (origDecorLt != null) {
+                    Object clonedDecorLt = allocateInstance(origDecorLt.getClass());
+                    copyAllInstanceFields(origDecorLt, clonedDecorLt);
+                    Field modeField = findField(origDecorLt.getClass(), "lockTaskMode");
+                    if (modeField != null) {
+                        modeField.setAccessible(true);
+                        modeField.setInt(clonedDecorLt, 1); // LOCK_TASK_MODE_LOCKED
+                        decorLtField.set(defaultDecor, clonedDecorLt);
+                        patchedAny = true;
+                    }
+                }
+            }
+
             if (patchedAny) {
                 cvhField.set(defaultDecor, clonedHelper);
                 synchronized (sNeuteredDecors) {
                     sNeuteredDecors.add(defaultDecor);
                 }
-                Log.i(TAG, "Neutered CaptionVisibilityHelper for WPS task " + taskId);
+                Log.i(TAG, "Neutered CaptionVisibilityHelper + lockTask on WPS task " + taskId);
             }
         } catch (Throwable e) {
             Log.w(TAG, "neuterCaptionVisibilityHelper failed for task " + taskId + ": " + e);
@@ -1031,7 +1072,7 @@ public final class MuyuWpsSysUiHelper {
 
     private static void suppressCaption(Object defaultDecor, Object taskOrganizer) {
         ActivityManager.RunningTaskInfo info = getDecorTaskInfo(defaultDecor);
-        int taskId = info != null ? info.id : -1;
+        int taskId = getTaskId(info);
         Handler h = getDecorHandler(defaultDecor);
         suppressCaption(taskId, defaultDecor, taskOrganizer, h);
         if (taskId >= 0) {
@@ -1454,7 +1495,7 @@ public final class MuyuWpsSysUiHelper {
                 applySurfacePosition(leash, nx, ny);
                 bounds = new Rect(nx - dx, ny - dy, nx - dx + rw, ny - dy + rh);
                 final Object decorRef = defaultDecor;
-                shellHandler.postDelayed(() -> suppressCaption(decorRef, taskOrganizer), 60L);
+                shellHandler.postDelayed(() -> suppressCaption(taskId, decorRef, taskOrganizer, shellHandler), 60L);
             } else {
                 int w = bounds.width();
                 int h = bounds.height();
@@ -1504,7 +1545,7 @@ public final class MuyuWpsSysUiHelper {
             }
             final Object decorRef = sDragDefaultDecor;
             if (decorRef != null) {
-                Runnable sup = () -> suppressCaption(decorRef, taskOrganizer);
+                Runnable sup = () -> suppressCaption(taskId, decorRef, taskOrganizer, shellHandler);
                 shellHandler.post(sup);
                 shellHandler.postDelayed(sup, 80L);
                 shellHandler.postDelayed(sup, 220L);

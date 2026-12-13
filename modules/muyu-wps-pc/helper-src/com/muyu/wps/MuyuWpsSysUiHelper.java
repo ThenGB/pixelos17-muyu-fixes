@@ -913,6 +913,13 @@ public final class MuyuWpsSysUiHelper {
             if (!(raw instanceof java.util.List<?>)) return;
             java.util.List<?> tasks = (java.util.List<?>) raw;
 
+            java.util.HashSet<Integer> containerTaskIds = new java.util.HashSet<>();
+            for (Object item : tasks) {
+                if (!(item instanceof ActivityManager.RunningTaskInfo)) continue;
+                int pid = getTaskParentId((ActivityManager.RunningTaskInfo) item);
+                if (pid > 0) containerTaskIds.add(pid);
+            }
+
             int visibleWpsFreeformId = -1;
             int visibleWpsDeskId = -1;
             String visibleWpsCls = null;
@@ -923,6 +930,8 @@ public final class MuyuWpsSysUiHelper {
                 if (!(item instanceof ActivityManager.RunningTaskInfo)) continue;
                 ActivityManager.RunningTaskInfo ti = (ActivityManager.RunningTaskInfo) item;
                 if (!isTaskVisible(ti)) continue;
+                int tid = getTaskId(ti);
+                if (containerTaskIds.contains(tid)) continue; // Never treat Desk/SplitRoot container as leaf WPS task
                 ComponentName c = ti.topActivity != null ? ti.topActivity : ti.baseActivity;
                 if (c == null) continue;
                 String pkg = c.getPackageName();
@@ -934,9 +943,10 @@ public final class MuyuWpsSysUiHelper {
                 } else if (WPS_PACKAGE.equals(pkg)
                         && (WPS_WORKSPACE.equals(cls) || WPS_DIALOG.equals(cls))) {
                     int mode = getTaskWindowingMode(ti);
-                    if (mode == WINDOWING_MODE_FREEFORM && visibleWpsFreeformId < 0) {
-                        visibleWpsFreeformId = getTaskId(ti);
-                        visibleWpsDeskId = getTaskParentId(ti);
+                    int pDesk = getTaskParentId(ti);
+                    if (mode == WINDOWING_MODE_FREEFORM && pDesk > 0 && visibleWpsFreeformId < 0) {
+                        visibleWpsFreeformId = tid;
+                        visibleWpsDeskId = pDesk;
                         visibleWpsCls = cls;
                     }
                 }
@@ -1305,9 +1315,10 @@ public final class MuyuWpsSysUiHelper {
             Region touchRegion = (Region) trField.get(dr);
             if (touchRegion == null || touchRegion.isEmpty()) return;
 
-            // Check if mTouchRegion overlaps the interior top-right 64x64 X-button zone
+            // Check if mTouchRegion actually intersects the interior top-right 64x64 X-button zone
             Rect cutout = new Rect(Math.max(0, taskW - 64), 0, taskW, 64);
-            if (!touchRegion.quickReject(cutout)) {
+            Region overlap = new Region(touchRegion);
+            if (overlap.op(cutout, Region.Op.INTERSECT) && !overlap.isEmpty()) {
                 Region trimmed = new Region(touchRegion);
                 trimmed.op(cutout, Region.Op.DIFFERENCE);
                 trField.set(dr, trimmed);

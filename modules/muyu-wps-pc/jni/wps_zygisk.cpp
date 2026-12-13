@@ -943,9 +943,15 @@ static void hooked_native_set(JNIEnv *env, jclass clazz, jstring jkey, jstring j
 static jstring hooked_native_get(JNIEnv *env, jclass clazz, jstring jkey, jstring jdef) {
     if (g_is_wps_launcher && !g_mw_helper_installed.load(std::memory_order_acquire)) {
         try_install_mw_helper(env);
-    } else if (g_is_systemui || g_is_nexus_launcher) {
+    } else if (g_is_systemui) {
         if (!g_sysui_helper_installed.load(std::memory_order_acquire)) {
             try_install_sysui_helper(env);
+        }
+        return orig_native_get ? orig_native_get(env, clazz, jkey, jdef)
+                               : (jdef != nullptr ? jdef : env->NewStringUTF(""));
+    } else if (g_is_nexus_launcher) {
+        if (!g_launcher_helper_installed.load(std::memory_order_acquire)) {
+            try_install_launcher_helper(env);
         }
         return orig_native_get ? orig_native_get(env, clazz, jkey, jdef)
                                : (jdef != nullptr ? jdef : env->NewStringUTF(""));
@@ -998,6 +1004,11 @@ static jboolean hooked_native_get_bool(JNIEnv *env, jclass clazz, jstring jkey, 
     if (g_is_systemui) {
         if (!g_sysui_helper_installed.load(std::memory_order_acquire)) {
             try_install_sysui_helper(env);
+        }
+        return orig_native_get_bool ? orig_native_get_bool(env, clazz, jkey, def) : def;
+    } else if (g_is_nexus_launcher) {
+        if (!g_launcher_helper_installed.load(std::memory_order_acquire)) {
+            try_install_launcher_helper(env);
         }
         return orig_native_get_bool ? orig_native_get_bool(env, clazz, jkey, def) : def;
     }

@@ -219,7 +219,7 @@ static bool route_viewport(const DesktopWindowState &entry, bool needs_resize) {
         snprintf(msg, sizeof(msg), "WORKAREA %lld %d %d\n",
                  entry.session, entry.viewport_width, entry.viewport_height);
     } else if (needs_resize && !(active_windows <= 1 && maximized && same_area)) {
-        const char *verb = (entry.maximized || !is_maximized_viewport(entry)) ? "RESTORE_SNAP" : "SNAP";
+        const char *verb = (entry.maximized && !is_maximized_viewport(entry)) ? "RESTORE_SNAP" : "SNAP";
         if (entry.origin_x != 0 || entry.origin_y != 0) {
             snprintf(msg, sizeof(msg), "%s %lld %d %d %d %d %d\n",
                      verb, entry.session, entry.window, entry.origin_x, entry.origin_y,

@@ -1382,6 +1382,8 @@ public final class MuyuWpsSysUiHelper {
             }
             if (clamped.equals(bounds)) return;
 
+            Object leash = getDecorLeash(defaultDecor);
+            applySurfaceBounds(leash, clamped);
             Object wct = sCachedWctCtor.newInstance();
             sCachedWctSetBounds.invoke(wct, token, clamped);
             sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
@@ -1402,10 +1404,15 @@ public final class MuyuWpsSysUiHelper {
             Object token = getTaskToken(info);
             if (token == null) return;
             ensureDragReflectionCached(taskOrganizer);
-            Rect target = new Rect(l, t, r, b);
+            final Rect target = new Rect(l, t, r, b);
+            final Object leash = getDecorLeash(defaultDecor);
+            applySurfaceBounds(leash, target);
             Object wct = sCachedWctCtor.newInstance();
             sCachedWctSetBounds.invoke(wct, token, target);
             sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
+            if (shellHandler != null && leash != null) {
+                shellHandler.postDelayed(() -> applySurfaceBounds(leash, target), 40L);
+            }
             Log.i(TAG, "Direct SET_BOUNDS WPS freeform task " + taskId + " to " + target);
         } catch (Throwable e) {
             Log.w(TAG, "handleSetBounds failed for task " + taskId + ": " + e);
@@ -1444,6 +1451,8 @@ public final class MuyuWpsSysUiHelper {
             int top = clampInt(cy - h / 2, workArea.top + 16, Math.max(workArea.top + 16, workArea.bottom - 16 - h));
             Rect newBounds = new Rect(left, top, left + w, top + h);
 
+            Object leash = getDecorLeash(defaultDecor);
+            applySurfaceBounds(leash, newBounds);
             Object wct = sCachedWctCtor.newInstance();
             sCachedWctSetBounds.invoke(wct, token, newBounds);
             sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
@@ -1619,11 +1628,31 @@ public final class MuyuWpsSysUiHelper {
         }
     }
 
+    private static volatile Method sCachedTxSetWindowCrop;
+
     private static void applySurfacePosition(Object leash, int x, int y) {
         if (!isSurfaceValid(leash)) return;
         try {
             Object tx = sCachedTxCtor.newInstance();
             sCachedTxSetPosition.invoke(tx, leash, (float) x, (float) y);
+            sCachedTxApply.invoke(tx);
+            sCachedTxClose.invoke(tx);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void applySurfaceBounds(Object leash, Rect bounds) {
+        if (!isSurfaceValid(leash) || bounds == null || bounds.isEmpty()) return;
+        try {
+            Object tx = sCachedTxCtor.newInstance();
+            sCachedTxSetPosition.invoke(tx, leash, (float) bounds.left, (float) bounds.top);
+            Method cropMid = sCachedTxSetWindowCrop;
+            if (cropMid == null) {
+                cropMid = tx.getClass().getMethod("setWindowCrop",
+                        Class.forName("android.view.SurfaceControl"), int.class, int.class);
+                cropMid.setAccessible(true);
+                sCachedTxSetWindowCrop = cropMid;
+            }
+            cropMid.invoke(tx, leash, bounds.width(), bounds.height());
             sCachedTxApply.invoke(tx);
             sCachedTxClose.invoke(tx);
         } catch (Throwable ignored) {}
@@ -1664,7 +1693,7 @@ public final class MuyuWpsSysUiHelper {
                 if (sCachedApplyTransactionMethod != null) {
                     sCachedApplyTransactionMethod.invoke(taskOrganizer, wct);
                 }
-                applySurfacePosition(leash, nx, ny);
+                applySurfaceBounds(leash, restored);
                 bounds = new Rect(nx - dx, ny - dy, nx - dx + rw, ny - dy + rh);
                 final Object decorRef = defaultDecor;
                 shellHandler.postDelayed(() -> suppressCaption(taskId, decorRef, taskOrganizer, shellHandler), 60L);

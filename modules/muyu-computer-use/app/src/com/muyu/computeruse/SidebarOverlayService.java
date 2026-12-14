@@ -40,14 +40,30 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+/**
+ * Muyu Computer Use Sidebar Overlay Service (v1.3.0)
+ * - 3 display modes:
+ *     1. Collapsed edge pill (0 bytes/s)
+ *     2. Compact expanded sidebar (Eco: 640px WEBP q=68, ~7fps active / 0 KB/s idle)
+ *     3. Maximized floating live view (Dynamic HD: 1440px WEBP q=82, ~24fps active / 0 KB/s idle)
+ * - One-tap Takeover Control toggle (maps touch & swipe to Virtual Display with visual border cue).
+ */
 public final class SidebarOverlayService extends Service {
     private static final String CHANNEL_ID = "muyu_cu_overlay";
     private static final int NOTIF_ID = 47899;
     private static final int DAEMON_PORT = 47899;
 
-    // Ultra-low-bandwidth sidebar preview parameters (640px WEBP_LOSSY q=68 -> ~12-16 KB active, 0 KB idle)
-    private static final int PREVIEW_MAX_W = 640;
-    private static final int PREVIEW_QUALITY = 68;
+    // Eco sidebar preview parameters (~12-16 KB active, 0 KB idle)
+    private static final int ECO_MAX_W = 640;
+    private static final int ECO_QUALITY = 68;
+    private static final int ECO_ACTIVE_MS = 140;  // ~7 FPS
+    private static final int ECO_IDLE_MS = 350;
+
+    // Maximized HD live takeover parameters (crisp text + fluid ~24 FPS active, 0 KB idle)
+    private static final int MAX_HD_W = 1440;
+    private static final int MAX_HD_QUALITY = 82;
+    private static final int MAX_ACTIVE_MS = 42;   // ~24 FPS
+    private static final int MAX_IDLE_MS = 220;
 
     private WindowManager mWm;
     private Handler mUi;
@@ -55,8 +71,9 @@ public final class SidebarOverlayService extends Service {
 
     private View mRootView;
     private WindowManager.LayoutParams mParams;
-    private boolean mExpanded = false;
-    private boolean mInteractiveControl = false;
+    private volatile boolean mExpanded = false;
+    private volatile boolean mMaximized = false;
+    private volatile boolean mInteractiveControl = false;
     private volatile boolean mRunning = false;
 
     private int mDisplayId = -1;
@@ -64,12 +81,13 @@ public final class SidebarOverlayService extends Service {
     private int mVdHeight = 1080;
     private String mLastAction = "Virtual Display active";
     private long mLastRippleSeq = 0;
-    private long mLastFrameSeq = 0;
+    private volatile long mLastFrameSeq = 0;
     private int mCollapsedYOffset = 0;
 
     private TextView mSubtitleView;
     private TextView mStatusView;
     private TextView mControlBtn;
+    private FrameLayout mPreviewBox;
     private PreviewCanvasView mPreviewView;
     private Thread mPollerThread;
 
@@ -110,6 +128,8 @@ public final class SidebarOverlayService extends Service {
         String cmd = intent.getStringExtra("cmd");
         if ("hide".equals(cmd)) {
             mRunning = false;
+            mMaximized = false;
+            mInteractiveControl = false;
             removeOverlay();
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
@@ -119,16 +139,24 @@ public final class SidebarOverlayService extends Service {
         if (intent.hasExtra("width")) mVdWidth = intent.getIntExtra("width", mVdWidth);
         if (intent.hasExtra("height")) mVdHeight = intent.getIntExtra("height", mVdHeight);
 
-        if ("expand".equals(cmd)) {
+        if ("maximize".equals(cmd)) {
             mExpanded = true;
+            mMaximized = true;
+            mLastFrameSeq = 0;
+        } else if ("expand".equals(cmd)) {
+            mExpanded = true;
+            mMaximized = false;
             mLastFrameSeq = 0;
         } else if ("collapse".equals(cmd)) {
             mExpanded = false;
+            mMaximized = false;
         } else if ("toggle".equals(cmd)) {
             mExpanded = !mExpanded;
-            if (mExpanded) mLastFrameSeq = 0;
+            if (!mExpanded) mMaximized = false;
+            else mLastFrameSeq = 0;
         } else {
             mExpanded = intent.getBooleanExtra("expanded", false);
+            mMaximized = false;
             mLastFrameSeq = 0;
         }
 
@@ -162,6 +190,7 @@ public final class SidebarOverlayService extends Service {
         mSubtitleView = null;
         mStatusView = null;
         mControlBtn = null;
+        mPreviewBox = null;
         mPreviewView = null;
     }
 
@@ -176,6 +205,7 @@ public final class SidebarOverlayService extends Service {
                 | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED;
         lp.setTitle("MuyuComputerUseSidebar");
 
+        DisplayMetrics dm = getResources().getDisplayMetrics();
         if (!mExpanded) {
             lp.width = dp(34);
             lp.height = dp(112);
@@ -183,8 +213,16 @@ public final class SidebarOverlayService extends Service {
             lp.x = 0;
             lp.y = mCollapsedYOffset;
             mRootView = buildCollapsedPill(lp);
+        } else if (mMaximized) {
+            int maxW = Math.round(dm.widthPixels * 0.90f);
+            int maxH = Math.round(dm.heightPixels * 0.88f);
+            lp.width = maxW;
+            lp.height = maxH;
+            lp.gravity = Gravity.CENTER;
+            lp.x = 0;
+            lp.y = 0;
+            mRootView = buildExpandedPanel(maxW, maxH, true);
         } else {
-            DisplayMetrics dm = getResources().getDisplayMetrics();
             int panelW = (dm.widthPixels >= dm.heightPixels)
                     ? Math.min(dp(440), (int) (dm.widthPixels * 0.42f))
                     : (int) (dm.widthPixels * 0.84f);
@@ -193,7 +231,7 @@ public final class SidebarOverlayService extends Service {
             lp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
             lp.x = 0;
             lp.y = 0;
-            mRootView = buildExpandedPanel(panelW);
+            mRootView = buildExpandedPanel(panelW, 0, false);
         }
         mParams = lp;
         mWm.addView(mRootView, mParams);
@@ -265,6 +303,7 @@ public final class SidebarOverlayService extends Service {
                     case MotionEvent.ACTION_UP:
                         if (!dragged) {
                             mExpanded = true;
+                            mMaximized = false;
                             mLastFrameSeq = 0;
                             rebuildOverlay();
                         }
@@ -276,15 +315,20 @@ public final class SidebarOverlayService extends Service {
         return pill;
     }
 
-    private View buildExpandedPanel(int panelW) {
+    private View buildExpandedPanel(int panelW, int panelH, boolean maximized) {
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dp(14), dp(12), dp(14), dp(12));
+        panel.setPadding(dp(maximized ? 16 : 14), dp(12), dp(maximized ? 16 : 14), dp(12));
 
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xF0101520);
-        bg.setCornerRadii(new float[]{dp(20), dp(20), 0, 0, 0, 0, dp(20), dp(20)});
-        bg.setStroke(dp(1), 0x6600E5FF);
+        bg.setColor(maximized ? 0xF70C111B : 0xF0101520);
+        if (maximized) {
+            bg.setCornerRadius(dp(22));
+            bg.setStroke(dp(2), mInteractiveControl ? 0xAA00E676 : 0x8800E5FF);
+        } else {
+            bg.setCornerRadii(new float[]{dp(20), dp(20), 0, 0, 0, 0, dp(20), dp(20)});
+            bg.setStroke(dp(1), mInteractiveControl ? 0x9900E676 : 0x6600E5FF);
+        }
         panel.setBackground(bg);
 
         LinearLayout header = new LinearLayout(this);
@@ -297,7 +341,7 @@ public final class SidebarOverlayService extends Service {
         View dot = new View(this);
         GradientDrawable dotBg = new GradientDrawable();
         dotBg.setShape(GradientDrawable.OVAL);
-        dotBg.setColor(0xFF00E676);
+        dotBg.setColor(mInteractiveControl ? 0xFF00E676 : 0xFF00E5FF);
         dot.setBackground(dotBg);
         LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(10), dp(10));
         dotLp.rightMargin = dp(8);
@@ -306,44 +350,58 @@ public final class SidebarOverlayService extends Service {
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
-        title.setText("Computer Use");
+        title.setText(maximized ? "Computer Use · Live Studio" : "Computer Use");
         title.setTextColor(0xFFFFFFFF);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, maximized ? 15 : 14);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         titleCol.addView(title);
 
         mSubtitleView = new TextView(this);
-        mSubtitleView.setText("Display #" + mDisplayId + " · " + mVdWidth + "×" + mVdHeight + " · Eco");
-        mSubtitleView.setTextColor(0xFF90A4AE);
+        updateSubtitleText();
+        mSubtitleView.setTextColor(maximized ? 0xFF80DEEA : 0xFF90A4AE);
         mSubtitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         titleCol.addView(mSubtitleView);
 
         header.addView(titleCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        header.addView(makeChipBtn("⚙", 0x33FFFFFF, 0xFFE0F7FA, v -> openExternalDisplaySettings()));
-        header.addView(makeChipBtn("›", 0x3300E5FF, 0xFFFFFFFF, v -> {
+
+        // Maximize / Restore toggle button
+        header.addView(makeChipBtn(maximized ? "⤡" : "⤢",
+                maximized ? 0x4400E676 : 0x3300E5FF,
+                0xFFFFFFFF,
+                v -> {
+                    mMaximized = !mMaximized;
+                    mLastFrameSeq = 0; // Force immediate re-encode at new dynamic quality!
+                    rebuildOverlay();
+                }));
+
+        header.addView(makeChipBtn("›", 0x33FFFFFF, 0xFFE0F7FA, v -> {
             mExpanded = false;
+            mMaximized = false;
             rebuildOverlay();
         }));
         header.addView(makeChipBtn("■", 0x44FF5252, 0xFFFF8A80, v -> sendAsync("STOP")));
         panel.addView(header, hdrLp);
 
-        int previewW = panelW - dp(28);
-        int previewH = Math.max(dp(180), Math.round(previewW * ((float) mVdHeight / (float) Math.max(1, mVdWidth))));
-        FrameLayout previewBox = new FrameLayout(this);
-        GradientDrawable pBg = new GradientDrawable();
-        pBg.setColor(0xFF05070B);
-        pBg.setCornerRadius(dp(12));
-        pBg.setStroke(dp(1), 0x33FFFFFF);
-        previewBox.setBackground(pBg);
-        previewBox.setPadding(dp(2), dp(2), dp(2), dp(2));
+        mPreviewBox = new FrameLayout(this);
+        updatePreviewBorder();
+        mPreviewBox.setPadding(dp(2), dp(2), dp(2), dp(2));
 
         mPreviewView = new PreviewCanvasView(this, mVdWidth, mVdHeight);
-        previewBox.addView(mPreviewView, new FrameLayout.LayoutParams(
+        mPreviewBox.addView(mPreviewView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, previewH);
+
+        LinearLayout.LayoutParams pLp;
+        if (maximized) {
+            pLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        } else {
+            int previewW = panelW - dp(28);
+            int previewH = Math.max(dp(180), Math.round(previewW * ((float) mVdHeight / (float) Math.max(1, mVdWidth))));
+            pLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, previewH);
+        }
         pLp.bottomMargin = dp(8);
-        panel.addView(previewBox, pLp);
+        panel.addView(mPreviewBox, pLp);
 
         mStatusView = new TextView(this);
         mStatusView.setText("● " + mLastAction);
@@ -358,39 +416,64 @@ public final class SidebarOverlayService extends Service {
         LinearLayout controls = new LinearLayout(this);
         controls.setOrientation(LinearLayout.HORIZONTAL);
         controls.setGravity(Gravity.CENTER_VERTICAL);
-        // Only display-isolated controls (no global HOME/RECENTS that can hijack Display 0 launcher)
         controls.addView(makeNavBtn("◀ Back", v -> sendAsync("KEY 4")));
+        if (maximized) {
+            controls.addView(makeNavBtn("↵ Enter", v -> sendAsync("KEY 66")));
+        }
         controls.addView(makeNavBtn("↗ Main", v -> sendAsync("RETURN")));
 
-        mControlBtn = makeNavBtn(mInteractiveControl ? "Touch: ON" : "Watch", v -> {
+        mControlBtn = makeNavBtn(mInteractiveControl ? "🖐 Takeover: ON" : "👁 View Only", v -> {
             mInteractiveControl = !mInteractiveControl;
-            mControlBtn.setText(mInteractiveControl ? "Touch: ON" : "Watch");
-            GradientDrawable b = (GradientDrawable) mControlBtn.getBackground();
-            b.setColor(mInteractiveControl ? 0x5500E676 : 0x22FFFFFF);
-            mControlBtn.setTextColor(mInteractiveControl ? 0xFF00E676 : 0xFFCFD8DC);
+            refreshControlVisuals();
         });
-        if (mInteractiveControl) {
-            ((GradientDrawable) mControlBtn.getBackground()).setColor(0x5500E676);
-            mControlBtn.setTextColor(0xFF00E676);
-        }
         controls.addView(mControlBtn);
+        refreshControlVisuals();
         panel.addView(controls);
 
         return panel;
+    }
+
+    private void updateSubtitleText() {
+        if (mSubtitleView == null) return;
+        String modeTag = mMaximized ? "HD 24fps" : "Eco";
+        String ctrlTag = mInteractiveControl ? " · Control ON" : "";
+        mSubtitleView.setText("Display #" + mDisplayId + " · " + mVdWidth + "×" + mVdHeight
+                + " · " + modeTag + ctrlTag);
+    }
+
+    private void updatePreviewBorder() {
+        if (mPreviewBox == null) return;
+        GradientDrawable pBg = new GradientDrawable();
+        pBg.setColor(0xFF05070B);
+        pBg.setCornerRadius(dp(12));
+        pBg.setStroke(dp(mInteractiveControl ? 2 : 1),
+                mInteractiveControl ? 0xCC00E676 : 0x33FFFFFF);
+        mPreviewBox.setBackground(pBg);
+    }
+
+    private void refreshControlVisuals() {
+        if (mControlBtn != null) {
+            mControlBtn.setText(mInteractiveControl ? "🖐 Takeover: ON" : "👁 View Only");
+            GradientDrawable b = (GradientDrawable) mControlBtn.getBackground();
+            b.setColor(mInteractiveControl ? 0x5500E676 : 0x22FFFFFF);
+            mControlBtn.setTextColor(mInteractiveControl ? 0xFF00E676 : 0xFFCFD8DC);
+        }
+        updatePreviewBorder();
+        updateSubtitleText();
     }
 
     private TextView makeChipBtn(String label, int bgColor, int txtColor, View.OnClickListener l) {
         TextView b = new TextView(this);
         b.setText(label);
         b.setTextColor(txtColor);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setGravity(Gravity.CENTER);
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(bgColor);
         gd.setCornerRadius(dp(10));
         b.setBackground(gd);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(34), dp(30));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(36), dp(32));
         lp.leftMargin = dp(6);
         b.setLayoutParams(lp);
         b.setOnClickListener(l);
@@ -404,7 +487,7 @@ public final class SidebarOverlayService extends Service {
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setGravity(Gravity.CENTER);
-        b.setPadding(dp(6), dp(7), dp(6), dp(7));
+        b.setPadding(dp(6), dp(8), dp(6), dp(8));
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(0x22FFFFFF);
         gd.setCornerRadius(dp(10));
@@ -415,14 +498,6 @@ public final class SidebarOverlayService extends Service {
         b.setLayoutParams(lp);
         b.setOnClickListener(l);
         return b;
-    }
-
-    private void openExternalDisplaySettings() {
-        try {
-            Intent i = new Intent("android.settings.CONNECTED_DEVICES_SETTINGS");
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(i);
-        } catch (Throwable ignored) {}
     }
 
     private void sendAsync(String cmd) {
@@ -444,18 +519,21 @@ public final class SidebarOverlayService extends Service {
     }
 
     private Bitmap fetchFrameIfChanged() {
+        boolean hd = mMaximized;
+        int reqW = hd ? MAX_HD_W : ECO_MAX_W;
+        int reqQ = hd ? MAX_HD_QUALITY : ECO_QUALITY;
         try (Socket s = new Socket()) {
             s.connect(new InetSocketAddress("127.0.0.1", DAEMON_PORT), 1000);
-            s.setSoTimeout(2000);
+            s.setSoTimeout(2500);
             OutputStream os = s.getOutputStream();
-            String req = "FRAME_DIFF " + PREVIEW_MAX_W + " " + PREVIEW_QUALITY + " " + mLastFrameSeq + "\n";
+            String req = "FRAME_DIFF " + reqW + " " + reqQ + " " + mLastFrameSeq + "\n";
             os.write(req.getBytes(StandardCharsets.UTF_8));
             os.flush();
             DataInputStream dis = new DataInputStream(s.getInputStream());
             long newSeq = dis.readLong();
             int len = dis.readInt();
             if (newSeq < 0) return null;
-            if (len <= 0 || len > 2 * 1024 * 1024) {
+            if (len <= 0 || len > 4 * 1024 * 1024) {
                 return null; // Unchanged (0 bytes transferred!)
             }
             byte[] data = new byte[len];
@@ -475,6 +553,7 @@ public final class SidebarOverlayService extends Service {
             while (mRunning) {
                 try {
                     if (mExpanded) {
+                        boolean hd = mMaximized;
                         Bitmap bmp = fetchFrameIfChanged();
                         if (bmp != null) {
                             idleTicks = 0;
@@ -485,10 +564,13 @@ public final class SidebarOverlayService extends Service {
                         } else {
                             idleTicks = Math.min(idleTicks + 1, 30);
                         }
-                        if (tick % 3 == 0) pollStatus();
+                        int statusMod = hd ? 10 : 3;
+                        if (tick % statusMod == 0) pollStatus();
                         tick++;
-                        // Adaptive cadence: 140ms (~7 FPS) while changing, 350ms when static (0 KB/s)
-                        Thread.sleep(idleTicks >= 10 ? 350 : 140);
+                        int sleepMs = hd
+                                ? (idleTicks >= 16 ? MAX_IDLE_MS : MAX_ACTIVE_MS)
+                                : (idleTicks >= 10 ? ECO_IDLE_MS : ECO_ACTIVE_MS);
+                        Thread.sleep(sleepMs);
                     } else {
                         idleTicks = 0;
                         pollStatus();
@@ -625,6 +707,7 @@ public final class SidebarOverlayService extends Service {
                     mDownX = vx;
                     mDownY = vy;
                     mDownTime = System.currentTimeMillis();
+                    showRipple(vx, vy);
                     return true;
                 case MotionEvent.ACTION_UP:
                     float dist = (float) Math.hypot(vx - mDownX, vy - mDownY);

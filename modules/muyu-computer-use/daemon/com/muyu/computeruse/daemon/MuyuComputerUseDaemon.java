@@ -17,11 +17,13 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Muyu Computer Use Daemon (v1.1.0)
- * - Strictly isolated VirtualDisplay (no DEVICE_DISPLAY_GROUP / no Home launcher spawning on VD)
- * - Strictly isolated input injection (blocks global HOME/RECENTS/POWER leaks to Display 0)
- * - Ultra-low-bandwidth adaptive WEBP_LOSSY framing with dirty-frame sequence caching (0 bytes idle)
- * - Full ACTION_MAIN/CATEGORY_LAUNCHER launch + one-command RETURN to Display 0.
+ * Muyu Computer Use Daemon (v1.2.0)
+ * - Strictly isolated VirtualDisplay with STEAL_TOP_FOCUS_DISABLED + OWN_DISPLAY_GROUP + OWN_FOCUS
+ *   so Display 0 touch/mouse/keyboard focus NEVER leaks or bounces.
+ * - Actively purges auto-spawned SecondaryDisplayLauncher / Desk / MinimizedDesk tasks on start.
+ * - Auto-destroys VirtualDisplay on RETURN (unless 'keep' is passed), cleans all stacks before release,
+ *   sweeps zombie displays on startup/start/stop, and registers a JVM shutdown hook.
+ * - Ultra-low-bandwidth adaptive WEBP_LOSSY framing with dirty-frame sequence caching (0 bytes idle).
  */
 public final class MuyuComputerUseDaemon {
     public static final int PORT = 47899;
@@ -67,10 +69,6 @@ public final class MuyuComputerUseDaemon {
                 + (sFocusTopTaskMethod != null) + " moveDisplayToTop=" + (sMoveDisplayToTopMethod != null));
     }
 
-    /**
-     * Immediately returns global InputDispatcher focus to Display 0 so keyboard, mouse,
-     * and launcher controls on the main screen NEVER leak to or get hijacked by the Virtual Display.
-     */
     private static void restoreMainDisplayFocusNow() {
         try {
             if (sFocusTopTaskMethod != null && sAtm != null) {
@@ -89,7 +87,7 @@ public final class MuyuComputerUseDaemon {
         restoreMainDisplayFocusNow();
         sPool.execute(() -> {
             try {
-                Thread.sleep(65);
+                Thread.sleep(90);
                 restoreMainDisplayFocusNow();
             } catch (Throwable ignored) {}
         });
@@ -97,7 +95,7 @@ public final class MuyuComputerUseDaemon {
 
     public static void main(String[] args) {
         try {
-            System.out.println("=== MuyuComputerUseDaemon v1.1.0 starting ===");
+            System.out.println("=== MuyuComputerUseDaemon v1.2.0 starting ===");
             Looper.prepareMainLooper();
 
             Class<?> atCls = Class.forName("android.app.ActivityThread");
@@ -107,6 +105,15 @@ public final class MuyuComputerUseDaemon {
             sInput = new VirtualInputInjector();
             sVd = new VirtualDisplayController(sCtx);
             initFocusRestorer();
+
+            // Sweep any leftover zombie displays from prior sessions immediately on boot/restart
+            sVd.cleanupZombieDisplays();
+
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                try {
+                    if (sVd != null) sVd.stop();
+                } catch (Throwable ignored) {}
+            }, "muyu-cu-shutdown"));
 
             Thread serverThread = new Thread(MuyuComputerUseDaemon::runServer, "muyu-cu-ctl");
             serverThread.setDaemon(false);
@@ -141,7 +148,6 @@ public final class MuyuComputerUseDaemon {
             String upper = trimmed.toUpperCase();
 
             // Ultra-low-bandwidth diff frame: FRAME_DIFF [maxW] [quality] [lastSeq]
-            // Response: long seq (8B) + int len (4B) + byte[len] (len==0 when unchanged!)
             if (upper.startsWith("FRAME_DIFF")) {
                 String[] p = trimmed.split("\\s+");
                 int maxW = p.length > 1 ? parseIntSafe(p[1], 640) : 640;
@@ -166,8 +172,6 @@ public final class MuyuComputerUseDaemon {
                 return;
             }
 
-            // Backward-compatible binary frame: FRAME [maxW] [quality]
-            // Defaults to 1280px WEBP_LOSSY q=74 (~28-45 KB, crisp text)
             if (upper.equals("FRAME") || upper.startsWith("FRAME ")) {
                 String[] p = trimmed.split("\\s+");
                 int maxW = p.length > 1 ? parseIntSafe(p[1], 1280) : 1280;
@@ -225,6 +229,11 @@ public final class MuyuComputerUseDaemon {
                 case "STATUS":
                     return statusJson();
 
+                case "CLEANUP": {
+                    int swept = sVd.cleanupZombieDisplays();
+                    return "{\"ok\":true,\"sweptStacks\":" + swept + "}";
+                }
+
                 case "START": {
                     int w = parts.length > 1 ? Integer.parseInt(parts[1]) : 1920;
                     int h = parts.length > 2 ? Integer.parseInt(parts[2]) : 1080;
@@ -259,7 +268,6 @@ public final class MuyuComputerUseDaemon {
                     float x = Float.parseFloat(parts[1]);
                     float y = Float.parseFloat(parts[2]);
                     sInput.tap(did, x, y);
-                    restoreMainDisplayFocus();
                     recordAction("Tap (" + Math.round(x) + ", " + Math.round(y) + ")", x, y);
                     return "{\"ok\":true,\"displayId\":" + did + ",\"action\":\"tap\",\"x\":" + Math.round(x) + ",\"y\":" + Math.round(y) + "}";
                 }
@@ -272,7 +280,6 @@ public final class MuyuComputerUseDaemon {
                     float y2 = Float.parseFloat(parts[4]);
                     int dur = parts.length > 5 ? Integer.parseInt(parts[5]) : 280;
                     sInput.swipe(did, x1, y1, x2, y2, dur);
-                    restoreMainDisplayFocus();
                     recordAction("Swipe (" + Math.round(x1) + "," + Math.round(y1)
                             + ")->(" + Math.round(x2) + "," + Math.round(y2) + ")", x2, y2);
                     return "{\"ok\":true,\"displayId\":" + did + ",\"action\":\"swipe\"}";
@@ -282,7 +289,6 @@ public final class MuyuComputerUseDaemon {
                     int did = requireDisplay();
                     int code = Integer.parseInt(parts[1]);
                     sInput.key(did, code);
-                    restoreMainDisplayFocus();
                     recordAction("Key " + code, -1, -1);
                     return "{\"ok\":true,\"displayId\":" + did + ",\"action\":\"key\",\"keyCode\":" + code + "}";
                 }
@@ -291,7 +297,6 @@ public final class MuyuComputerUseDaemon {
                     int did = requireDisplay();
                     String payload = line.length() > 5 ? line.substring(5) : "";
                     sInput.text(did, payload);
-                    restoreMainDisplayFocus();
                     recordAction("Text: " + (payload.length() > 24 ? payload.substring(0, 24) + "…" : payload), -1, -1);
                     return "{\"ok\":true,\"displayId\":" + did + ",\"action\":\"text\",\"length\":" + payload.length() + "}";
                 }
@@ -302,19 +307,35 @@ public final class MuyuComputerUseDaemon {
                     if (target.isEmpty()) return "{\"ok\":false,\"error\":\"missing package or component\"}";
                     boolean ok = launchOnDisplay(did, target);
                     sLastTarget = target;
-                    sPool.execute(() -> { try { Thread.sleep(250); restoreMainDisplayFocus(); } catch (Throwable ignored) {} });
+                    sPool.execute(() -> {
+                        try {
+                            Thread.sleep(250);
+                            sVd.purgeLauncherAndDeskTasks(did);
+                            restoreMainDisplayFocusNow();
+                        } catch (Throwable ignored) {}
+                    });
                     recordAction("Launch " + target, -1, -1);
                     return "{\"ok\":" + ok + ",\"displayId\":" + did + ",\"target\":\"" + esc(target) + "\"}";
                 }
 
                 case "RETURN": {
                     String target = parts.length > 1 ? parts[1] : sLastTarget;
+                    boolean keepDisplay = (parts.length > 2 && "keep".equalsIgnoreCase(parts[2]));
                     if (target == null || target.isEmpty()) {
                         return "{\"ok\":false,\"error\":\"no active target to return to Display 0\"}";
                     }
                     boolean ok = launchOnDisplay(0, target);
+                    boolean autoStopped = false;
+                    if (!keepDisplay && sVd.isRunning()) {
+                        try { Thread.sleep(200); } catch (InterruptedException ignored) {}
+                        sVd.stop();
+                        notifySidebar("hide", -1, 0, 0, false);
+                        autoStopped = true;
+                    }
+                    restoreMainDisplayFocus();
                     recordAction("Returned " + target + " to Main", -1, -1);
-                    return "{\"ok\":" + ok + ",\"displayId\":0,\"target\":\"" + esc(target) + "\"}";
+                    return "{\"ok\":" + ok + ",\"displayId\":0,\"target\":\"" + esc(target)
+                            + "\",\"autoStopped\":" + autoStopped + "}";
                 }
 
                 case "SCREENSHOT": {

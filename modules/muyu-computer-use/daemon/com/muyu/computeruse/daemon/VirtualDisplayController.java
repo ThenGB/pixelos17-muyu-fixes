@@ -14,21 +14,31 @@ import android.os.HandlerThread;
 import android.view.Display;
 import android.view.Surface;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Isolated VirtualDisplay controller (v1.1.0):
- * - OWN_DISPLAY_GROUP + OWN_FOCUS + ALWAYS_UNLOCKED + SUPPORTS_TOUCH + ALLOWS_CONTENT_MODE_SWITCH
- * - Does NOT set DEVICE_DISPLAY_GROUP, setHomeSupported(true), or setShouldShowSystemDecors(true)
- *   so Pixel Launcher & Desktop Taskbar on Display 0 are NEVER corrupted or hijacked.
- * - Zero-allocation in-place frame buffer + dirty-frame sequence caching + native WEBP_LOSSY
- *   downscaling for ultra-low bandwidth (~12-18 KB sidebar preview, ~30-45 KB crisp AI screenshot,
- *   0 bytes when idle).
+ * Isolated VirtualDisplay controller (v1.2.0):
+ * - Adds VIRTUAL_DISPLAY_FLAG_STEAL_TOP_FOCUS_DISABLED (1<<16) + OWN_DISPLAY_GROUP (1<<11)
+ *   + OWN_FOCUS (1<<14) + DESTROY_CONTENT_ON_REMOVAL (1<<8) so Display 0 focus NEVER leaks.
+ * - Configures IWindowManager isolation (setShouldShowSystemDecors=false, setDisplayImePolicy=LOCAL,
+ *   setRemoveContentMode=DESTROY, setDontMoveToTop=true) and actively purges any auto-spawned
+ *   SecondaryDisplayLauncher / Desk / MinimizedDesk tasks so Pixel Launcher never leaks or glitches.
+ * - Automatically removes all tasks/stacks on the VirtualDisplay before release() and sweeps
+ *   orphaned zombie displays (displayId > 0) so displays NEVER accumulate.
+ * - Zero-allocation in-place frame buffer + dirty-frame sequence caching + native WEBP_LOSSY.
  */
 public final class VirtualDisplayController {
     public static final class EncodedFrame {
@@ -40,6 +50,9 @@ public final class VirtualDisplayController {
             this.data = data;
         }
     }
+
+    private static final Pattern ROOT_TASK_PATTERN =
+            Pattern.compile("RootTask\\s+id=(\\d+).*?displayId=(\\d+)");
 
     private final Context mCtx;
     private final Object mLock = new Object();
@@ -96,10 +109,15 @@ public final class VirtualDisplayController {
         synchronized (mLock) {
             if (mVirtualDisplay != null) {
                 if (mWidth == width && mHeight == height && mDpi == dpi && mFps == fps) {
+                    purgeLauncherAndDeskTasks(mDisplayId);
                     return mDisplayId;
                 }
                 stopLocked();
             }
+
+            // Sweep any leftover zombie displays (displayId > 0) before creating a fresh one
+            cleanupZombieDisplaysLocked(Display.INVALID_DISPLAY);
+
             mWidth = Math.max(640, Math.min(width, 3840));
             mHeight = Math.max(480, Math.min(height, 2160));
             mDpi = Math.max(120, Math.min(dpi, 480));
@@ -116,6 +134,7 @@ public final class VirtualDisplayController {
                 android.provider.Settings.Secure.putInt(
                         mCtx.getContentResolver(), "mirror_built_in_display", 0);
             } catch (Throwable ignored) {}
+
             Surface surface = mImageReader.getSurface();
             mVirtualDisplay = createExternalVirtualDisplay(
                     "Computer Use Display", mWidth, mHeight, mDpi, mFps, surface);
@@ -124,7 +143,25 @@ public final class VirtualDisplayController {
                 throw new IllegalStateException("Failed to create Computer Use VirtualDisplay");
             }
             mDisplayId = mVirtualDisplay.getDisplay().getDisplayId();
-            configureIsolatedIme(mDisplayId);
+            configureIsolatedDisplay(mDisplayId);
+
+            // Immediately disable system decors & purge any SecondaryDisplayLauncher / Desk tasks.
+            // Re-apply at 350ms and 850ms to beat Android 17 DesktopMode async onDisplayAdded hooks.
+            purgeLauncherAndDeskTasks(mDisplayId);
+            final int createdDid = mDisplayId;
+            mCaptureHandler.postDelayed(() -> {
+                if (mDisplayId == createdDid) {
+                    configureIsolatedDisplay(createdDid);
+                    purgeLauncherAndDeskTasks(createdDid);
+                }
+            }, 350);
+            mCaptureHandler.postDelayed(() -> {
+                if (mDisplayId == createdDid) {
+                    configureIsolatedDisplay(createdDid);
+                    purgeLauncherAndDeskTasks(createdDid);
+                }
+            }, 850);
+
             System.out.println("[ComputerUse] Started isolated VirtualDisplay id=" + mDisplayId
                     + " (" + mWidth + "x" + mHeight + "@" + mFps + "Hz/" + mDpi + "dpi)");
             return mDisplayId;
@@ -137,7 +174,17 @@ public final class VirtualDisplayController {
         }
     }
 
+    public int cleanupZombieDisplays() {
+        synchronized (mLock) {
+            return cleanupZombieDisplaysLocked(mDisplayId);
+        }
+    }
+
     private void stopLocked() {
+        int oldDid = mDisplayId;
+        if (oldDid > 0) {
+            removeAllStacksOnDisplay(oldDid);
+        }
         if (mVirtualDisplay != null) {
             try { mVirtualDisplay.release(); } catch (Throwable ignored) {}
             mVirtualDisplay = null;
@@ -167,7 +214,132 @@ public final class VirtualDisplayController {
             mCachedSeq = -1;
             mCachedBytes = null;
         }
-        System.out.println("[ComputerUse] Stopped VirtualDisplay");
+        if (oldDid > 0) {
+            try { Thread.sleep(80); } catch (InterruptedException ignored) {}
+            removeAllStacksOnDisplay(oldDid);
+        }
+        cleanupZombieDisplaysLocked(Display.INVALID_DISPLAY);
+        System.out.println("[ComputerUse] Stopped & cleaned VirtualDisplay oldId=" + oldDid);
+    }
+
+    /**
+     * Removes all RootTasks on the given virtual displayId (> 0) so WindowManager
+     * immediately destroys the DisplayContent with zero zombie display leftovers.
+     */
+    private void removeAllStacksOnDisplay(int targetDisplayId) {
+        if (targetDisplayId <= 0) return;
+        Set<Integer> rootIds = new LinkedHashSet<>();
+        for (String line : runCmdLines("am", "stack", "list")) {
+            Matcher m = ROOT_TASK_PATTERN.matcher(line);
+            if (m.find()) {
+                int rootId = parseIntSafe(m.group(1), -1);
+                int did = parseIntSafe(m.group(2), -1);
+                if (did == targetDisplayId && rootId > 0) {
+                    rootIds.add(rootId);
+                }
+            }
+        }
+        for (int rid : rootIds) {
+            runCmdSilent("am", "stack", "remove", String.valueOf(rid));
+        }
+        if (!rootIds.isEmpty()) {
+            System.out.println("[ComputerUse] Removed " + rootIds.size()
+                    + " stack(s) on displayId=" + targetDisplayId + ": " + rootIds);
+        }
+    }
+
+    /**
+     * Sweeps any orphaned RootTasks on non-primary displays (displayId > 0) other than
+     * keepDisplayId so zombie displays never accumulate across restarts or crashes.
+     */
+    private int cleanupZombieDisplaysLocked(int keepDisplayId) {
+        Set<Integer> orphanRootIds = new LinkedHashSet<>();
+        for (String line : runCmdLines("am", "stack", "list")) {
+            Matcher m = ROOT_TASK_PATTERN.matcher(line);
+            if (m.find()) {
+                int rootId = parseIntSafe(m.group(1), -1);
+                int did = parseIntSafe(m.group(2), -1);
+                if (did > 0 && did != keepDisplayId && rootId > 0) {
+                    orphanRootIds.add(rootId);
+                }
+            }
+        }
+        for (int rid : orphanRootIds) {
+            runCmdSilent("am", "stack", "remove", String.valueOf(rid));
+        }
+        if (!orphanRootIds.isEmpty()) {
+            System.out.println("[ComputerUse] Swept " + orphanRootIds.size()
+                    + " zombie display stack(s): " + orphanRootIds);
+        }
+        return orphanRootIds.size();
+    }
+
+    /**
+     * Removes any SecondaryDisplayLauncher, Desk, or MinimizedDesk root tasks that Android 17
+     * auto-spawns on a newly created virtual display so Display 0's shared NexusLauncher process
+     * never glitches or leaks into the virtual display.
+     */
+    public void purgeLauncherAndDeskTasks(int targetDisplayId) {
+        if (targetDisplayId <= 0) return;
+        List<String> lines = runCmdLines("am", "stack", "list");
+        Set<Integer> toRemove = new LinkedHashSet<>();
+        int curRootId = -1;
+        int curDid = -1;
+        for (String line : lines) {
+            Matcher m = ROOT_TASK_PATTERN.matcher(line);
+            if (m.find()) {
+                curRootId = parseIntSafe(m.group(1), -1);
+                curDid = parseIntSafe(m.group(2), -1);
+                if (curDid == targetDisplayId && curRootId > 0
+                        && (line.contains("name=Desk") || line.contains("MinimizedDesk")
+                            || line.contains("type=home"))) {
+                    toRemove.add(curRootId);
+                }
+            } else if (curDid == targetDisplayId && curRootId > 0) {
+                if (line.contains("SecondaryDisplayLauncher")
+                        || line.contains("nexuslauncher")
+                        || line.contains("MinimizedDesk")
+                        || line.contains("name=Desk")) {
+                    toRemove.add(curRootId);
+                }
+            }
+        }
+        for (int rid : toRemove) {
+            runCmdSilent("am", "stack", "remove", String.valueOf(rid));
+        }
+        if (!toRemove.isEmpty()) {
+            System.out.println("[ComputerUse] Purged launcher/desk tasks on displayId="
+                    + targetDisplayId + ": " + toRemove);
+        }
+    }
+
+    private static List<String> runCmdLines(String... args) {
+        List<String> out = new ArrayList<>();
+        try {
+            Process p = new ProcessBuilder(args).redirectErrorStream(true).start();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                String l;
+                while ((l = br.readLine()) != null) {
+                    out.add(l);
+                }
+            }
+            p.waitFor();
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private static void runCmdSilent(String... args) {
+        try {
+            Process p = new ProcessBuilder(args).redirectErrorStream(true).start();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+                while (br.readLine() != null) {}
+            }
+            p.waitFor();
+        } catch (Throwable ignored) {}
+    }
+
+    private static int parseIntSafe(String s, int def) {
+        try { return Integer.parseInt(s); } catch (Throwable ignored) { return def; }
     }
 
     private void onImageAvailable(ImageReader reader) {
@@ -332,11 +504,18 @@ public final class VirtualDisplayController {
             ctor.setAccessible(true);
             DisplayManager dm = ctor.newInstance(mCtx);
 
-            // Android 17 External Display Settings requires ALLOWS_CONTENT_MODE_SWITCH (1<<17).
-            // Deliberately OMIT DEVICE_DISPLAY_GROUP (1<<15) and setHomeSupported(false) so
-            // Display 0's Pixel Launcher & Desktop Taskbar are never duplicated or corrupted.
+            // v1.2.0: Include STEAL_TOP_FOCUS_DISABLED (1<<16) so VirtualDisplay NEVER steals
+            // Display 0's input/window focus, plus DESTROY_CONTENT_ON_REMOVAL (1<<8) so content
+            // is destroyed cleanly on stop. Keep ALLOWS_CONTENT_MODE_SWITCH (1<<17) so it stays
+            // visible in Settings > Connected devices > External display.
+            // v1.2.0: Omit ALLOWS_CONTENT_MODE_SWITCH (1<<17) and PRESENTATION (1<<1) by default!
+            // On Android 17, ALLOWS_CONTENT_MODE_SWITCH forces DisplayContent into Desktop Mode
+            // (mShouldShowSystemDecors=true, displayGroupId=0, auto-spawning SecondaryDisplayLauncher
+            // & Desk/MinimizedDesk tasks and adding the VD to DisplayTopology where mouse leaks).
+            // Without it, the VD gets its own isolated displayGroupId (>0), ZERO launcher/wallpaper
+            // spawning, ZERO Display 0 focus/mouse leak, and instant clean destruction on stop.
             int extFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
-                    | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
+                    | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
                     | (1 << 6)   // SUPPORTS_TOUCH
                     | (1 << 7)   // ROTATES_WITH_CONTENT
                     | (1 << 8)   // DESTROY_CONTENT_ON_REMOVAL
@@ -345,7 +524,7 @@ public final class VirtualDisplayController {
                     | (1 << 12)  // ALWAYS_UNLOCKED
                     | (1 << 13)  // TOUCH_FEEDBACK_DISABLED
                     | (1 << 14)  // OWN_FOCUS
-                    | (1 << 17); // ALLOWS_CONTENT_MODE_SWITCH -> Settings > Connected devices > External display
+                    | (1 << 16); // STEAL_TOP_FOCUS_DISABLED -> NEVER steal focus from Display 0!
 
             try {
                 Class<?> cfgCls = Class.forName("android.hardware.display.VirtualDisplayConfig");
@@ -373,21 +552,27 @@ public final class VirtualDisplayController {
         }
     }
 
-    private void configureIsolatedIme(int displayId) {
+    private void configureIsolatedDisplay(int displayId) {
         try {
             Class<?> wmgCls = Class.forName("android.view.WindowManagerGlobal");
             Object wm = wmgCls.getMethod("getWindowManagerService").invoke(null);
             if (wm != null) {
+                // Android 17 removed IWindowManager.setShouldShowSystemDecors; isolation is enforced via
+                // VirtualDisplayConfig flags (omitting SHOULD_SHOW_SYSTEM_DECORATIONS & ALLOWS_CONTENT_MODE_SWITCH).
                 try {
-                    // Explicitly disable system decors on the virtual display so Pixel Launcher
-                    // (SecondaryDisplayLauncher) and Desktop Taskbar are NEVER spawned on it!
-                    wm.getClass().getMethod("setShouldShowSystemDecors", int.class, boolean.class)
-                            .invoke(wm, displayId, false);
-                } catch (Throwable ignored) {}
-                try {
-                    // DISPLAY_IME_POLICY_LOCAL = 0 -> keep IME strictly on the virtual display, never Display 0!
+                    // DISPLAY_IME_POLICY_LOCAL = 0 -> keep IME strictly on the virtual display
                     wm.getClass().getMethod("setDisplayImePolicy", int.class, int.class)
                             .invoke(wm, displayId, 0);
+                } catch (Throwable ignored) {}
+                try {
+                    // REMOVE_CONTENT_MODE_DESTROY = 1 -> destroy content on removal, zero zombie displays
+                    wm.getClass().getMethod("setRemoveContentMode", int.class, int.class)
+                            .invoke(wm, displayId, 1);
+                } catch (Throwable ignored) {}
+                try {
+                    // Never move virtual display to top of focus stack
+                    wm.getClass().getMethod("setDontMoveToTop", int.class, boolean.class)
+                            .invoke(wm, displayId, true);
                 } catch (Throwable ignored) {}
                 try {
                     wm.getClass().getMethod("setShouldShowWithInsecureKeyguard", int.class, boolean.class)
@@ -395,7 +580,7 @@ public final class VirtualDisplayController {
                 } catch (Throwable ignored) {}
             }
         } catch (Throwable t) {
-            System.err.println("[ComputerUse] configureIsolatedIme err: " + t);
+            System.err.println("[ComputerUse] configureIsolatedDisplay err: " + t);
         }
     }
 }

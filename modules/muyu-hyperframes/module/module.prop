@@ -1,0 +1,7 @@
+id=muyu_hyperframes
+name=Muyu HyperFrames Engine (HeyGen Port + Auto-Updater)
+version=v1.0.0
+versionCode=100
+author=ThenGB
+description=Native ARM64 KernelSU port of HeyGen HyperFrames (HTML-to-MP4 AI video engine) for Xiaomi Pad 7 Pro (muyu) with automatic GitHub release/commit self-updater, Node 22+ runtime bridge, and Gallery-integrated rendering.
+updateJson=https://raw.githubusercontent.com/ThenGB/pixelos17-muyu-fixes/main/modules/muyu-hyperframes/update.json

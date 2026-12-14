@@ -1,0 +1,41 @@
+#!/system/bin/sh
+HF_BASE="/data/adb/hyperframes"
+TERMUX_BIN="/data/data/com.termux/files/usr/bin"
+TERMUX_LIB="/data/data/com.termux/files/usr/lib"
+
+export TMPDIR="$HF_BASE/tmp"
+export TEMP="$HF_BASE/tmp"
+export TMP="$HF_BASE/tmp"
+mkdir -p "$TMPDIR"
+
+unset WAYLAND_DISPLAY
+export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=4096}"
+export HYPERFRAMES_HOME="$HF_BASE"
+
+NEW_PATH="$HF_BASE/npm-prefix/bin:$HF_BASE/runtime/node/bin:$HF_BASE/bin"
+[ -d "$TERMUX_BIN" ] && NEW_PATH="$NEW_PATH:$TERMUX_BIN"
+export PATH="$NEW_PATH:$PATH"
+[ -d "$TERMUX_LIB" ] && export LD_LIBRARY_PATH="$TERMUX_LIB:${LD_LIBRARY_PATH:-}"
+
+for cand in \
+  "$HF_BASE/runtime/chromium/chrome" \
+  "$TERMUX_BIN/chromium-browser" \
+  "$TERMUX_BIN/chromium" \
+  "/usr/bin/chromium" \
+  "/usr/bin/chromium-browser"; do
+  if [ -x "$cand" ]; then
+    export CHROME_PATH="$cand"
+    export PUPPETEER_EXECUTABLE_PATH="$cand"
+    export PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$cand"
+    break
+  fi
+done
+
+if [ -x "$HF_BASE/npm-prefix/bin/hyperframes" ]; then
+  exec "$HF_BASE/npm-prefix/bin/hyperframes" "$@"
+elif [ -f "$HF_BASE/repo/packages/cli/dist/index.js" ]; then
+  exec node "$HF_BASE/repo/packages/cli/dist/index.js" "$@"
+else
+  echo "[muyu-hyperframes] HyperFrames not installed yet. Run: hyperframes-update --apply" >&2
+  exit 1
+fi

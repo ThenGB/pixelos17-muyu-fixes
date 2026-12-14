@@ -1,0 +1,28 @@
+#!/system/bin/sh
+set -e
+
+if [ -z "$1" ]; then
+  echo "Usage: hyperframes-render <project_dir> [output.mp4] [quality:draft|looks|delivery]"
+  exit 1
+fi
+
+PROJ_DIR="$1"
+PROJ_NAME=$(basename "$PROJ_DIR")
+OUT_MP4="${2:-/sdcard/HyperFrames/renders/${PROJ_NAME}.mp4}"
+QUALITY="${3:-delivery}"
+
+[ -f /data/adb/hyperframes/config.env ] && . /data/adb/hyperframes/config.env
+WORKERS="${RENDER_WORKERS:-2}"
+
+mkdir -p "$(dirname "$OUT_MP4")"
+
+echo "[hyperframes-render] Project : $PROJ_DIR"
+echo "[hyperframes-render] Output  : $OUT_MP4"
+echo "[hyperframes-render] Quality : $QUALITY (workers=$WORKERS)"
+
+cd "$PROJ_DIR"
+/system/bin/hyperframes lint
+/system/bin/hyperframes render --quality "$QUALITY" --workers "$WORKERS" --output "$OUT_MP4"
+
+am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://${OUT_MP4}" >/dev/null 2>&1 || true
+echo "[hyperframes-render] Done! Saved to $OUT_MP4"

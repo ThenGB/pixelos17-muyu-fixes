@@ -1,0 +1,111 @@
+#!/system/bin/sh
+set -e
+
+HF_BASE="/data/adb/hyperframes"
+STATE_FILE="$HF_BASE/state/installed.json"
+TERMUX_BIN="/data/data/com.termux/files/usr/bin"
+TERMUX_LIB="/data/data/com.termux/files/usr/lib"
+[ -f "$HF_BASE/config.env" ] && . "$HF_BASE/config.env"
+
+UPSTREAM_REPO="${UPSTREAM_REPO:-heygen-com/hyperframes}"
+UPDATE_MODE="${UPDATE_MODE:-npm}"
+NODE_MIN_MAJOR="${NODE_MIN_MAJOR:-22}"
+FORCE=0
+APPLY=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --apply) APPLY=1 ;;
+    --check) ;;
+    --force) FORCE=1; APPLY=1 ;;
+    --mode=npm) UPDATE_MODE="npm" ;;
+    --mode=source) UPDATE_MODE="source" ;;
+  esac
+done
+
+export TMPDIR="$HF_BASE/tmp"
+mkdir -p "$TMPDIR" "$HF_BASE/runtime" "$HF_BASE/npm-prefix" "$HF_BASE/state" "$HF_BASE/logs"
+[ -d "$TERMUX_BIN" ] && export PATH="$HF_BASE/runtime/node/bin:$TERMUX_BIN:$PATH"
+[ -d "$TERMUX_LIB" ] && export LD_LIBRARY_PATH="$TERMUX_LIB:${LD_LIBRARY_PATH:-}"
+
+log() { echo "[hyperframes-update] $*"; }
+
+API_URL="https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest"
+JSON=$(curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: muyu-hyperframes-updater/1.0" "$API_URL")
+REMOTE_TAG=$(printf '%s' "$JSON" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+REMOTE_SHA=$(printf '%s' "$JSON" | sed -n 's/.*"target_commitish"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+REMOTE_VER="${REMOTE_TAG#v}"
+
+LOCAL_TAG=""
+if [ -f "$STATE_FILE" ]; then
+  LOCAL_TAG=$(sed -n 's/.*"tag"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$STATE_FILE" | head -n 1)
+fi
+
+log "Upstream ($UPSTREAM_REPO): $REMOTE_TAG (${REMOTE_SHA:-main}) | Installed: ${LOCAL_TAG:-none}"
+
+if [ "$FORCE" = "0" ] && [ "$REMOTE_TAG" = "$LOCAL_TAG" ] && [ -n "$LOCAL_TAG" ]; then
+  log "Already up to date ($LOCAL_TAG)."
+  exit 0
+fi
+
+if [ "$APPLY" = "0" ]; then
+  log "Update available: ${LOCAL_TAG:-none} -> $REMOTE_TAG. Run with --apply to install."
+  exit 0
+fi
+
+ensure_node() {
+  if command -v node >/dev/null 2>&1; then
+    CUR_MAJ=$(node -v | sed 's/^v\([0-9]*\).*/\1/')
+    if [ "${CUR_MAJ:-0}" -ge "$NODE_MIN_MAJOR" ]; then
+      log "Using Node $(node -v) at $(command -v node)"
+      return 0
+    fi
+  fi
+  NODE_VER="v22.21.1"
+  TAR_URL="https://nodejs.org/dist/${NODE_VER}/node-${NODE_VER}-linux-arm64.tar.xz"
+  log "Downloading standalone Node ${NODE_VER} (linux-arm64)..."
+  curl -fsSL "$TAR_URL" -o "$TMPDIR/node.tar.xz"
+  rm -rf "$HF_BASE/runtime/node.new"
+  mkdir -p "$HF_BASE/runtime/node.new"
+  tar -xJf "$TMPDIR/node.tar.xz" --strip-components=1 -C "$HF_BASE/runtime/node.new"
+  rm -rf "$HF_BASE/runtime/node"
+  mv "$HF_BASE/runtime/node.new" "$HF_BASE/runtime/node"
+  rm -f "$TMPDIR/node.tar.xz"
+  export PATH="$HF_BASE/runtime/node/bin:$PATH"
+  log "Installed standalone Node $(node -v)"
+}
+
+ensure_node
+
+if [ -d "$HF_BASE/npm-prefix/lib" ]; then
+  rm -rf "$HF_BASE/prev"
+  cp -a "$HF_BASE/npm-prefix" "$HF_BASE/prev" 2>/dev/null || true
+fi
+
+if [ "$UPDATE_MODE" = "source" ]; then
+  log "Building heygen-com/hyperframes ($REMOTE_TAG) from source on ARM64..."
+  if [ ! -d "$HF_BASE/repo/.git" ]; then
+    git clone --depth 1 --branch "$REMOTE_TAG" "https://github.com/${UPSTREAM_REPO}.git" "$HF_BASE/repo"
+  else
+    git -C "$HF_BASE/repo" fetch --depth 1 origin tag "$REMOTE_TAG"
+    git -C "$HF_BASE/repo" checkout -f "$REMOTE_TAG"
+  fi
+  (cd "$HF_BASE/repo" && corepack enable && pnpm install --frozen-lockfile && pnpm build)
+else
+  log "Installing hyperframes@${REMOTE_VER} into isolated prefix $HF_BASE/npm-prefix..."
+  NPM_CONFIG_PREFIX="$HF_BASE/npm-prefix" npm install -g "hyperframes@${REMOTE_VER}" --no-audit --no-fund || \
+  NPM_CONFIG_PREFIX="$HF_BASE/npm-prefix" npm install -g "hyperframes@latest" --no-audit --no-fund
+fi
+
+cat > "$STATE_FILE" << STATEEOF
+{
+  "repo": "${UPSTREAM_REPO}",
+  "tag": "${REMOTE_TAG}",
+  "commit": "${REMOTE_SHA}",
+  "mode": "${UPDATE_MODE}",
+  "updated_at": "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+}
+STATEEOF
+
+log "Successfully updated HyperFrames to $REMOTE_TAG!"
+/system/bin/hyperframes --version 2>/dev/null || true

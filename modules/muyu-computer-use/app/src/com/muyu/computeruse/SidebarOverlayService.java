@@ -6,7 +6,6 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
@@ -46,6 +45,10 @@ public final class SidebarOverlayService extends Service {
     private static final int NOTIF_ID = 47899;
     private static final int DAEMON_PORT = 47899;
 
+    // Ultra-low-bandwidth sidebar preview parameters (640px WEBP_LOSSY q=68 -> ~12-16 KB active, 0 KB idle)
+    private static final int PREVIEW_MAX_W = 640;
+    private static final int PREVIEW_QUALITY = 68;
+
     private WindowManager mWm;
     private Handler mUi;
     private ExecutorService mNet;
@@ -61,6 +64,7 @@ public final class SidebarOverlayService extends Service {
     private int mVdHeight = 1080;
     private String mLastAction = "Virtual Display active";
     private long mLastRippleSeq = 0;
+    private long mLastFrameSeq = 0;
     private int mCollapsedYOffset = 0;
 
     private TextView mSubtitleView;
@@ -117,12 +121,15 @@ public final class SidebarOverlayService extends Service {
 
         if ("expand".equals(cmd)) {
             mExpanded = true;
+            mLastFrameSeq = 0;
         } else if ("collapse".equals(cmd)) {
             mExpanded = false;
         } else if ("toggle".equals(cmd)) {
             mExpanded = !mExpanded;
+            if (mExpanded) mLastFrameSeq = 0;
         } else {
             mExpanded = intent.getBooleanExtra("expanded", false);
+            mLastFrameSeq = 0;
         }
 
         mRunning = true;
@@ -179,7 +186,7 @@ public final class SidebarOverlayService extends Service {
         } else {
             DisplayMetrics dm = getResources().getDisplayMetrics();
             int panelW = (dm.widthPixels >= dm.heightPixels)
-                    ? Math.min(dp(460), (int) (dm.widthPixels * 0.44f))
+                    ? Math.min(dp(440), (int) (dm.widthPixels * 0.42f))
                     : (int) (dm.widthPixels * 0.84f);
             lp.width = panelW;
             lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
@@ -258,6 +265,7 @@ public final class SidebarOverlayService extends Service {
                     case MotionEvent.ACTION_UP:
                         if (!dragged) {
                             mExpanded = true;
+                            mLastFrameSeq = 0;
                             rebuildOverlay();
                         }
                         return true;
@@ -305,7 +313,7 @@ public final class SidebarOverlayService extends Service {
         titleCol.addView(title);
 
         mSubtitleView = new TextView(this);
-        mSubtitleView.setText("Display #" + mDisplayId + " · " + mVdWidth + "×" + mVdHeight);
+        mSubtitleView.setText("Display #" + mDisplayId + " · " + mVdWidth + "×" + mVdHeight + " · Eco");
         mSubtitleView.setTextColor(0xFF90A4AE);
         mSubtitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         titleCol.addView(mSubtitleView);
@@ -350,9 +358,9 @@ public final class SidebarOverlayService extends Service {
         LinearLayout controls = new LinearLayout(this);
         controls.setOrientation(LinearLayout.HORIZONTAL);
         controls.setGravity(Gravity.CENTER_VERTICAL);
+        // Only display-isolated controls (no global HOME/RECENTS that can hijack Display 0 launcher)
         controls.addView(makeNavBtn("◀ Back", v -> sendAsync("KEY 4")));
-        controls.addView(makeNavBtn("● Home", v -> sendAsync("KEY 3")));
-        controls.addView(makeNavBtn("▢ Recents", v -> sendAsync("KEY 187")));
+        controls.addView(makeNavBtn("↗ Main", v -> sendAsync("RETURN")));
 
         mControlBtn = makeNavBtn(mInteractiveControl ? "Touch: ON" : "Watch", v -> {
             mInteractiveControl = !mInteractiveControl;
@@ -435,18 +443,24 @@ public final class SidebarOverlayService extends Service {
         }
     }
 
-    private Bitmap fetchFrame() {
+    private Bitmap fetchFrameIfChanged() {
         try (Socket s = new Socket()) {
             s.connect(new InetSocketAddress("127.0.0.1", DAEMON_PORT), 1000);
             s.setSoTimeout(2000);
             OutputStream os = s.getOutputStream();
-            os.write("FRAME\n".getBytes(StandardCharsets.UTF_8));
+            String req = "FRAME_DIFF " + PREVIEW_MAX_W + " " + PREVIEW_QUALITY + " " + mLastFrameSeq + "\n";
+            os.write(req.getBytes(StandardCharsets.UTF_8));
             os.flush();
             DataInputStream dis = new DataInputStream(s.getInputStream());
+            long newSeq = dis.readLong();
             int len = dis.readInt();
-            if (len <= 0 || len > 4 * 1024 * 1024) return null;
+            if (newSeq < 0) return null;
+            if (len <= 0 || len > 2 * 1024 * 1024) {
+                return null; // Unchanged (0 bytes transferred!)
+            }
             byte[] data = new byte[len];
             dis.readFully(data);
+            mLastFrameSeq = newSeq;
             return BitmapFactory.decodeByteArray(data, 0, len);
         } catch (Throwable ignored) {
             return null;
@@ -457,22 +471,28 @@ public final class SidebarOverlayService extends Service {
         if (mPollerThread != null && mPollerThread.isAlive()) return;
         mPollerThread = new Thread(() -> {
             int tick = 0;
+            int idleTicks = 0;
             while (mRunning) {
                 try {
                     if (mExpanded) {
-                        Bitmap bmp = fetchFrame();
+                        Bitmap bmp = fetchFrameIfChanged();
                         if (bmp != null) {
+                            idleTicks = 0;
                             mUi.post(() -> {
                                 if (mPreviewView != null && mExpanded) mPreviewView.setFrame(bmp);
                                 else bmp.recycle();
                             });
+                        } else {
+                            idleTicks = Math.min(idleTicks + 1, 30);
                         }
-                        if (tick % 4 == 0) pollStatus();
+                        if (tick % 3 == 0) pollStatus();
                         tick++;
-                        Thread.sleep(75);
+                        // Adaptive cadence: 140ms (~7 FPS) while changing, 350ms when static (0 KB/s)
+                        Thread.sleep(idleTicks >= 10 ? 350 : 140);
                     } else {
+                        idleTicks = 0;
                         pollStatus();
-                        Thread.sleep(600);
+                        Thread.sleep(750);
                     }
                 } catch (InterruptedException ie) {
                     break;

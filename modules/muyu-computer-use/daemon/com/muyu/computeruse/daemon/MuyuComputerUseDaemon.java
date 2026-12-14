@@ -17,11 +17,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Muyu Computer Use Daemon (v1.0.0)
- * - Idle 0% CPU until START is invoked via muyu-cu CLI or TCP 127.0.0.1:47899
- * - Creates an isolated VirtualDisplay (OWN_DISPLAY_GROUP + OWN_FOCUS + External Display Settings)
- * - Launches the expandable/collapsible SidebarOverlayService on Display 0
- * - Streams live preview frames (FRAME) and injects isolated touch/swipe/key/text input.
+ * Muyu Computer Use Daemon (v1.1.0)
+ * - Strictly isolated VirtualDisplay (no DEVICE_DISPLAY_GROUP / no Home launcher spawning on VD)
+ * - Strictly isolated input injection (blocks global HOME/RECENTS/POWER leaks to Display 0)
+ * - Ultra-low-bandwidth adaptive WEBP_LOSSY framing with dirty-frame sequence caching (0 bytes idle)
+ * - Full ACTION_MAIN/CATEGORY_LAUNCHER launch + one-command RETURN to Display 0.
  */
 public final class MuyuComputerUseDaemon {
     public static final int PORT = 47899;
@@ -32,13 +32,72 @@ public final class MuyuComputerUseDaemon {
     private static final ExecutorService sPool = Executors.newCachedThreadPool();
 
     private static volatile String sLastAction = "Ready";
+    private static volatile String sLastTarget = "";
     private static volatile float sRippleX = -1f;
     private static volatile float sRippleY = -1f;
     private static final AtomicLong sRippleSeq = new AtomicLong(0);
+    private static Object sAtm;
+    private static java.lang.reflect.Method sFocusTopTaskMethod;
+    private static Object sWm;
+    private static java.lang.reflect.Method sMoveDisplayToTopMethod;
+
+    private static void initFocusRestorer() {
+        try {
+            Class<?> atmCls = Class.forName("android.app.ActivityTaskManager");
+            sAtm = atmCls.getMethod("getService").invoke(null);
+            if (sAtm != null) {
+                try {
+                    sFocusTopTaskMethod = sAtm.getClass().getMethod("focusTopTask", int.class);
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> wmgCls = Class.forName("android.view.WindowManagerGlobal");
+            sWm = wmgCls.getMethod("getWindowManagerService").invoke(null);
+            if (sWm != null) {
+                for (java.lang.reflect.Method m : sWm.getClass().getMethods()) {
+                    if ("moveDisplayToTop".equals(m.getName()) && m.getParameterCount() == 2) {
+                        sMoveDisplayToTopMethod = m;
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        System.out.println("[ComputerUse] FocusRestorer ready: focusTopTask="
+                + (sFocusTopTaskMethod != null) + " moveDisplayToTop=" + (sMoveDisplayToTopMethod != null));
+    }
+
+    /**
+     * Immediately returns global InputDispatcher focus to Display 0 so keyboard, mouse,
+     * and launcher controls on the main screen NEVER leak to or get hijacked by the Virtual Display.
+     */
+    private static void restoreMainDisplayFocusNow() {
+        try {
+            if (sFocusTopTaskMethod != null && sAtm != null) {
+                sFocusTopTaskMethod.invoke(sAtm, 0);
+                return;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (sMoveDisplayToTopMethod != null && sWm != null) {
+                sMoveDisplayToTopMethod.invoke(sWm, 0, "muyu-cu-keep-main-focus");
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void restoreMainDisplayFocus() {
+        restoreMainDisplayFocusNow();
+        sPool.execute(() -> {
+            try {
+                Thread.sleep(65);
+                restoreMainDisplayFocusNow();
+            } catch (Throwable ignored) {}
+        });
+    }
 
     public static void main(String[] args) {
         try {
-            System.out.println("=== MuyuComputerUseDaemon v1.0.0 starting ===");
+            System.out.println("=== MuyuComputerUseDaemon v1.1.0 starting ===");
             Looper.prepareMainLooper();
 
             Class<?> atCls = Class.forName("android.app.ActivityThread");
@@ -47,6 +106,7 @@ public final class MuyuComputerUseDaemon {
 
             sInput = new VirtualInputInjector();
             sVd = new VirtualDisplayController(sCtx);
+            initFocusRestorer();
 
             Thread serverThread = new Thread(MuyuComputerUseDaemon::runServer, "muyu-cu-ctl");
             serverThread.setDaemon(false);
@@ -78,18 +138,57 @@ public final class MuyuComputerUseDaemon {
             s.setSoTimeout(15000);
             String line = in.readLine();
             String trimmed = (line == null ? "" : line.trim());
-            if ("FRAME".equalsIgnoreCase(trimmed)) {
-                byte[] jpg = sVd.isRunning() ? sVd.encodeLatestFrameJpeg(72) : null;
+            String upper = trimmed.toUpperCase();
+
+            // Ultra-low-bandwidth diff frame: FRAME_DIFF [maxW] [quality] [lastSeq]
+            // Response: long seq (8B) + int len (4B) + byte[len] (len==0 when unchanged!)
+            if (upper.startsWith("FRAME_DIFF")) {
+                String[] p = trimmed.split("\\s+");
+                int maxW = p.length > 1 ? parseIntSafe(p[1], 640) : 640;
+                int quality = p.length > 2 ? parseIntSafe(p[2], 68) : 68;
+                long lastSeq = p.length > 3 ? parseLongSafe(p[3], 0L) : 0L;
                 DataOutputStream dos = new DataOutputStream(s.getOutputStream());
-                if (jpg == null) {
+                if (!sVd.isRunning()) {
+                    dos.writeLong(-1L);
                     dos.writeInt(0);
                 } else {
-                    dos.writeInt(jpg.length);
-                    dos.write(jpg);
+                    VirtualDisplayController.EncodedFrame f =
+                            sVd.encodeFrameIfChanged(maxW, quality, lastSeq, true);
+                    dos.writeLong(f.seq);
+                    if (f.data == null) {
+                        dos.writeInt(0);
+                    } else {
+                        dos.writeInt(f.data.length);
+                        dos.write(f.data);
+                    }
                 }
                 dos.flush();
                 return;
             }
+
+            // Backward-compatible binary frame: FRAME [maxW] [quality]
+            // Defaults to 1280px WEBP_LOSSY q=74 (~28-45 KB, crisp text)
+            if (upper.equals("FRAME") || upper.startsWith("FRAME ")) {
+                String[] p = trimmed.split("\\s+");
+                int maxW = p.length > 1 ? parseIntSafe(p[1], 1280) : 1280;
+                int quality = p.length > 2 ? parseIntSafe(p[2], 74) : 74;
+                DataOutputStream dos = new DataOutputStream(s.getOutputStream());
+                if (!sVd.isRunning()) {
+                    dos.writeInt(0);
+                } else {
+                    VirtualDisplayController.EncodedFrame f =
+                            sVd.encodeFrameIfChanged(maxW, quality, 0L, true);
+                    if (f.data == null) {
+                        dos.writeInt(0);
+                    } else {
+                        dos.writeInt(f.data.length);
+                        dos.write(f.data);
+                    }
+                }
+                dos.flush();
+                return;
+            }
+
             String resp = dispatch(trimmed);
             BufferedWriter out = new BufferedWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8));
             out.write(resp);
@@ -98,6 +197,14 @@ public final class MuyuComputerUseDaemon {
         } catch (Throwable t) {
             System.err.println("[ComputerUse] Client error: " + t);
         }
+    }
+
+    private static int parseIntSafe(String s, int def) {
+        try { return Integer.parseInt(s); } catch (Throwable ignored) { return def; }
+    }
+
+    private static long parseLongSafe(String s, long def) {
+        try { return Long.parseLong(s); } catch (Throwable ignored) { return def; }
     }
 
     private static void recordAction(String label, float rx, float ry) {
@@ -128,6 +235,7 @@ public final class MuyuComputerUseDaemon {
                     int did = sVd.start(w, h, dpi, fps);
                     recordAction("Virtual Display #" + did + " active", -1, -1);
                     notifySidebar("show", did, sVd.getWidth(), sVd.getHeight(), expanded);
+                    restoreMainDisplayFocus();
                     return statusJson();
                 }
 
@@ -135,6 +243,7 @@ public final class MuyuComputerUseDaemon {
                     sVd.stop();
                     recordAction("Stopped", -1, -1);
                     notifySidebar("hide", -1, 0, 0, false);
+                    restoreMainDisplayFocus();
                     return statusJson();
                 }
 
@@ -150,6 +259,7 @@ public final class MuyuComputerUseDaemon {
                     float x = Float.parseFloat(parts[1]);
                     float y = Float.parseFloat(parts[2]);
                     sInput.tap(did, x, y);
+                    restoreMainDisplayFocus();
                     recordAction("Tap (" + Math.round(x) + ", " + Math.round(y) + ")", x, y);
                     return "{\"ok\":true,\"displayId\":" + did + ",\"action\":\"tap\",\"x\":" + Math.round(x) + ",\"y\":" + Math.round(y) + "}";
                 }
@@ -162,6 +272,7 @@ public final class MuyuComputerUseDaemon {
                     float y2 = Float.parseFloat(parts[4]);
                     int dur = parts.length > 5 ? Integer.parseInt(parts[5]) : 280;
                     sInput.swipe(did, x1, y1, x2, y2, dur);
+                    restoreMainDisplayFocus();
                     recordAction("Swipe (" + Math.round(x1) + "," + Math.round(y1)
                             + ")->(" + Math.round(x2) + "," + Math.round(y2) + ")", x2, y2);
                     return "{\"ok\":true,\"displayId\":" + did + ",\"action\":\"swipe\"}";
@@ -171,6 +282,7 @@ public final class MuyuComputerUseDaemon {
                     int did = requireDisplay();
                     int code = Integer.parseInt(parts[1]);
                     sInput.key(did, code);
+                    restoreMainDisplayFocus();
                     recordAction("Key " + code, -1, -1);
                     return "{\"ok\":true,\"displayId\":" + did + ",\"action\":\"key\",\"keyCode\":" + code + "}";
                 }
@@ -179,6 +291,7 @@ public final class MuyuComputerUseDaemon {
                     int did = requireDisplay();
                     String payload = line.length() > 5 ? line.substring(5) : "";
                     sInput.text(did, payload);
+                    restoreMainDisplayFocus();
                     recordAction("Text: " + (payload.length() > 24 ? payload.substring(0, 24) + "…" : payload), -1, -1);
                     return "{\"ok\":true,\"displayId\":" + did + ",\"action\":\"text\",\"length\":" + payload.length() + "}";
                 }
@@ -188,17 +301,36 @@ public final class MuyuComputerUseDaemon {
                     String target = parts.length > 1 ? parts[1] : "";
                     if (target.isEmpty()) return "{\"ok\":false,\"error\":\"missing package or component\"}";
                     boolean ok = launchOnDisplay(did, target);
+                    sLastTarget = target;
+                    sPool.execute(() -> { try { Thread.sleep(250); restoreMainDisplayFocus(); } catch (Throwable ignored) {} });
                     recordAction("Launch " + target, -1, -1);
                     return "{\"ok\":" + ok + ",\"displayId\":" + did + ",\"target\":\"" + esc(target) + "\"}";
                 }
 
+                case "RETURN": {
+                    String target = parts.length > 1 ? parts[1] : sLastTarget;
+                    if (target == null || target.isEmpty()) {
+                        return "{\"ok\":false,\"error\":\"no active target to return to Display 0\"}";
+                    }
+                    boolean ok = launchOnDisplay(0, target);
+                    recordAction("Returned " + target + " to Main", -1, -1);
+                    return "{\"ok\":" + ok + ",\"displayId\":0,\"target\":\"" + esc(target) + "\"}";
+                }
+
                 case "SCREENSHOT": {
                     int did = requireDisplay();
-                    String path = parts.length > 1 ? parts[1] : "/data/local/tmp/muyu_cu_screen.jpg";
-                    int quality = parts.length > 2 ? Integer.parseInt(parts[2]) : 85;
-                    boolean ok = sVd.saveScreenshot(path, quality);
+                    String path = parts.length > 1 ? parts[1] : "/data/local/tmp/muyu_cu_screen.webp";
+                    int quality = parts.length > 2 ? parseIntSafe(parts[2], 78) : 78;
+                    int maxW = parts.length > 3 ? parseIntSafe(parts[3], 1280) : 1280;
+                    boolean ok = sVd.saveScreenshot(path, quality, maxW);
+                    long bytes = 0;
+                    if (ok) {
+                        java.io.File f = new java.io.File(path);
+                        if (f.exists()) bytes = f.length();
+                    }
                     return "{\"ok\":" + ok + ",\"displayId\":" + did + ",\"path\":\"" + esc(path)
-                            + "\",\"width\":" + sVd.getWidth() + ",\"height\":" + sVd.getHeight() + "}";
+                            + "\",\"bytes\":" + bytes + ",\"maxWidth\":" + maxW
+                            + ",\"width\":" + sVd.getWidth() + ",\"height\":" + sVd.getHeight() + "}";
                 }
 
                 default:
@@ -246,29 +378,42 @@ public final class MuyuComputerUseDaemon {
     }
 
     private static boolean launchOnDisplay(int displayId, String target) throws Exception {
-        Process p;
-        if (target.contains("/")) {
-            p = new ProcessBuilder("am", "start", "--user", "0", "--display", String.valueOf(displayId), "-n", target)
-                    .redirectErrorStream(true).start();
-        } else {
+        String comp = target;
+        if (!target.contains("/")) {
             Process rp = new ProcessBuilder("cmd", "package", "resolve-activity", "--brief", target)
                     .redirectErrorStream(true).start();
-            String comp = null;
+            String resolved = null;
             try (BufferedReader br = new BufferedReader(new InputStreamReader(rp.getInputStream()))) {
                 String l;
                 while ((l = br.readLine()) != null) {
-                    if (l.contains("/")) comp = l.trim();
+                    if (l.contains("/")) resolved = l.trim();
                 }
             }
             rp.waitFor();
-            if (comp != null && !comp.isEmpty()) {
-                p = new ProcessBuilder("am", "start", "--user", "0", "--display", String.valueOf(displayId), "-n", comp)
-                        .redirectErrorStream(true).start();
-            } else {
-                p = new ProcessBuilder("am", "start", "--user", "0", "--display", String.valueOf(displayId),
-                        "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", target)
-                        .redirectErrorStream(true).start();
-            }
+            if (resolved != null && !resolved.isEmpty()) comp = resolved;
+        }
+        Process p;
+        if (comp.contains("/")) {
+            p = new ProcessBuilder(
+                    "am", "start", "--user", "0",
+                    "--display", String.valueOf(displayId),
+                    "-a", "android.intent.action.MAIN",
+                    "-c", "android.intent.category.LAUNCHER",
+                    "-f", "0x10000000",
+                    "-n", comp)
+                    .redirectErrorStream(true).start();
+        } else {
+            p = new ProcessBuilder(
+                    "am", "start", "--user", "0",
+                    "--display", String.valueOf(displayId),
+                    "-a", "android.intent.action.MAIN",
+                    "-c", "android.intent.category.LAUNCHER",
+                    "-f", "0x10000000",
+                    target)
+                    .redirectErrorStream(true).start();
+        }
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+            while (br.readLine() != null) {}
         }
         return p.waitFor() == 0;
     }
@@ -280,6 +425,8 @@ public final class MuyuComputerUseDaemon {
                 + ",\"height\":" + sVd.getHeight()
                 + ",\"dpi\":" + sVd.getDpi()
                 + ",\"fps\":" + sVd.getFps()
+                + ",\"frameSeq\":" + sVd.getFrameSeq()
+                + ",\"lastTarget\":\"" + esc(sLastTarget) + "\""
                 + ",\"lastAction\":\"" + esc(sLastAction) + "\""
                 + ",\"rippleX\":" + Math.round(sRippleX)
                 + ",\"rippleY\":" + Math.round(sRippleY)

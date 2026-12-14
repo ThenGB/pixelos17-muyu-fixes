@@ -37,6 +37,13 @@ case "$CMD" in
   launch)
     send_cmd "LAUNCH $1"
     ;;
+  return)
+    if [ -n "$1" ]; then
+      send_cmd "RETURN $1"
+    else
+      send_cmd "RETURN"
+    fi
+    ;;
   tap)
     send_cmd "TAP $1 $2"
     ;;
@@ -50,10 +57,10 @@ case "$CMD" in
     send_cmd "TEXT $*"
     ;;
   screenshot)
-    send_cmd "SCREENSHOT ${1:-/data/local/tmp/muyu_cu_screen.jpg} ${2:-85}"
+    send_cmd "SCREENSHOT ${1:-/data/local/tmp/muyu_cu_screen.webp} ${2:-78} ${3:-1280}"
     ;;
   *)
-    echo "Usage: muyu-cu {start [W H DPI FPS collapsed|expanded]|stop|status|sidebar [expand|collapse|toggle]|launch <pkg|comp>|tap <x> <y>|swipe <x1> <y1> <x2> <y2> [ms]|key <code|3|4|187>|text <str>|screenshot [path] [quality]}"
+    echo "Usage: muyu-cu {start [W H DPI FPS collapsed|expanded]|stop|status|sidebar [expand|collapse|toggle]|launch <pkg|comp>|return [pkg|comp]|tap <x> <y>|swipe <x1> <y1> <x2> <y2> [ms]|key <code>|text <str>|screenshot [path.webp] [quality] [maxW]}"
     exit 1
     ;;
 esac

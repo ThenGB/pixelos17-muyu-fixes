@@ -1,0 +1,6 @@
+id=muyu_computer_use
+name=Muyu Computer Use Virtual Display
+version=v1.0.0
+versionCode=100
+author=ThenGB
+description=Isolated Virtual Display for Computer Use, testing & development on Xiaomi Pad 7 Pro (PixelOS 17) with expandable/collapsible live sidebar overlay and External Display Settings integration.

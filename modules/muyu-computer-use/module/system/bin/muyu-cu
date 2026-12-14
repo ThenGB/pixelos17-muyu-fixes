@@ -1,0 +1,59 @@
+#!/system/bin/sh
+# CLI client for Muyu Computer Use Virtual Display Daemon (127.0.0.1:47899)
+PORT=47899
+
+send_cmd() {
+  if command -v nc >/dev/null 2>&1; then
+    printf '%s\n' "$1" | nc -w 5 127.0.0.1 "$PORT"
+  elif command -v toybox >/dev/null 2>&1; then
+    printf '%s\n' "$1" | toybox nc -w 5 127.0.0.1 "$PORT"
+  else
+    echo '{"ok":false,"error":"nc/toybox not found"}'
+    return 1
+  fi
+}
+
+CMD="$1"
+shift 2>/dev/null || true
+
+case "$CMD" in
+  start)
+    W="${1:-1920}"
+    H="${2:-1080}"
+    DPI="${3:-240}"
+    FPS="${4:-60}"
+    MODE="${5:-collapsed}"
+    send_cmd "START $W $H $DPI $FPS $MODE"
+    ;;
+  stop)
+    send_cmd "STOP"
+    ;;
+  status|"")
+    send_cmd "STATUS"
+    ;;
+  sidebar)
+    send_cmd "SIDEBAR ${1:-toggle}"
+    ;;
+  launch)
+    send_cmd "LAUNCH $1"
+    ;;
+  tap)
+    send_cmd "TAP $1 $2"
+    ;;
+  swipe)
+    send_cmd "SWIPE $1 $2 $3 $4 ${5:-280}"
+    ;;
+  key)
+    send_cmd "KEY $1"
+    ;;
+  text)
+    send_cmd "TEXT $*"
+    ;;
+  screenshot)
+    send_cmd "SCREENSHOT ${1:-/data/local/tmp/muyu_cu_screen.jpg} ${2:-85}"
+    ;;
+  *)
+    echo "Usage: muyu-cu {start [W H DPI FPS collapsed|expanded]|stop|status|sidebar [expand|collapse|toggle]|launch <pkg|comp>|tap <x> <y>|swipe <x1> <y1> <x2> <y2> [ms]|key <code|3|4|187>|text <str>|screenshot [path] [quality]}"
+    exit 1
+    ;;
+esac

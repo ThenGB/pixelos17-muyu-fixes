@@ -38,8 +38,8 @@ case "$CMD" in
     send_cmd "LAUNCH $1"
     ;;
   return)
-    if [ -n "$1" ]; then
-      send_cmd "RETURN $1"
+    if [ $# -gt 0 ]; then
+      send_cmd "RETURN $*"
     else
       send_cmd "RETURN"
     fi
@@ -60,7 +60,7 @@ case "$CMD" in
     send_cmd "SCREENSHOT ${1:-/data/local/tmp/muyu_cu_screen.webp} ${2:-78} ${3:-1280}"
     ;;
   *)
-    echo "Usage: muyu-cu {start [W H DPI FPS collapsed|expanded]|stop|status|sidebar [expand|collapse|toggle]|launch <pkg|comp>|return [pkg|comp]|tap <x> <y>|swipe <x1> <y1> <x2> <y2> [ms]|key <code>|text <str>|screenshot [path.webp] [quality] [maxW]}"
+    echo "Usage: muyu-cu {start [W H DPI FPS collapsed|expanded]|stop|status|sidebar [expand|collapse|toggle]|launch <pkg|comp>|return [pkg|comp] [keep]|tap <x> <y>|swipe <x1> <y1> <x2> <y2> [ms]|key <code|name>|text <str>|screenshot [path.webp] [quality] [maxW]}"
     exit 1
     ;;
 esac

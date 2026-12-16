@@ -136,22 +136,46 @@ public final class VirtualInputInjector {
         stampAndInject(up, displayId);
     }
 
+    @SuppressWarnings("deprecation")
     public void text(int displayId, String text) throws Exception {
         if (text == null || text.isEmpty()) return;
         KeyCharacterMap kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
-        KeyEvent[] events = kcm.getEvents(text.toCharArray());
-        if (events != null) {
-            for (KeyEvent ev : events) {
-                if (isGlobalLeakKey(ev.getKeyCode())) continue;
+        int i = 0;
+        while (i < text.length()) {
+            int cp = text.codePointAt(i);
+            int charCount = Character.charCount(cp);
+            if (cp == '\n' || cp == '\r') {
+                if (cp == '\r' && i + 1 < text.length() && text.charAt(i + 1) == '\n') i++;
+                key(displayId, KeyEvent.KEYCODE_ENTER);
+                i += charCount;
+                continue;
+            }
+            if (cp == '\t') {
+                key(displayId, KeyEvent.KEYCODE_TAB);
+                i += charCount;
+                continue;
+            }
+            char[] slice = Character.toChars(cp);
+            KeyEvent[] events = (slice.length == 1) ? kcm.getEvents(slice) : null;
+            if (events != null) {
+                for (KeyEvent ev : events) {
+                    if (isGlobalLeakKey(ev.getKeyCode())) continue;
+                    long now = SystemClock.uptimeMillis();
+                    KeyEvent stamped = new KeyEvent(
+                            now, now, ev.getAction(), ev.getKeyCode(),
+                            ev.getRepeatCount(), ev.getMetaState(),
+                            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
+                            InputDevice.SOURCE_KEYBOARD);
+                    stampAndInject(stamped, displayId);
+                    SystemClock.sleep(6);
+                }
+            } else {
                 long now = SystemClock.uptimeMillis();
-                KeyEvent stamped = new KeyEvent(
-                        now, now, ev.getAction(), ev.getKeyCode(),
-                        ev.getRepeatCount(), ev.getMetaState(),
-                        KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
-                        InputDevice.SOURCE_KEYBOARD);
-                stampAndInject(stamped, displayId);
+                KeyEvent multi = new KeyEvent(now, new String(slice), KeyCharacterMap.VIRTUAL_KEYBOARD, 0);
+                stampAndInject(multi, displayId);
                 SystemClock.sleep(8);
             }
+            i += charCount;
         }
     }
 }

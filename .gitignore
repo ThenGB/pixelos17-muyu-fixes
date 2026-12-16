@@ -2,6 +2,7 @@ dist/
 build/
 **/dex_payload.h
 **/*.so
+!modules/muyu-audio-router/module/system/vendor/lib64/libalsautilsv2.so
 *.zip
 *.class
 *.dex

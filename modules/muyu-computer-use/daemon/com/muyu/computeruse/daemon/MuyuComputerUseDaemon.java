@@ -31,7 +31,7 @@ public final class MuyuComputerUseDaemon {
     private static Context sCtx;
     private static VirtualDisplayController sVd;
     private static VirtualInputInjector sInput;
-    private static final ExecutorService sPool = Executors.newCachedThreadPool();
+    private static final ExecutorService sPool = Executors.newFixedThreadPool(8);
 
     private static volatile String sLastAction = "Ready";
     private static volatile String sLastTarget = "";
@@ -147,6 +147,41 @@ public final class MuyuComputerUseDaemon {
             String trimmed = (line == null ? "" : line.trim());
             String upper = trimmed.toUpperCase();
 
+            // Persistent frame stream for SidebarOverlayService (1 TCP socket instead of 24 connects/s)
+            if (upper.equals("FRAME_STREAM")) {
+                s.setSoTimeout(30000);
+                s.setTcpNoDelay(true);
+                DataOutputStream dos = new DataOutputStream(s.getOutputStream());
+                String reqLine;
+                while ((reqLine = in.readLine()) != null) {
+                    String rt = reqLine.trim();
+                    String ru = rt.toUpperCase();
+                    if (ru.equals("QUIT") || ru.isEmpty()) break;
+                    if (ru.startsWith("NEXT")) {
+                        String[] p = rt.split("\\s+");
+                        int maxW = p.length > 1 ? parseIntSafe(p[1], 640) : 640;
+                        int quality = p.length > 2 ? parseIntSafe(p[2], 68) : 68;
+                        long lastSeq = p.length > 3 ? parseLongSafe(p[3], 0L) : 0L;
+                        if (!sVd.isRunning()) {
+                            dos.writeLong(-1L);
+                            dos.writeInt(0);
+                        } else {
+                            VirtualDisplayController.EncodedFrame f =
+                                    sVd.encodeFrameIfChanged(maxW, quality, lastSeq, true);
+                            dos.writeLong(f.seq);
+                            if (f.data == null) {
+                                dos.writeInt(0);
+                            } else {
+                                dos.writeInt(f.data.length);
+                                dos.write(f.data);
+                            }
+                        }
+                        dos.flush();
+                    }
+                }
+                return;
+            }
+
             // Ultra-low-bandwidth diff frame: FRAME_DIFF [maxW] [quality] [lastSeq]
             if (upper.startsWith("FRAME_DIFF")) {
                 String[] p = trimmed.split("\\s+");
@@ -203,6 +238,29 @@ public final class MuyuComputerUseDaemon {
         }
     }
 
+    private static int parseKeyCode(String token) {
+        if (token == null || token.isEmpty()) throw new IllegalArgumentException("missing key");
+        try { return Integer.parseInt(token); } catch (Throwable ignored) {}
+        String u = token.trim().toUpperCase();
+        if ("BACK".equals(u)) return android.view.KeyEvent.KEYCODE_BACK;
+        if ("ENTER".equals(u) || "RETURN".equals(u)) return android.view.KeyEvent.KEYCODE_ENTER;
+        if ("DEL".equals(u) || "BACKSPACE".equals(u)) return android.view.KeyEvent.KEYCODE_DEL;
+        if ("TAB".equals(u)) return android.view.KeyEvent.KEYCODE_TAB;
+        if ("ESC".equals(u) || "ESCAPE".equals(u)) return android.view.KeyEvent.KEYCODE_ESCAPE;
+        if ("SPACE".equals(u)) return android.view.KeyEvent.KEYCODE_SPACE;
+        if ("HOME".equals(u)) return android.view.KeyEvent.KEYCODE_HOME;
+        if ("UP".equals(u)) return android.view.KeyEvent.KEYCODE_DPAD_UP;
+        if ("DOWN".equals(u)) return android.view.KeyEvent.KEYCODE_DPAD_DOWN;
+        if ("LEFT".equals(u)) return android.view.KeyEvent.KEYCODE_DPAD_LEFT;
+        if ("RIGHT".equals(u)) return android.view.KeyEvent.KEYCODE_DPAD_RIGHT;
+        if ("PAGEUP".equals(u)) return android.view.KeyEvent.KEYCODE_PAGE_UP;
+        if ("PAGEDOWN".equals(u)) return android.view.KeyEvent.KEYCODE_PAGE_DOWN;
+        String full = u.startsWith("KEYCODE_") ? u : ("KEYCODE_" + u);
+        int kc = android.view.KeyEvent.keyCodeFromString(full);
+        if (kc != android.view.KeyEvent.KEYCODE_UNKNOWN) return kc;
+        throw new IllegalArgumentException("unknown key: " + token);
+    }
+
     private static int parseIntSafe(String s, int def) {
         try { return Integer.parseInt(s); } catch (Throwable ignored) { return def; }
     }
@@ -240,7 +298,6 @@ public final class MuyuComputerUseDaemon {
                     int dpi = parts.length > 3 ? Integer.parseInt(parts[3]) : 240;
                     int fps = parts.length > 4 ? Integer.parseInt(parts[4]) : 60;
                     boolean expanded = parts.length > 5 && "expanded".equalsIgnoreCase(parts[5]);
-                    runCmd("settings", "put", "secure", "--user", "0", "mirror_built_in_display", "0");
                     int did = sVd.start(w, h, dpi, fps);
                     recordAction("Virtual Display #" + did + " active", -1, -1);
                     notifySidebar("show", did, sVd.getWidth(), sVd.getHeight(), expanded);
@@ -287,9 +344,9 @@ public final class MuyuComputerUseDaemon {
 
                 case "KEY": {
                     int did = requireDisplay();
-                    int code = Integer.parseInt(parts[1]);
+                    int code = parseKeyCode(parts[1]);
                     sInput.key(did, code);
-                    recordAction("Key " + code, -1, -1);
+                    recordAction("Key " + parts[1] + " (" + code + ")", -1, -1);
                     return "{\"ok\":true,\"displayId\":" + did + ",\"action\":\"key\",\"keyCode\":" + code + "}";
                 }
 
@@ -319,12 +376,18 @@ public final class MuyuComputerUseDaemon {
                 }
 
                 case "RETURN": {
-                    String target = parts.length > 1 ? parts[1] : sLastTarget;
-                    boolean keepDisplay = (parts.length > 2 && "keep".equalsIgnoreCase(parts[2]));
-                    if (target == null || target.isEmpty()) {
+                    String arg1 = parts.length > 1 ? parts[1] : "";
+                    boolean keepDisplay = "keep".equalsIgnoreCase(arg1)
+                            || (parts.length > 2 && "keep".equalsIgnoreCase(parts[2]));
+                    String target = ("keep".equalsIgnoreCase(arg1) || arg1.isEmpty()) ? sLastTarget : arg1;
+                    int curDid = sVd.getDisplayId();
+                    boolean ok = (curDid > 0 && sVd.moveDisplayTasksToMain(curDid));
+                    if (!ok && target != null && !target.isEmpty()) {
+                        ok = launchOnDisplay(0, target);
+                    }
+                    if (!ok && (target == null || target.isEmpty())) {
                         return "{\"ok\":false,\"error\":\"no active target to return to Display 0\"}";
                     }
-                    boolean ok = launchOnDisplay(0, target);
                     boolean autoStopped = false;
                     if (!keepDisplay && sVd.isRunning()) {
                         try { Thread.sleep(200); } catch (InterruptedException ignored) {}
@@ -333,8 +396,9 @@ public final class MuyuComputerUseDaemon {
                         autoStopped = true;
                     }
                     restoreMainDisplayFocus();
-                    recordAction("Returned " + target + " to Main", -1, -1);
-                    return "{\"ok\":" + ok + ",\"displayId\":0,\"target\":\"" + esc(target)
+                    String lbl = (target != null && !target.isEmpty()) ? target : ("Display #" + curDid);
+                    recordAction("Returned " + lbl + " to Main", -1, -1);
+                    return "{\"ok\":" + ok + ",\"displayId\":0,\"target\":\"" + esc(lbl)
                             + "\",\"autoStopped\":" + autoStopped + "}";
                 }
 

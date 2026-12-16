@@ -272,7 +272,7 @@ public final class EpsonUsbTransport {
         public void write(byte[] data, int offset, int len, AtomicBoolean cancelled) throws IOException {
             int pos = offset;
             int end = offset + len;
-            int chunkMax = Math.max(4096, Math.min(16384, mEpOut.getMaxPacketSize() * 32));
+            int chunkMax = Math.max(4096, Math.min(8192, mEpOut.getMaxPacketSize() * 16));
             while (pos < end) {
                 if (cancelled != null && cancelled.get()) {
                     throw new IOException("Print job cancelled by user");
@@ -285,15 +285,15 @@ public final class EpsonUsbTransport {
                     slice = new byte[chunk];
                     System.arraycopy(data, pos, slice, 0, chunk);
                 }
-                int written = mConn.bulkTransfer(mEpOut, slice, chunk, 15000);
+                int written = mConn.bulkTransfer(mEpOut, slice, chunk, 20000);
                 if (written < 0) {
-                    // Retry after brief pause (printer head/buffer full during slow high-DPI glossy micro-pass)
-                    for (int retry = 0; retry < 4 && written < 0; retry++) {
+                    // Retry patiently when printer buffer is temporarily full during slow high-DPI multi-page passes
+                    for (int retry = 0; retry < 10 && written < 0; retry++) {
                         if (cancelled != null && cancelled.get()) {
                             throw new IOException("Print job cancelled by user");
                         }
-                        try { Thread.sleep(300); } catch (InterruptedException ignored) {}
-                        written = mConn.bulkTransfer(mEpOut, slice, chunk, 25000);
+                        try { Thread.sleep(Math.min(1500, 300 + retry * 150)); } catch (InterruptedException ignored) {}
+                        written = mConn.bulkTransfer(mEpOut, slice, chunk, 20000);
                     }
                 }
                 if (written <= 0) {

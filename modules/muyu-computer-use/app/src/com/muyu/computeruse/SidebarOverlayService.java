@@ -90,6 +90,14 @@ public final class SidebarOverlayService extends Service {
     private FrameLayout mPreviewBox;
     private PreviewCanvasView mPreviewView;
     private Thread mPollerThread;
+    private final Object mPollWakeLock = new Object();
+    private final Object mStreamLock = new Object();
+    private Socket mStreamSocket;
+    private OutputStream mStreamOut;
+    private DataInputStream mStreamIn;
+    private byte[] mFrameBuf = new byte[65536];
+    private final Object mBmpPoolLock = new Object();
+    private Bitmap mSpareBmp;
 
     @Override
     public void onCreate() {
@@ -130,6 +138,8 @@ public final class SidebarOverlayService extends Service {
             mRunning = false;
             mMaximized = false;
             mInteractiveControl = false;
+            closeStreamLocked();
+            wakePoller();
             removeOverlay();
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
@@ -150,10 +160,15 @@ public final class SidebarOverlayService extends Service {
         } else if ("collapse".equals(cmd)) {
             mExpanded = false;
             mMaximized = false;
+            closeStreamLocked();
         } else if ("toggle".equals(cmd)) {
             mExpanded = !mExpanded;
-            if (!mExpanded) mMaximized = false;
-            else mLastFrameSeq = 0;
+            if (!mExpanded) {
+                mMaximized = false;
+                closeStreamLocked();
+            } else {
+                mLastFrameSeq = 0;
+            }
         } else {
             mExpanded = intent.getBooleanExtra("expanded", false);
             mMaximized = false;
@@ -163,12 +178,19 @@ public final class SidebarOverlayService extends Service {
         mRunning = true;
         rebuildOverlay();
         ensurePollerRunning();
+        wakePoller();
         return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
         mRunning = false;
+        closeStreamLocked();
+        wakePoller();
+        synchronized (mBmpPoolLock) {
+            if (mSpareBmp != null && !mSpareBmp.isRecycled()) mSpareBmp.recycle();
+            mSpareBmp = null;
+        }
         removeOverlay();
         if (mNet != null) mNet.shutdownNow();
         super.onDestroy();
@@ -518,31 +540,95 @@ public final class SidebarOverlayService extends Service {
         }
     }
 
+    private void wakePoller() {
+        synchronized (mPollWakeLock) {
+            mPollWakeLock.notifyAll();
+        }
+    }
+
+    private void sleepWakeable(long ms) throws InterruptedException {
+        synchronized (mPollWakeLock) {
+            if (!mRunning) return;
+            mPollWakeLock.wait(Math.max(10L, ms));
+        }
+    }
+
+    private void closeStreamLocked() {
+        synchronized (mStreamLock) {
+            if (mStreamOut != null) {
+                try {
+                    mStreamOut.write("QUIT\n".getBytes(StandardCharsets.UTF_8));
+                    mStreamOut.flush();
+                } catch (Throwable ignored) {}
+            }
+            if (mStreamSocket != null) {
+                try { mStreamSocket.close(); } catch (Throwable ignored) {}
+            }
+            mStreamSocket = null;
+            mStreamOut = null;
+            mStreamIn = null;
+        }
+    }
+
     private Bitmap fetchFrameIfChanged() {
         boolean hd = mMaximized;
         int reqW = hd ? MAX_HD_W : ECO_MAX_W;
         int reqQ = hd ? MAX_HD_QUALITY : ECO_QUALITY;
-        try (Socket s = new Socket()) {
-            s.connect(new InetSocketAddress("127.0.0.1", DAEMON_PORT), 1000);
-            s.setSoTimeout(2500);
-            OutputStream os = s.getOutputStream();
-            String req = "FRAME_DIFF " + reqW + " " + reqQ + " " + mLastFrameSeq + "\n";
-            os.write(req.getBytes(StandardCharsets.UTF_8));
-            os.flush();
-            DataInputStream dis = new DataInputStream(s.getInputStream());
-            long newSeq = dis.readLong();
-            int len = dis.readInt();
-            if (newSeq < 0) return null;
-            if (len <= 0 || len > 4 * 1024 * 1024) {
-                return null; // Unchanged (0 bytes transferred!)
+        synchronized (mStreamLock) {
+            try {
+                if (mStreamSocket == null || mStreamSocket.isClosed()) {
+                    Socket s = new Socket();
+                    s.connect(new InetSocketAddress("127.0.0.1", DAEMON_PORT), 1000);
+                    s.setSoTimeout(3000);
+                    s.setTcpNoDelay(true);
+                    OutputStream os = s.getOutputStream();
+                    os.write("FRAME_STREAM\n".getBytes(StandardCharsets.UTF_8));
+                    os.flush();
+                    mStreamSocket = s;
+                    mStreamOut = os;
+                    mStreamIn = new DataInputStream(s.getInputStream());
+                }
+                String req = "NEXT " + reqW + " " + reqQ + " " + mLastFrameSeq + "\n";
+                mStreamOut.write(req.getBytes(StandardCharsets.UTF_8));
+                mStreamOut.flush();
+                long newSeq = mStreamIn.readLong();
+                int len = mStreamIn.readInt();
+                if (newSeq < 0) return null;
+                if (len <= 0 || len > 4 * 1024 * 1024) {
+                    return null; // Unchanged (0 bytes transferred!)
+                }
+                if (mFrameBuf.length < len) {
+                    mFrameBuf = new byte[Math.min(4 * 1024 * 1024, Math.max(len, mFrameBuf.length * 2))];
+                }
+                mStreamIn.readFully(mFrameBuf, 0, len);
+                mLastFrameSeq = newSeq;
+                return decodeReusableBitmap(mFrameBuf, len);
+            } catch (Throwable ignored) {
+                closeStreamLocked();
+                return null;
             }
-            byte[] data = new byte[len];
-            dis.readFully(data);
-            mLastFrameSeq = newSeq;
-            return BitmapFactory.decodeByteArray(data, 0, len);
-        } catch (Throwable ignored) {
-            return null;
         }
+    }
+
+    private Bitmap decodeReusableBitmap(byte[] data, int len) {
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inMutable = true;
+        opts.inSampleSize = 1;
+        Bitmap candidate;
+        synchronized (mBmpPoolLock) {
+            candidate = mSpareBmp;
+            mSpareBmp = null;
+        }
+        if (candidate != null && !candidate.isRecycled()) {
+            opts.inBitmap = candidate;
+            try {
+                return BitmapFactory.decodeByteArray(data, 0, len, opts);
+            } catch (IllegalArgumentException mismatch) {
+                try { candidate.recycle(); } catch (Throwable ignored) {}
+                opts.inBitmap = null;
+            }
+        }
+        return BitmapFactory.decodeByteArray(data, 0, len, opts);
     }
 
     private void ensurePollerRunning() {
@@ -558,8 +644,14 @@ public final class SidebarOverlayService extends Service {
                         if (bmp != null) {
                             idleTicks = 0;
                             mUi.post(() -> {
-                                if (mPreviewView != null && mExpanded) mPreviewView.setFrame(bmp);
-                                else bmp.recycle();
+                                if (mPreviewView != null && mExpanded) {
+                                    mPreviewView.setFrame(bmp);
+                                } else {
+                                    synchronized (mBmpPoolLock) {
+                                        if (mSpareBmp != null && mSpareBmp != bmp && !mSpareBmp.isRecycled()) mSpareBmp.recycle();
+                                        mSpareBmp = bmp;
+                                    }
+                                }
                             });
                         } else {
                             idleTicks = Math.min(idleTicks + 1, 30);
@@ -570,18 +662,20 @@ public final class SidebarOverlayService extends Service {
                         int sleepMs = hd
                                 ? (idleTicks >= 16 ? MAX_IDLE_MS : MAX_ACTIVE_MS)
                                 : (idleTicks >= 10 ? ECO_IDLE_MS : ECO_ACTIVE_MS);
-                        Thread.sleep(sleepMs);
+                        sleepWakeable(sleepMs);
                     } else {
                         idleTicks = 0;
+                        closeStreamLocked();
                         pollStatus();
-                        Thread.sleep(750);
+                        sleepWakeable(2000);
                     }
                 } catch (InterruptedException ie) {
                     break;
                 } catch (Throwable ignored) {
-                    try { Thread.sleep(500); } catch (InterruptedException ie) { break; }
+                    try { sleepWakeable(500); } catch (InterruptedException ie) { break; }
                 }
             }
+            closeStreamLocked();
         }, "cu-sidebar-poll");
         mPollerThread.start();
     }
@@ -646,7 +740,16 @@ public final class SidebarOverlayService extends Service {
             Bitmap old = mFrame;
             mFrame = b;
             invalidate();
-            if (old != null && old != b && !old.isRecycled()) old.recycle();
+            if (old != null && old != b && !old.isRecycled()) {
+                synchronized (mBmpPoolLock) {
+                    if (mSpareBmp == null) {
+                        mSpareBmp = old;
+                    } else {
+                        if (mSpareBmp != old && !mSpareBmp.isRecycled()) mSpareBmp.recycle();
+                        mSpareBmp = old;
+                    }
+                }
+            }
         }
 
         void showRipple(float vdX, float vdY) {

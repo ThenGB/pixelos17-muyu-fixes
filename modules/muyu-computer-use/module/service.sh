@@ -13,15 +13,24 @@ while [ "$(getprop sys.boot_completed)" != "1" ] && [ "$TRIES" -lt 60 ]; do
 done
 sleep 2
 
+# 0. Install CLI shortcut into /data/adb/ksu/bin when KernelSU runs without metamodule
+if [ -f "$MODDIR/system/bin/muyu-cu" ] && [ -d /data/adb/ksu/bin ]; then
+  cp -f "$MODDIR/system/bin/muyu-cu" /data/adb/ksu/bin/muyu-cu
+  chmod 0755 /data/adb/ksu/bin/muyu-cu
+fi
+
 # 1. Install/update companion overlay APK & grant SYSTEM_ALERT_WINDOW automatically
 STAMP="/data/local/tmp/muyu_computer_use_apk.sha256"
 NEW_SHA=$(sha256sum "$APK" 2>/dev/null | cut -d' ' -f1)
 OLD_SHA=$(cat "$STAMP" 2>/dev/null)
 if [ -f "$APK" ] && ( ! pm path "$PKG" >/dev/null 2>&1 || [ "$NEW_SHA" != "$OLD_SHA" ] ); then
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] Installing/updating $PKG" >> "$LOG"
-  cp -f "$APK" /data/local/tmp/MuyuComputerUse.apk && chmod 0644 /data/local/tmp/MuyuComputerUse.apk && if pm install -r -g /data/local/tmp/MuyuComputerUse.apk >> "$LOG" 2>&1; then
-    echo "$NEW_SHA" > "$STAMP"
-  fi
+  cp -f "$APK" /data/local/tmp/MuyuComputerUse.apk && chmod 0644 /data/local/tmp/MuyuComputerUse.apk && \
+    if pm install -r -g /data/local/tmp/MuyuComputerUse.apk >> "$LOG" 2>&1 \
+       || { pm uninstall "$PKG" >/dev/null 2>&1 || true; pm install -g /data/local/tmp/MuyuComputerUse.apk >> "$LOG" 2>&1; }; then
+      echo "$NEW_SHA" > "$STAMP"
+    fi
+  rm -f /data/local/tmp/MuyuComputerUse.apk
 fi
 appops set "$PKG" SYSTEM_ALERT_WINDOW allow 2>/dev/null || true
 appops set "$PKG" POST_NOTIFICATION allow 2>/dev/null || true

@@ -2,9 +2,7 @@ package com.muyu.computeruse.daemon;
 
 import android.content.Context;
 import android.graphics.Bitmap;
-import android.graphics.Canvas;
 import android.graphics.PixelFormat;
-import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.Image;
@@ -22,6 +20,7 @@ import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -68,12 +67,12 @@ public final class VirtualDisplayController {
     private int mFps = 60;
 
     private final Object mFrameLock = new Object();
-    private Bitmap mWorkBitmap;
-    private Bitmap mLatestFrame;
-    private Canvas mCopyCanvas;
-    private final Rect mSrcRect = new Rect();
-    private final Rect mDstRect = new Rect();
+    private Image mHeldImage;
+    private Bitmap mReadbackBitmap;
+    private ByteBuffer mPackedBuf;
+    private long mReadbackSeq = -1;
     private final AtomicLong mFrameSeq = new AtomicLong(0);
+    private Integer mOrigMirrorValue = null;
 
     // Cache last encoded preview frame to eliminate duplicate encoding on static screens
     private final Object mCacheLock = new Object();
@@ -127,10 +126,14 @@ public final class VirtualDisplayController {
             mCaptureThread.start();
             mCaptureHandler = new Handler(mCaptureThread.getLooper());
 
-            mImageReader = ImageReader.newInstance(mWidth, mHeight, PixelFormat.RGBA_8888, 2);
+            mImageReader = ImageReader.newInstance(mWidth, mHeight, PixelFormat.RGBA_8888, 3);
             mImageReader.setOnImageAvailableListener(this::onImageAvailable, mCaptureHandler);
 
             try {
+                if (mOrigMirrorValue == null) {
+                    mOrigMirrorValue = android.provider.Settings.Secure.getInt(
+                            mCtx.getContentResolver(), "mirror_built_in_display", 0);
+                }
                 android.provider.Settings.Secure.putInt(
                         mCtx.getContentResolver(), "mirror_built_in_display", 0);
             } catch (Throwable ignored) {}
@@ -200,15 +203,23 @@ public final class VirtualDisplayController {
             mCaptureHandler = null;
         }
         synchronized (mFrameLock) {
-            mCopyCanvas = null;
-            if (mLatestFrame != null) {
-                try { mLatestFrame.recycle(); } catch (Throwable ignored) {}
-                mLatestFrame = null;
+            if (mHeldImage != null) {
+                try { mHeldImage.close(); } catch (Throwable ignored) {}
+                mHeldImage = null;
             }
-            if (mWorkBitmap != null) {
-                try { mWorkBitmap.recycle(); } catch (Throwable ignored) {}
-                mWorkBitmap = null;
+            if (mReadbackBitmap != null) {
+                try { mReadbackBitmap.recycle(); } catch (Throwable ignored) {}
+                mReadbackBitmap = null;
             }
+            mPackedBuf = null;
+            mReadbackSeq = -1;
+        }
+        if (mOrigMirrorValue != null) {
+            try {
+                android.provider.Settings.Secure.putInt(
+                        mCtx.getContentResolver(), "mirror_built_in_display", mOrigMirrorValue);
+            } catch (Throwable ignored) {}
+            mOrigMirrorValue = null;
         }
         synchronized (mCacheLock) {
             mCachedSeq = -1;
@@ -249,17 +260,38 @@ public final class VirtualDisplayController {
     }
 
     /**
-     * Sweeps any orphaned RootTasks on non-primary displays (displayId > 0) other than
-     * keepDisplayId so zombie displays never accumulate across restarts or crashes.
+     * Sweeps any orphaned RootTasks left on stale Computer Use displays (or already-removed
+     * virtual display IDs), while strictly preserving real external displays (HDMI, Miracast, etc.).
      */
     private int cleanupZombieDisplaysLocked(int keepDisplayId) {
+        Set<Integer> preserveDisplayIds = new HashSet<>();
+        preserveDisplayIds.add(0);
+        if (keepDisplayId > 0) preserveDisplayIds.add(keepDisplayId);
+        try {
+            DisplayManager dm = (DisplayManager) mCtx.getSystemService(Context.DISPLAY_SERVICE);
+            if (dm != null) {
+                Display[] live = dm.getDisplays();
+                if (live != null) {
+                    for (Display d : live) {
+                        if (d == null) continue;
+                        int id = d.getDisplayId();
+                        if (id <= 0 || id == keepDisplayId) continue;
+                        String name = d.getName();
+                        if (name == null || !"Computer Use Display".equals(name)) {
+                            preserveDisplayIds.add(id);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
         Set<Integer> orphanRootIds = new LinkedHashSet<>();
         for (String line : runCmdLines("am", "stack", "list")) {
             Matcher m = ROOT_TASK_PATTERN.matcher(line);
             if (m.find()) {
                 int rootId = parseIntSafe(m.group(1), -1);
                 int did = parseIntSafe(m.group(2), -1);
-                if (did > 0 && did != keepDisplayId && rootId > 0) {
+                if (did > 0 && !preserveDisplayIds.contains(did) && rootId > 0) {
                     orphanRootIds.add(rootId);
                 }
             }
@@ -272,6 +304,39 @@ public final class VirtualDisplayController {
                     + " zombie display stack(s): " + orphanRootIds);
         }
         return orphanRootIds.size();
+    }
+
+    public boolean moveDisplayTasksToMain(int sourceDisplayId) {
+        if (sourceDisplayId <= 0) return false;
+        boolean movedAny = false;
+        try {
+            Class<?> atmCls = Class.forName("android.app.ActivityTaskManager");
+            Object atm = atmCls.getMethod("getService").invoke(null);
+            if (atm != null) {
+                java.lang.reflect.Method moveMethod = atm.getClass().getMethod("moveRootTaskToDisplay", int.class, int.class);
+                List<Integer> roots = new ArrayList<>();
+                for (String line : runCmdLines("am", "stack", "list")) {
+                    Matcher m = ROOT_TASK_PATTERN.matcher(line);
+                    if (m.find()) {
+                        int rootId = parseIntSafe(m.group(1), -1);
+                        int did = parseIntSafe(m.group(2), -1);
+                        if (did == sourceDisplayId && rootId > 0
+                                && !line.contains("SecondaryDisplayLauncher")
+                                && !line.contains("MinimizedDesk")
+                                && !line.contains("type=home")) {
+                            roots.add(rootId);
+                        }
+                    }
+                }
+                for (int rid : roots) {
+                    try {
+                        moveMethod.invoke(atm, rid, 0);
+                        movedAny = true;
+                    } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ignored) {}
+        return movedAny;
     }
 
     /**
@@ -342,45 +407,21 @@ public final class VirtualDisplayController {
         try { return Integer.parseInt(s); } catch (Throwable ignored) { return def; }
     }
 
+    /**
+     * Zero-copy lazy capture: holds only the latest gralloc Image handle until a caller
+     * actually requests a preview frame or screenshot, keeping idle/collapsed CPU near 0%.
+     */
     private void onImageAvailable(ImageReader reader) {
         Image image = null;
         try {
             image = reader.acquireLatestImage();
             if (image == null) return;
-            Image.Plane[] planes = image.getPlanes();
-            if (planes == null || planes.length == 0) return;
-
-            int imgW = image.getWidth();
-            int imgH = image.getHeight();
-            int pixelStride = planes[0].getPixelStride();
-            int rowStride = planes[0].getRowStride();
-            int rowPadding = rowStride - pixelStride * imgW;
-            int paddedW = imgW + (pixelStride > 0 ? rowPadding / pixelStride : 0);
-            ByteBuffer buf = planes[0].getBuffer();
-            buf.rewind();
-
             synchronized (mFrameLock) {
-                if (paddedW == imgW) {
-                    if (mLatestFrame == null || mLatestFrame.getWidth() != imgW || mLatestFrame.getHeight() != imgH) {
-                        if (mLatestFrame != null) mLatestFrame.recycle();
-                        mLatestFrame = Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888);
-                    }
-                    mLatestFrame.copyPixelsFromBuffer(buf);
-                } else {
-                    if (mWorkBitmap == null || mWorkBitmap.getWidth() != paddedW || mWorkBitmap.getHeight() != imgH) {
-                        if (mWorkBitmap != null) mWorkBitmap.recycle();
-                        mWorkBitmap = Bitmap.createBitmap(paddedW, imgH, Bitmap.Config.ARGB_8888);
-                    }
-                    mWorkBitmap.copyPixelsFromBuffer(buf);
-                    if (mLatestFrame == null || mLatestFrame.getWidth() != imgW || mLatestFrame.getHeight() != imgH) {
-                        if (mLatestFrame != null) mLatestFrame.recycle();
-                        mLatestFrame = Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888);
-                        mCopyCanvas = new Canvas(mLatestFrame);
-                    }
-                    mSrcRect.set(0, 0, imgW, imgH);
-                    mDstRect.set(0, 0, imgW, imgH);
-                    mCopyCanvas.drawBitmap(mWorkBitmap, mSrcRect, mDstRect, null);
+                if (mHeldImage != null) {
+                    try { mHeldImage.close(); } catch (Throwable ignored) {}
                 }
+                mHeldImage = image;
+                image = null;
                 mFrameSeq.incrementAndGet();
                 mFrameLock.notifyAll();
             }
@@ -391,6 +432,52 @@ public final class VirtualDisplayController {
                 try { image.close(); } catch (Throwable ignored) {}
             }
         }
+    }
+
+    private Bitmap copyCurrentFrameSnapshotLocked() {
+        long seq = mFrameSeq.get();
+        if (mReadbackBitmap == null || mReadbackSeq != seq) {
+            if (mHeldImage == null) {
+                return (mReadbackBitmap != null && !mReadbackBitmap.isRecycled())
+                        ? mReadbackBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                        : null;
+            }
+            Image.Plane[] planes = mHeldImage.getPlanes();
+            if (planes == null || planes.length == 0) return null;
+
+            int imgW = mHeldImage.getWidth();
+            int imgH = mHeldImage.getHeight();
+            int pixelStride = planes[0].getPixelStride();
+            int rowStride = planes[0].getRowStride();
+            int tightRowBytes = imgW * 4;
+            ByteBuffer src = planes[0].getBuffer();
+            src.rewind();
+
+            if (mReadbackBitmap == null || mReadbackBitmap.getWidth() != imgW || mReadbackBitmap.getHeight() != imgH) {
+                if (mReadbackBitmap != null) mReadbackBitmap.recycle();
+                mReadbackBitmap = Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888);
+            }
+
+            if (pixelStride == 4 && rowStride == tightRowBytes) {
+                mReadbackBitmap.copyPixelsFromBuffer(src);
+            } else {
+                int needCap = tightRowBytes * imgH;
+                if (mPackedBuf == null || mPackedBuf.capacity() < needCap) {
+                    mPackedBuf = ByteBuffer.allocateDirect(needCap);
+                }
+                mPackedBuf.clear();
+                byte[] row = new byte[tightRowBytes];
+                for (int y = 0; y < imgH; y++) {
+                    src.position(y * rowStride);
+                    src.get(row, 0, tightRowBytes);
+                    mPackedBuf.put(row, 0, tightRowBytes);
+                }
+                mPackedBuf.flip();
+                mReadbackBitmap.copyPixelsFromBuffer(mPackedBuf);
+            }
+            mReadbackSeq = seq;
+        }
+        return mReadbackBitmap.copy(Bitmap.Config.ARGB_8888, false);
     }
 
     public EncodedFrame encodeFrameIfChanged(int maxWidth, int quality, long lastSeq, boolean preferWebp) {
@@ -409,29 +496,29 @@ public final class VirtualDisplayController {
             }
         }
 
-        Bitmap snapshot;
+        Bitmap fullSnap;
         synchronized (mFrameLock) {
-            if (mLatestFrame == null || mLatestFrame.isRecycled()) {
-                return new EncodedFrame(curSeq, null);
-            }
             curSeq = mFrameSeq.get();
-            int srcW = mLatestFrame.getWidth();
-            int srcH = mLatestFrame.getHeight();
+            fullSnap = copyCurrentFrameSnapshotLocked();
+        }
+        if (fullSnap == null) {
+            return new EncodedFrame(curSeq, null);
+        }
+
+        Bitmap scaled = fullSnap;
+        try {
+            int srcW = fullSnap.getWidth();
+            int srcH = fullSnap.getHeight();
             if (srcW > clampedMaxW) {
                 int dstW = clampedMaxW;
                 int dstH = Math.max(1, Math.round(srcH * ((float) dstW / (float) srcW)));
-                snapshot = Bitmap.createScaledBitmap(mLatestFrame, dstW, dstH, true);
-            } else {
-                snapshot = mLatestFrame.copy(Bitmap.Config.ARGB_8888, false);
+                scaled = Bitmap.createScaledBitmap(fullSnap, dstW, dstH, true);
             }
-        }
-
-        try {
             ByteArrayOutputStream baos = new ByteArrayOutputStream(32768);
             Bitmap.CompressFormat fmt = preferWebp
                     ? resolveWebpLossyFormat()
                     : Bitmap.CompressFormat.JPEG;
-            snapshot.compress(fmt, clampedQ, baos);
+            scaled.compress(fmt, clampedQ, baos);
             byte[] out = baos.toByteArray();
             synchronized (mCacheLock) {
                 mCachedSeq = curSeq;
@@ -442,7 +529,8 @@ public final class VirtualDisplayController {
             }
             return new EncodedFrame(curSeq, out);
         } finally {
-            snapshot.recycle();
+            if (scaled != fullSnap) scaled.recycle();
+            fullSnap.recycle();
         }
     }
 
@@ -456,24 +544,25 @@ public final class VirtualDisplayController {
     }
 
     public boolean saveScreenshot(String path, int quality, int maxWidth) throws Exception {
-        Bitmap snapshot;
+        Bitmap fullSnap;
         int clampedMaxW = Math.max(320, Math.min(maxWidth, 3840));
         synchronized (mFrameLock) {
-            if (mLatestFrame == null) {
+            if (mHeldImage == null && mReadbackBitmap == null) {
                 try { mFrameLock.wait(500); } catch (InterruptedException ignored) {}
             }
-            if (mLatestFrame == null || mLatestFrame.isRecycled()) return false;
-            int srcW = mLatestFrame.getWidth();
-            int srcH = mLatestFrame.getHeight();
+            fullSnap = copyCurrentFrameSnapshotLocked();
+        }
+        if (fullSnap == null) return false;
+
+        Bitmap snapshot = fullSnap;
+        try {
+            int srcW = fullSnap.getWidth();
+            int srcH = fullSnap.getHeight();
             if (srcW > clampedMaxW) {
                 int dstW = clampedMaxW;
                 int dstH = Math.max(1, Math.round(srcH * ((float) dstW / (float) srcW)));
-                snapshot = Bitmap.createScaledBitmap(mLatestFrame, dstW, dstH, true);
-            } else {
-                snapshot = mLatestFrame.copy(Bitmap.Config.ARGB_8888, false);
+                snapshot = Bitmap.createScaledBitmap(fullSnap, dstW, dstH, true);
             }
-        }
-        try {
             File out = new File(path);
             File parent = out.getParentFile();
             if (parent != null && !parent.exists()) parent.mkdirs();
@@ -493,7 +582,8 @@ public final class VirtualDisplayController {
             }
             return true;
         } finally {
-            snapshot.recycle();
+            if (snapshot != fullSnap) snapshot.recycle();
+            fullSnap.recycle();
         }
     }
 

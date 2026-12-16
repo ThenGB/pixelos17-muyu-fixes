@@ -5418,6 +5418,10 @@ public final class KbdOsdEntry {
         private volatile String mLastMusicSwitchKey = "";
         private volatile boolean mEventLoopStarted = false;
         private volatile boolean mFadeInFlight = false;
+        private volatile boolean mSwitchInFlight = false;
+        private volatile long mSwitchInFlightSinceMs = 0L;
+        private volatile int mLatestDesiredMusicSr = 0;
+        private volatile int mLatestDesiredMusicBits = 24;
         private volatile Runnable mDeferredMusicRetry = null;
 
         BtLowLatencyBridge(Context ctx) {
@@ -5474,6 +5478,7 @@ public final class KbdOsdEntry {
                                 BluetoothProfile p = mA2dpProxy;
                                 if (p != null) pushLiveBtStateToDaemon(p);
                                 if ("android.bluetooth.a2dp.profile.action.CODEC_CONFIG_CHANGED".equals(act)) {
+                                    mSwitchInFlight = false;
                                     // Instant event-driven fade-up the exact millisecond AVDTP locks the new rate!
                                     if (mFadeInFlight) {
                                         mFadeInFlight = false;
@@ -5485,6 +5490,7 @@ public final class KbdOsdEntry {
                                         });
                                     }
                                 } else if ("android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED".equals(act)) {
+                                    mSwitchInFlight = false;
                                     mLastMusicSwitchKey = "";
                                     mLastAppliedMusicSr = 0;
                                     // Follow-up syncs after AVDTP capabilities settle (Connecting 0x1 -> Connected 0xb)
@@ -5677,24 +5683,37 @@ public final class KbdOsdEntry {
             syncDesiredMusicSampleRate(srHz, bits, false);
         }
 
+        private void scheduleDeferredMusicSync(long delayMs) {
+            if (mDeferredMusicRetry != null) sMain.removeCallbacks(mDeferredMusicRetry);
+            mDeferredMusicRetry = new Runnable() {
+                @Override public void run() {
+                    mDeferredMusicRetry = null;
+                    int latestSr = mLatestDesiredMusicSr;
+                    int latestBits = mLatestDesiredMusicBits;
+                    if (latestSr > 0) {
+                        syncDesiredMusicSampleRate(latestSr, latestBits, true);
+                    }
+                }
+            };
+            sMain.postDelayed(mDeferredMusicRetry, Math.max(80L, delayMs));
+        }
+
         void syncDesiredMusicSampleRate(final int srHz, final int bits, final boolean forceVerify) {
             if ("ull".equals(mLastAppliedTier) || "ll".equals(mLastAppliedTier)) return;
             // Hold current BT sample rate seamlessly across pauses / gaps between songs!
             if (srHz <= 0) return;
+            mLatestDesiredMusicSr = srHz;
+            mLatestDesiredMusicBits = bits;
             long now = SystemClock.uptimeMillis();
             if (!forceVerify && srHz == mLastAppliedMusicSr) return;
+            if (mSwitchInFlight && (now - mSwitchInFlightSinceMs) < 900L) {
+                scheduleDeferredMusicSync(Math.max(120L, 920L - (now - mSwitchInFlightSinceMs)));
+                return;
+            }
             long elapsed = now - mLastMusicSwitchMs;
-            if (elapsed < 320L) {
-                // Never silently drop a rapid track switch — retry automatically right after cooldown!
-                long delay = Math.max(60L, 340L - elapsed);
-                if (mDeferredMusicRetry != null) sMain.removeCallbacks(mDeferredMusicRetry);
-                mDeferredMusicRetry = new Runnable() {
-                    @Override public void run() {
-                        mDeferredMusicRetry = null;
-                        syncDesiredMusicSampleRate(srHz, bits, true);
-                    }
-                };
-                sMain.postDelayed(mDeferredMusicRetry, delay);
+            if (elapsed < 1800L) {
+                // Cooldown shields AVDTP from overlapping reconfigures on rapid YouTube switches
+                scheduleDeferredMusicSync(Math.max(120L, 1850L - elapsed));
                 return;
             }
             if (mDeferredMusicRetry != null) {
@@ -5777,6 +5796,8 @@ public final class KbdOsdEntry {
                             // 0ms added switch delay! Fade-up triggers instantaneously on CODEC_CONFIG_CHANGED!
                             mLastMusicSwitchKey = reqKey;
                             mFadeInFlight = true;
+                            mSwitchInFlight = true;
+                            mSwitchInFlightSinceMs = SystemClock.uptimeMillis();
                             sMixerIo.execute(new Runnable() {
                                 @Override public void run() {
                                     routerHttpRequest("POST", "/bt/smooth-transition", "{\"phase\":\"down\",\"ms\":50}");
@@ -5787,7 +5808,7 @@ public final class KbdOsdEntry {
                             Log.i(TAG, "BtLowLatencyBridge Zero-Delay Adaptive Rate -> ct=" + ct
                                     + " srMask=0x" + Integer.toHexString(resolvedSrMask)
                                     + " (target=" + targetSrHz + "Hz)");
-                            // Safety fallback if CODEC_CONFIG_CHANGED broadcast is delayed
+                            // Safety fallbacks if CODEC_CONFIG_CHANGED broadcast is delayed
                             sMain.postDelayed(new Runnable() {
                                 @Override public void run() {
                                     if (mFadeInFlight) {
@@ -5800,8 +5821,14 @@ public final class KbdOsdEntry {
                                     }
                                 }
                             }, 380L);
+                            sMain.postDelayed(new Runnable() {
+                                @Override public void run() {
+                                    mSwitchInFlight = false;
+                                }
+                            }, 800L);
                         }
                     } catch (Throwable t) {
+                        mSwitchInFlight = false;
                         Log.w(TAG, "applyMusicSampleRateOnWorker warning", t);
                     }
                 }
